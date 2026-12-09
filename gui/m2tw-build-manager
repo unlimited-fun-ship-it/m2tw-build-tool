@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# m2tw-build-manager — launch the M2TW Build Manager configuration GUI.
+#
+# What it does:
+#   1. finds the build-tool repository (this file lives in <repo>/gui/) by
+#      resolving its own real path first, so the installed ~/.local/bin
+#      symlink and the desktop shortcuts work;
+#   2. checks for python3 and PyQt5;
+#   3. if PyQt5 is missing, asks launcher/m2tw-deps.sh for a plan (package list
+#      plus approximate download/installed sizes), shows it in a zenity dialog
+#      and — with the user's consent — installs via the dependency manager's
+#      pkexec path;
+#   4. then execs the Python GUI (and passes every argument through, including
+#      --self-test / --config / --help).
+#
+# Path overrides (also used by tests):
+#   M2TW_REPO_DIR    repository root            (default: parent of this script)
+#   M2TW_DEPS_SH     dependency manager         (default: ../launcher/m2tw-deps.sh)
+#   M2TW_PYTHON      python interpreter         (default: python3)
+#   M2TW_CONFIG_FILE launcher settings file     (passed through to the GUI)
+#
+# Exit codes: 0 ok / user cancelled, 1 missing dependency could not be fixed,
+# 2 usage error, 3 environment problem.
+
+set -u
+
+APP_TITLE="M2TW Build Manager"
+
+# resolve_real_path PATH — canonical absolute path, following symlinks.
+#
+# The installed shortcut is a symlink: ~/.local/bin/m2tw-build-manager ->
+# <repo>/gui/m2tw-build-manager.  BASH_SOURCE[0] is the *symlink* path, so the
+# repository must be found from its real target (GNU readlink -f / realpath,
+# with a manual symlink walk for minimal systems).
+resolve_real_path() {
+    local target=$1 resolved="" dir base link attempts=0
+    if command -v readlink >/dev/null 2>&1; then
+        resolved=$(readlink -f -- "$target" 2>/dev/null) || resolved=""
+        if [ -n "$resolved" ]; then
+            printf '%s' "$resolved"
+            return 0
+        fi
+    fi
+    if command -v realpath >/dev/null 2>&1; then
+        resolved=$(realpath -- "$target" 2>/dev/null) || resolved=""
+        if [ -n "$resolved" ]; then
+            printf '%s' "$resolved"
+            return 0
+        fi
+    fi
+    while [ -L "$target" ] && [ "$attempts" -lt 40 ]; do
+        dir=$(cd -- "$(dirname -- "$target")" >/dev/null 2>&1 && pwd -P) || break
+        link=$(readlink -- "$target" 2>/dev/null) || break
+        case "$link" in
+            /*) target=$link ;;
+            *)  target=$dir/$link ;;
+        esac
+        attempts=$((attempts + 1))
+    done
+    dir=$(cd -- "$(dirname -- "$target")" >/dev/null 2>&1 && pwd -P) || return 1
+    base=${target##*/}
+    printf '%s/%s' "${dir%/}" "$base"
+}
+
+SELF_PATH=${BASH_SOURCE[0]}
+SELF_REAL=$(resolve_real_path "$SELF_PATH") || SELF_REAL=$SELF_PATH
+SELF_DIR=$(cd -- "$(dirname -- "$SELF_REAL")" >/dev/null 2>&1 && pwd -P) || exit 3
+REPO_DIR=${M2TW_REPO_DIR:-$(cd -- "$SELF_DIR/.." >/dev/null 2>&1 && pwd -P)}
+APP_MAIN="$REPO_DIR/gui/m2tw_build_manager/__main__.py"
+DEPS_SH=${M2TW_DEPS_SH:-$REPO_DIR/launcher/m2tw-deps.sh}
+PYTHON=${M2TW_PYTHON:-python3}
+
+# --version / --check-updates do not need PyQt5: run them before the GUI
+# dependency prompt/install flow.
+for arg in "$@"; do
+    case "$arg" in
+        --version|--check-updates)
+            exec "$PYTHON" "$APP_MAIN" "$@"
+            ;;
+    esac
+done
+
+say()  { printf '[m2tw-gui] %s\n' "$*"; }
+warn() { printf '[m2tw-gui] warning: %s\n' "$*" >&2; }
+
+have_gui_session() {
+    [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]
+}
+
+zenity_available() {
+    command -v zenity >/dev/null 2>&1 && have_gui_session
+}
+
+# show_text TITLE TEXT_FILE — zenity text-info when possible, else stderr.
+show_text() {
+    local title=$1 file=$2
+    if zenity_available; then
+        zenity --text-info --title="$title" --width=720 --height=520 \
+            --filename="$file" 2>/dev/null || true
+    else
+        printf '\n[m2tw-gui] %s\n' "$title" >&2
+        cat "$file" >&2 || true
+    fi
+}
+
+# message TEXT — plain information for a missing dependency.
+message() {
+    local text=$1
+    if zenity_available; then
+        zenity --info --title="$APP_TITLE" --width=560 --text="$text" 2>/dev/null || true
+    else
+        printf '\n[m2tw-gui] %s\n' "$text" >&2
+    fi
+}
+
+# format_plan PLAN_JSON OUTPUT_TEXT — human summary of m2tw-deps.sh plan --json.
+format_plan() {
+    local plan_file=$1 out_file=$2
+    "$PYTHON" - "$plan_file" >"$out_file" 2>/dev/null <<'PY'
+import json
+import sys
+
+
+def human_bytes(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 'unknown'
+    if number < 0:
+        return 'unknown'
+    amount = float(number)
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if amount < 1024.0 or unit == 'TiB':
+            return ('%d B' % number) if unit == 'B' else ('%.1f %s' % (amount, unit))
+        amount /= 1024.0
+    return 'unknown'
+
+
+try:
+    with open(sys.argv[1], encoding='utf-8') as handle:
+        payload = json.load(handle)
+except Exception:
+    print('The dependency manager did not return a readable plan.')
+    print('Install the GUI dependencies manually, then run the GUI again:')
+    print('  sudo apt-get install -y python3 python3-pyqt5')
+    raise SystemExit(0)
+try:
+    print('The following packages are needed to run the M2TW Build Manager GUI:')
+    print()
+    packages = payload.get('packages') or []
+    for command in payload.get('missing') or []:
+        if isinstance(command, dict):
+            name = command.get('command', '?')
+            pkgs = ', '.join(command.get('packages') or [])
+            print('  - %-22s needs: %s' % (name, pkgs or '?'))
+        else:
+            print('  - %s' % command)
+    for command in payload.get('missing_optional') or []:
+        if isinstance(command, dict):
+            pkgs = ', '.join(command.get('packages') or [])
+            print('  - optional: %-13s needs: %s'
+                  % (command.get('command', '?'), pkgs or '?'))
+    if not (payload.get('missing') or payload.get('missing_optional')) \
+            and not packages:
+        print()
+        print('(The dependency manager reported no missing packages; if the GUI')
+        print(' still does not start, install PyQt5 manually:)')
+        print('  sudo apt-get install -y python3-pyqt5')
+    if packages:
+        print()
+        print('Packages to install: %s' % ', '.join(str(item) for item in packages))
+    download = human_bytes(payload.get('download_bytes'))
+    install = human_bytes(payload.get('install_bytes'))
+    print()
+    print('Approximate download: %s   installed: %s' % (download, install))
+    if payload.get('source'):
+        print('(estimate source: %s)' % payload.get('source'))
+    for note in payload.get('notes') or []:
+        print('note: %s' % note)
+    print()
+    print('Press "Install" to install them now (administrator password required),')
+    print('or "Cancel" and run this manually:')
+    print('  sudo apt-get install -y %s' % (' '.join(str(p) for p in packages)
+                                           or '<packages>'))
+except Exception:
+    for key in ('packages', 'download_bytes', 'install_bytes', 'source'):
+        print('%s: %s' % (key, payload.get(key)))
+PY
+    [ -s "$out_file" ] || printf 'PyQt5 is missing. Install python3-pyqt5 and try again.\n' >"$out_file"
+}
+
+# run_deps ARGS... — run the dependency manager (directly or via bash).
+run_deps() {
+    if [ -x "$DEPS_SH" ]; then
+        "$DEPS_SH" "$@"
+    else
+        bash "$DEPS_SH" "$@"
+    fi
+}
+
+# install_gui_deps LOG_FILE RC_FILE — install the GUI profile via the deps tool.
+install_gui_deps() {
+    local log_file=$1 rc_file=$2
+    printf 'Installing GUI dependencies...\n' >"$log_file"
+    if zenity_available; then
+        ( run_deps install --yes --gui --profile gui >>"$log_file" 2>&1
+          printf '%s\n' "$?" >"$rc_file" ) \
+            | zenity --progress --pulsate --auto-close --title="$APP_TITLE" \
+                     --text="Installing the packages needed by the M2TW Build Manager..." \
+                     2>/dev/null || true
+    else
+        run_deps install --yes --gui --profile gui >>"$log_file" 2>&1
+        printf '%s\n' "$?" >"$rc_file"
+    fi
+    [ -s "$rc_file" ] || printf '1\n' >"$rc_file"
+}
+
+# ensure_pyqt5 — returns 0 when the Python GUI can start.
+ensure_pyqt5() {
+    "$PYTHON" -c 'import PyQt5.QtWidgets' >/dev/null 2>&1 && return 0
+
+    say 'PyQt5 is missing; checking the dependency manager...'
+    local plan_file text_file log_file rc_file answer=0
+    plan_file=$(mktemp) || { warn 'cannot create a temporary file'; return 1; }
+    text_file=$(mktemp) || { rm -f "$plan_file"; warn 'cannot create a temporary file'; return 1; }
+    log_file=$(mktemp) || { rm -f "$plan_file" "$text_file"; return 1; }
+    rc_file=$(mktemp) || { rm -f "$plan_file" "$text_file" "$log_file"; return 1; }
+    : >"$rc_file"
+
+    if [ -f "$DEPS_SH" ]; then
+        # the CLI exits non-zero when dependencies are missing, but it still
+        # prints the plan; keep that output either way.
+        run_deps plan --profile gui --json >"$plan_file" 2>/dev/null \
+            || warn 'dependency manager reported missing dependencies (showing its plan)'
+        if [ ! -s "$plan_file" ]; then
+            warn 'dependency manager plan did not return JSON; showing install hints'
+        fi
+    else
+        printf 'The dependency manager is not available yet: %s\n\n' "$DEPS_SH" >"$plan_file"
+        printf 'Install the GUI dependencies manually:\n  sudo apt-get install -y python3 python3-pyqt5\n' >>"$plan_file"
+    fi
+    format_plan "$plan_file" "$text_file"
+
+    if ! zenity_available; then
+        show_text "$APP_TITLE - missing dependencies" "$text_file"
+        printf '\nInstall the packages above and run this launcher again.\n' >&2
+        rm -f "$plan_file" "$text_file" "$log_file" "$rc_file"
+        return 1
+    fi
+
+    if zenity --question --title="$APP_TITLE - missing dependencies" \
+            --width=720 --height=560 --text="$(cat "$text_file")" \
+            --ok-label='Install' --cancel-label='Cancel' 2>/dev/null; then
+        if [ -f "$DEPS_SH" ]; then
+            install_gui_deps "$log_file" "$rc_file"
+            answer=$(cat "$rc_file" 2>/dev/null || printf '1')
+            if [ "$answer" != 0 ]; then
+                warn "dependency installation failed (exit $answer)"
+                show_text "$APP_TITLE - installation output" "$log_file"
+            fi
+        else
+            message "The dependency manager is not available yet, so it cannot install the packages itself.
+
+Install them manually, then run the GUI again:
+  sudo apt-get install -y python3 python3-pyqt5"
+            rm -f "$plan_file" "$text_file" "$log_file" "$rc_file"
+            return 1
+        fi
+    else
+        say 'cancelled by user'
+        rm -f "$plan_file" "$text_file" "$log_file" "$rc_file"
+        return 1
+    fi
+    rm -f "$plan_file" "$text_file" "$log_file" "$rc_file"
+
+    if "$PYTHON" -c 'import PyQt5.QtWidgets' >/dev/null 2>&1; then
+        return 0
+    fi
+    warn 'PyQt5 is still missing after the installation attempt'
+    message "PyQt5 is still missing.
+
+Try running this from a terminal to see the error:
+  sudo apt-get install -y python3-pyqt5"
+    return 1
+}
+
+# --- main -----------------------------------------------------------------
+if ! command -v "$PYTHON" >/dev/null 2>&1; then
+    message "Python 3 is required but '$PYTHON' was not found.
+
+Install it with:
+  sudo apt-get install -y python3 python3-pyqt5"
+    warn "python3 not found: $PYTHON"
+    exit 1
+fi
+
+if [ ! -f "$APP_MAIN" ]; then
+    warn "GUI entry point not found: $APP_MAIN"
+    message "The M2TW Build Manager GUI entry point is missing:
+$APP_MAIN
+
+Check that the repository checkout is complete."
+    exit 3
+fi
+
+if ! ensure_pyqt5; then
+    exit 1
+fi
+
+exec "$PYTHON" "$APP_MAIN" "$@"

@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "ok": false,
+  "branches": ["2022"],
+  "items": [
+    {
+      "name": "dependencies",
+      "kind": "host",
+      "path": "/var/cache/apt/archives",
+      "required_bytes": 104857600,
+      "available_bytes": 209715200,
+      "free_after_bytes": 104857600,
+      "ok": true
+    },
+    {
+      "name": "source mirror",
+      "kind": "host",
+      "path": "/home/somebody/m2tw-build-tool/clones",
+      "required_bytes": 6442450944,
+      "available_bytes": 5368709120,
+      "free_after_bytes": -1073741824,
+      "ok": false
+    },
+    {
+      "name": "artifacts",
+      "kind": "host",
+      "path": "/home/somebody/.local/share/m2tw-builds",
+      "required_bytes": 2147483648,
+      "available_bytes": 1610612736,
+      "free_after_bytes": -536870912,
+      "ok": false
+    }
+  ],
+  "required_host_bytes": 8694792192,
+  "guest": {
+    "estimated_required_bytes": 21474836480,
+    "available_bytes": 10737418240,
+    "ok": false,
+    "note": "guest free space reported through the test override"
+  },
+  "notes": ["test fixture: forced-insufficient space plan"]
+}

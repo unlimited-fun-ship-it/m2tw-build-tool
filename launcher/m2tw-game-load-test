@@ -1,0 +1,1090 @@
+#!/usr/bin/env bash
+# m2tw-game-load-test — opt-in headless game-load smoke tests for REX and M2EX.
+# ============================================================================
+# Launches an installed REX/M2EX build through Proton on a private Xvfb display,
+# waits for engine-log evidence that the requested screen actually loaded, then
+# stops the game and reports PASS/FAIL.  The tests are fast (~10-60 s per case
+# after launch), non-interactive and are NEVER run unless explicitly requested.
+#
+# This helper is the Linux half of the v0.0021 opt-in game-load tests.  It is
+# started by `m2tw-latest-build --test-menu|--test-campaign|--test-battle|
+# --test-all` (which forwards every argument here) and can also be run directly.
+# It is not wired into builds, installs, timers or the GUI; without a --test-*
+# flag the launcher behaves exactly as before.  See launcher/m2tw-latest-build.env
+# ("headless game-load tests") for the settings and the advanced test hooks.
+#
+# Requirements: Steam running (the games refuse to start without it), Proton,
+# and Xvfb (unless --test-display reuses an existing X display).  The games are
+# launched with the proven headless recipes from the REX headless-test notes
+# (2026-11-30); the audio-off option (-na / --audio.disabled) must NOT be passed
+# (it trips a Retail DirectSound assert under Proton).
+#
+# Usage:
+#   m2tw-game-load-test --test-menu|--test-campaign|--test-battle|--test-all
+#       [--test-game rex|m2ex|both]        default: both
+#       [--test-rex-dir DIR] [--test-m2ex-dir DIR]
+#                                          default: env / install root
+#       [--test-mod PATH]                  optional; both engines
+#       [--test-campaign-name NAME]        default: imperial_campaign
+#       [--test-battle-name NAME]          REX default: custom/Battle_of_Asculum,
+#                                          M2EX default: custom/agincourt
+#       [--test-timeout SEC]               per case; defaults 90/150/150
+#       [--test-out DIR]                   default: state dir/game-tests/<utc>
+#       [--test-display DISPLAY]           reuse an existing X display
+#       [--test-json]                      one JSON document on stdout
+#       --help
+#
+# Cases (markers):
+#   menu     log has `phase ProcessInit -> DataBuild` AND `FrameStats`, and the
+#            process stays alive for the 10 s menu settle time.
+#   campaign log has `phase DataBuild -> CampaignStart`.
+#   battle   log has `Conflict Phase`.
+# Logs are `<game dir>/system.log.txt` (overwritten by every launch); the helper
+# archives the before/after copies into the run output directory.  Benign
+# `[core.assert] [error] DATA:` lines appear even on success - only the markers
+# plus process liveness decide PASS/FAIL.
+#
+# Exit codes: 0 = every requested case passed (or was skipped);
+#             1 = at least one FAIL;  2 = setup/usage error (no game dir, Steam
+#             missing, Proton/Xvfb missing, game already running, bad args).
+# Only processes started by this run are killed (Proton wrapper + its process
+# group, and the private Xvfb); the user's other games are never touched.
+#
+# Testing: launcher/tests/game-load-tests.sh covers this script with fake
+# Proton/Xvfb scripts and fake system.log.txt fixtures; real game validation
+# needs Steam running and is deliberately not part of the test suite.
+# ============================================================================
+
+set -uo pipefail
+
+# Directory of this script in the repo; the ~/.local/bin entry is a symlink into
+# the repo, so resolve the symlink before taking the dirname (same as the
+# launcher).  The tool folder is the parent of launcher/.
+_m2tw_self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || true)
+[ -n "$_m2tw_self" ] || _m2tw_self=${BASH_SOURCE[0]}
+SCRIPT_DIR=$(cd -- "$(dirname -- "$_m2tw_self")" >/dev/null 2>&1 && pwd -P)
+unset _m2tw_self
+TOOL_DIR=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)
+
+# --- optional user config (exported environment variables win over it) -----
+: "${M2TW_CONFIG_FILE:=${XDG_CONFIG_HOME:-$HOME/.config}/m2tw-latest-build.env}"
+if [ -r "$M2TW_CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$M2TW_CONFIG_FILE" || {
+        printf '[m2tw] warning: could not read %s; using defaults\n' "$M2TW_CONFIG_FILE" >&2
+    }
+fi
+
+# --- defaults (env / config file / command line override) ------------------
+: "${M2TW_STATE_DIR:=${XDG_STATE_HOME:-$HOME/.local/state}/m2tw-latest-build}"
+: "${M2TW_INSTALL_ROOT:=$HOME/.local/share/m2tw-builds/installs}"
+: "${M2TW_REX_GAME_DIR:=}"
+: "${M2TW_M2EX_GAME_DIR:=}"
+# Proton prefix + client install path used by the waitforexitandrun recipe.
+: "${M2TW_PROTON_DATA_PATH:=}"
+# Per-game Proton prefixes (v0.0022): M2EX needs its own Wine prefix; REX keeps
+# the proton-autogen "main" prefix.  A non-empty M2TW_PROTON_DATA_PATH overrides
+# both games (shared prefix), and the per-game values win over it.
+: "${M2TW_REX_PROTON_DATA_PATH:=}"
+: "${M2TW_M2EX_PROTON_DATA_PATH:=}"
+: "${M2TW_STEAM_INSTALL_PATH:=$HOME/.steam/steam}"
+# Advanced/testing hooks (documented in the env template; normally unset):
+: "${M2TW_TEST_STEAM_CHECK:=1}"
+: "${M2TW_TEST_PROTON_CMD:=}"
+: "${M2TW_TEST_XVFB_CMD:=}"
+: "${M2TW_TEST_DISPLAY:=}"
+: "${M2TW_TEST_OUT_ROOT:=}"
+: "${M2TW_TEST_KILL_GRACE_SEC:=5}"
+
+# Per-case timeouts (seconds) and the menu settle time from the contract.
+DEFAULT_TIMEOUT_MENU=90
+DEFAULT_TIMEOUT_CAMPAIGN=150
+DEFAULT_TIMEOUT_BATTLE=150
+MENU_SETTLE_SEC=10
+# Grace after a PASS before the game is stopped (contract: ~2 s).
+PASS_GRACE_SEC=2
+# How often the log/process state is polled.
+POLL_INTERVAL=0.5
+
+# --- tool version -----------------------------------------------------------
+# Same source of truth as the launcher: the root VERSION file, then
+# `git describe --tags --always` for checkouts without it, else "unknown".
+resolve_tool_version() {
+    local file="$TOOL_DIR/VERSION" value=""
+    if [ -r "$file" ]; then
+        value=$(sed -n '1p' "$file" 2>/dev/null | tr -d '[:space:]')
+    fi
+    if [ -z "$value" ] && command -v git >/dev/null 2>&1; then
+        value=$(git -C "$TOOL_DIR" describe --tags --always 2>/dev/null || true)
+    fi
+    printf '%s' "${value:-unknown}"
+}
+TOOL_VERSION=$(resolve_tool_version)
+
+# --- output helpers ---------------------------------------------------------
+say()  { printf '[m2tw] %s\n' "$*"; }
+warn() { printf '[m2tw] warning: %s\n' "$*" >&2; }
+
+# Progress/result lines: stdout in human mode, stderr when --test-json is used
+# (so stdout carries exactly one JSON document).
+note() {
+    if [ "$TEST_JSON" -eq 1 ]; then
+        printf '[m2tw] %s\n' "$*" >&2
+    else
+        printf '[m2tw] %s\n' "$*"
+    fi
+}
+
+# setup_error MESSAGE [HINT...] — configuration/platform error (exit 2).
+setup_error() {
+    local msg=$1
+    shift
+    printf '\n[m2tw] ERROR: %s\n' "$msg" >&2
+    local hint
+    for hint in "$@"; do
+        printf '  - %s\n' "$hint" >&2
+    done
+    exit 2
+}
+
+usage_error() {
+    printf 'error: %s (try --help)\n' "$*" >&2
+    exit 2
+}
+
+usage() {
+    cat <<'EOF'
+m2tw-game-load-test — opt-in headless game-load smoke tests for REX and M2EX.
+
+Launches an installed build through Proton on a private Xvfb display, waits for
+engine-log evidence that the requested screen loaded, stops the game and reports
+PASS/FAIL.  It runs only when a --test-* switch is given (the launcher forwards
+`m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all` here).
+
+Usage:
+  m2tw-game-load-test --test-menu|--test-campaign|--test-battle|--test-all
+      --test-game rex|m2ex|both        which game(s); default both
+      --test-rex-dir DIR               REX game folder (contains REX.exe)
+      --test-m2ex-dir DIR              M2EX game folder (contains M2EX.exe)
+      --test-mod PATH                  optional mod; both engines
+                                       (REX default: "data" = load the install's
+                                       own data folder as a mod)
+      --test-campaign-name NAME        default imperial_campaign
+      --test-battle-name NAME          default: REX custom/Battle_of_Asculum,
+                                       M2EX custom/agincourt
+      --test-timeout SEC               per case; defaults 90/150/150
+      --test-out DIR                   default: state dir/game-tests/<UTC time>
+      --test-display DISPLAY           reuse an existing X display (no Xvfb)
+      --test-json                      one JSON document on stdout (schema 1)
+  -h, --help                           show this help
+
+Defaults for the game folders, in order: --test-rex-dir / --test-m2ex-dir, then
+M2TW_REX_GAME_DIR / M2TW_M2EX_GAME_DIR (from ~/.config/m2tw-latest-build.env),
+then $M2TW_INSTALL_ROOT/rex and $M2TW_INSTALL_ROOT/m2ex.  A game whose folder or
+exe cannot be resolved is skipped with a warning when both are requested; asking
+for one explicitly makes a missing folder a setup error.
+
+Requirements: Steam must be running (both engines call SteamAPI_Init), Proton
+must be installed, and Xvfb must be available unless --test-display reuses a
+running display.  Proton is searched in ~/.steam/debian-installation and
+~/.steam/steam ("Proton - Experimental", then "Proton Hotfix"); the Proton
+prefix defaults to ~/Documents/Proton/env/main.
+
+Exit codes: 0 = all requested cases passed (or skipped); 1 = at least one FAIL;
+2 = setup/usage error (no game folder, Steam missing, Proton/Xvfb missing, the
+game is already running, bad arguments).  Tests are never run unless requested;
+launcher builds/installs are unaffected.
+
+Proton prefixes: REX uses $HOME/Documents/Proton/env/main and M2EX its own
+$HOME/Documents/Proton/env/m2ex prefix (Proton creates the latter on the first
+M2EX launch).  M2TW_PROTON_DATA_PATH overrides both; M2TW_REX_PROTON_DATA_PATH
+and M2TW_M2EX_PROTON_DATA_PATH win over it.  M2TW_STEAM_INSTALL_PATH overrides
+the Steam client path.
+
+Advanced/testing hooks (also in launcher/m2tw-latest-build.env): M2TW_TEST_STEAM_CHECK=0,
+M2TW_TEST_PROTON_CMD, M2TW_TEST_XVFB_CMD, M2TW_TEST_DISPLAY, M2TW_TEST_OUT_ROOT,
+M2TW_TEST_KILL_GRACE_SEC.  Output: per case <game>-<case>-console.log,
+<game>-<case>-system.log.txt and <game>-before-system.log.txt, plus summary.json
+when --test-json is used.
+EOF
+}
+
+# --- argument parsing -------------------------------------------------------
+NEED_MENU=0
+NEED_CAMPAIGN=0
+NEED_BATTLE=0
+TEST_ALL=0
+TEST_GAME=both
+TEST_REX_DIR_ARG=""
+TEST_M2EX_DIR_ARG=""
+TEST_MOD=""
+TEST_CAMPAIGN_NAME=imperial_campaign
+TEST_BATTLE_NAME=""
+TEST_TIMEOUT_OVERRIDE=""
+TEST_OUT=""
+TEST_DISPLAY_ARG=""
+TEST_JSON=0
+
+need_arg() { # OPTION COUNT
+    [ "$2" -ge 2 ] || usage_error "$1 needs a value"
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --test-menu)     NEED_MENU=1 ;;
+            --test-campaign) NEED_CAMPAIGN=1 ;;
+            --test-battle)   NEED_BATTLE=1 ;;
+            --test-all)      TEST_ALL=1 ;;
+            --test-json)     TEST_JSON=1 ;;
+            --test-game)
+                need_arg --test-game "$#"
+                TEST_GAME=$2
+                shift
+                ;;
+            --test-game=*) TEST_GAME=${1#*=} ;;
+            --test-rex-dir)
+                need_arg --test-rex-dir "$#"
+                TEST_REX_DIR_ARG=$2
+                shift
+                ;;
+            --test-rex-dir=*) TEST_REX_DIR_ARG=${1#*=} ;;
+            --test-m2ex-dir)
+                need_arg --test-m2ex-dir "$#"
+                TEST_M2EX_DIR_ARG=$2
+                shift
+                ;;
+            --test-m2ex-dir=*) TEST_M2EX_DIR_ARG=${1#*=} ;;
+            --test-mod)
+                need_arg --test-mod "$#"
+                TEST_MOD=$2
+                shift
+                ;;
+            --test-mod=*) TEST_MOD=${1#*=} ;;
+            --test-campaign-name)
+                need_arg --test-campaign-name "$#"
+                TEST_CAMPAIGN_NAME=$2
+                shift
+                ;;
+            --test-campaign-name=*) TEST_CAMPAIGN_NAME=${1#*=} ;;
+            --test-battle-name)
+                need_arg --test-battle-name "$#"
+                TEST_BATTLE_NAME=$2
+                shift
+                ;;
+            --test-battle-name=*) TEST_BATTLE_NAME=${1#*=} ;;
+            --test-timeout)
+                need_arg --test-timeout "$#"
+                TEST_TIMEOUT_OVERRIDE=$2
+                shift
+                ;;
+            --test-timeout=*) TEST_TIMEOUT_OVERRIDE=${1#*=} ;;
+            --test-out)
+                need_arg --test-out "$#"
+                TEST_OUT=$2
+                shift
+                ;;
+            --test-out=*) TEST_OUT=${1#*=} ;;
+            --test-display)
+                need_arg --test-display "$#"
+                TEST_DISPLAY_ARG=$2
+                shift
+                ;;
+            --test-display=*) TEST_DISPLAY_ARG=${1#*=} ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                usage_error "unknown option: $1"
+                ;;
+        esac
+        shift
+    done
+
+    case "$TEST_GAME" in
+        rex|m2ex|both) ;;
+        *) usage_error "invalid --test-game: $TEST_GAME (rex|m2ex|both)" ;;
+    esac
+    if [ -n "$TEST_TIMEOUT_OVERRIDE" ]; then
+        case "$TEST_TIMEOUT_OVERRIDE" in
+            ''|*[!0-9]*) usage_error "invalid --test-timeout: $TEST_TIMEOUT_OVERRIDE (whole seconds >= 1)" ;;
+        esac
+        [ "$TEST_TIMEOUT_OVERRIDE" -ge 1 ] || usage_error "invalid --test-timeout: $TEST_TIMEOUT_OVERRIDE (whole seconds >= 1)"
+    fi
+    case "$M2TW_TEST_KILL_GRACE_SEC" in
+        ''|*[!0-9]*)
+            warn "invalid M2TW_TEST_KILL_GRACE_SEC: $M2TW_TEST_KILL_GRACE_SEC (using 5)"
+            M2TW_TEST_KILL_GRACE_SEC=5
+            ;;
+    esac
+
+    # At least one case is required: this helper never runs on its own.
+    if [ "$TEST_ALL" -eq 1 ]; then
+        NEED_MENU=1
+        NEED_CAMPAIGN=1
+        NEED_BATTLE=1
+    fi
+    [ "$NEED_MENU$NEED_CAMPAIGN$NEED_BATTLE" = 000 ] && usage_error \
+        "no test case selected (use --test-menu, --test-campaign, --test-battle or --test-all)"
+
+    # Canonical case order, independent of the order on the command line.
+    CASES=()
+    [ "$NEED_MENU" -eq 1 ] && CASES+=(menu)
+    [ "$NEED_CAMPAIGN" -eq 1 ] && CASES+=(campaign)
+    [ "$NEED_BATTLE" -eq 1 ] && CASES+=(battle)
+}
+
+# --- small utilities --------------------------------------------------------
+now_ms() { date +%s%3N 2>/dev/null || printf '%s000' "$(date +%s)"; }
+utc_stamp() { date -u +%Y%m%dT%H%M%SZ; }
+utc_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+pid_alive() { kill -0 "$1" 2>/dev/null; }
+
+# json_quote VALUE -> a JSON string literal (quotes included).
+json_quote() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '"%s"' "$s"
+}
+
+# abs_dir DIR -> absolute path (echoes DIR unchanged when it does not exist).
+abs_dir() {
+    local dir=$1
+    if [ -d "$dir" ]; then
+        (cd -- "$dir" >/dev/null 2>&1 && pwd -P) || printf '%s' "$dir"
+    else
+        printf '%s' "$dir"
+    fi
+}
+
+# --- game resolution --------------------------------------------------------
+game_exe() {
+    case "$1" in
+        rex)  printf 'REX.exe' ;;
+        m2ex) printf 'M2EX.exe' ;;
+    esac
+}
+game_label() {
+    case "$1" in
+        rex)  printf 'REX' ;;
+        m2ex) printf 'M2EX' ;;
+    esac
+}
+
+# resolve_game_dir GAME -> the configured folder (may not exist yet).
+resolve_game_dir() {
+    local game=$1 dir=""
+    case "$game" in
+        rex)
+            if [ -n "$TEST_REX_DIR_ARG" ]; then
+                dir=$TEST_REX_DIR_ARG
+            elif [ -n "$M2TW_REX_GAME_DIR" ]; then
+                dir=$M2TW_REX_GAME_DIR
+            else
+                dir=$M2TW_INSTALL_ROOT/rex
+            fi
+            ;;
+        m2ex)
+            if [ -n "$TEST_M2EX_DIR_ARG" ]; then
+                dir=$TEST_M2EX_DIR_ARG
+            elif [ -n "$M2TW_M2EX_GAME_DIR" ]; then
+                dir=$M2TW_M2EX_GAME_DIR
+            else
+                dir=$M2TW_INSTALL_ROOT/m2ex
+            fi
+            ;;
+    esac
+    printf '%s' "$dir"
+}
+
+# game_available DIR GAME -> 0 when DIR exists and contains the game exe.
+game_available() {
+    local dir=$1 game=$2 exe
+    exe=$(game_exe "$game")
+    [ -n "$dir" ] && [ -d "$dir" ] && [ -f "$dir/$exe" ]
+}
+
+REX_DIR=""
+M2EX_DIR=""
+GAMES=()
+SKIPPED_GAMES=()
+
+resolve_games() {
+    local game dir exe
+    local -a candidates=()
+    case "$TEST_GAME" in
+        rex)  candidates=(rex) ;;
+        m2ex) candidates=(m2ex) ;;
+        both) candidates=(rex m2ex) ;;
+    esac
+    for game in "${candidates[@]}"; do
+        dir=$(resolve_game_dir "$game")
+        exe=$(game_exe "$game")
+        if game_available "$dir" "$game"; then
+            GAMES+=("$game")
+            case "$game" in
+                rex)  REX_DIR=$(abs_dir "$dir") ;;
+                m2ex) M2EX_DIR=$(abs_dir "$dir") ;;
+            esac
+        elif [ "$TEST_GAME" = both ]; then
+            # Default selection: skip a game that is not installed, with a warning.
+            SKIPPED_GAMES+=("$game")
+            warn "$(game_label "$game"): game folder not found ($dir, needs $exe) - skipping this game"
+        else
+            setup_error "$(game_label "$game") game folder not found: ${dir:-<empty>}" \
+                "The folder must contain $exe." \
+                "Pass --test-$( [ "$game" = rex ] && printf 'rex' || printf 'm2ex' )-dir DIR or set M2TW_$( [ "$game" = rex ] && printf 'REX' || printf 'M2EX' )_GAME_DIR."
+        fi
+    done
+    [ "${#GAMES[@]}" -gt 0 ] || setup_error "no game folder could be resolved" \
+        "Pass --test-rex-dir DIR / --test-m2ex-dir DIR or set M2TW_REX_GAME_DIR / M2TW_M2EX_GAME_DIR." \
+        "Install a build first (m2tw-latest-build with M2TW_INSTALL_AFTER_BUILD=1)."
+}
+
+# --- platform checks --------------------------------------------------------
+# pgrep powers the Steam/running-game checks; find powers the log freshness
+# gate.  Both are standard Linux tools, but fail with a clear setup error
+# instead of a misleading "Steam is not running".
+check_host_tools() {
+    local tool
+    for tool in pgrep find; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            setup_error "$tool was not found (required by the headless game-load tests)" \
+                "Install the standard process/file utilities (procps and findutils)."
+        fi
+    done
+}
+
+check_steam() {
+    [ "$M2TW_TEST_STEAM_CHECK" = 0 ] && return 0
+    if pgrep -x steam >/dev/null 2>&1 || pgrep -x steamwebhelper >/dev/null 2>&1; then
+        return 0
+    fi
+    setup_error "Steam is not running - start Steam first" \
+        "Both games call SteamAPI_Init and refuse to start without Steam." \
+        "The tests never start Steam themselves; start it, then re-run."
+}
+
+PROTON_CMD=()
+resolve_proton() {
+    PROTON_CMD=()
+    if [ -n "$M2TW_TEST_PROTON_CMD" ]; then
+        read -r -a PROTON_CMD <<<"$M2TW_TEST_PROTON_CMD"
+    else
+        local candidate
+        for candidate in \
+            "$HOME/.steam/debian-installation/steamapps/common/Proton - Experimental/proton" \
+            "$HOME/.steam/steam/steamapps/common/Proton - Experimental/proton" \
+            "$HOME/.steam/debian-installation/steamapps/common/Proton Hotfix/proton" \
+            "$HOME/.steam/steam/steamapps/common/Proton Hotfix/proton"; do
+            if [ -x "$candidate" ]; then
+                PROTON_CMD=("$candidate")
+                break
+            fi
+        done
+    fi
+    [ "${#PROTON_CMD[@]}" -gt 0 ] || setup_error "Proton was not found" \
+        "Looked in ~/.steam/debian-installation and ~/.steam/steam under steamapps/common (Proton - Experimental, Proton Hotfix)." \
+        "Install Proton from Steam (Steam -> Settings -> Compatibility), then re-run."
+    if ! command -v -- "${PROTON_CMD[0]}" >/dev/null 2>&1 && [ ! -x "${PROTON_CMD[0]}" ]; then
+        setup_error "Proton command is not runnable: ${PROTON_CMD[0]}" \
+            "Point M2TW_TEST_PROTON_CMD at the proton script (advanced/testing hook)."
+    fi
+}
+
+XVFB_CMD=()
+resolve_xvfb() {
+    XVFB_CMD=()
+    # Reusing an existing display needs no Xvfb at all.
+    if [ -n "$TEST_DISPLAY_ARG" ] || [ -n "$M2TW_TEST_DISPLAY" ]; then
+        return 0
+    fi
+    if [ -n "$M2TW_TEST_XVFB_CMD" ]; then
+        read -r -a XVFB_CMD <<<"$M2TW_TEST_XVFB_CMD"
+    elif command -v Xvfb >/dev/null 2>&1; then
+        XVFB_CMD=(Xvfb)
+    fi
+    [ "${#XVFB_CMD[@]}" -gt 0 ] || setup_error "Xvfb was not found" \
+        "Install Xvfb (e.g. package xvfb) or pass --test-display DISPLAY to reuse a running display." \
+        "The games need an X display; the private Xvfb display is only used by these tests."
+    if ! command -v -- "${XVFB_CMD[0]}" >/dev/null 2>&1 && [ ! -x "${XVFB_CMD[0]}" ]; then
+        setup_error "Xvfb command is not runnable: ${XVFB_CMD[0]}" \
+            "Point M2TW_TEST_XVFB_CMD at the Xvfb binary (advanced/testing hook)."
+    fi
+}
+
+# check_game_not_running GAME — refuse to touch a game the user already runs.
+check_game_not_running() {
+    local game=$1 exe hits
+    exe=$(game_exe "$game")
+    # Exact process-name match: the proven headless runs clean up with
+    # `pkill -x "REX.exe"`, so the engine process name is stable.  Matching the
+    # full command line would also hit editors/shells that merely mention the
+    # exe path.
+    if pgrep -x "$exe" >/dev/null 2>&1; then
+        hits=$(pgrep -a -x "$exe" 2>/dev/null | sed -n '1,3p' || true)
+        setup_error "a copy of $(game_label "$game") is already running - close the running game first" \
+            "Found: ${hits:-$exe}" \
+            "The tests must own the game process (they stop it afterwards)."
+    fi
+}
+
+# --- Xvfb display management ------------------------------------------------
+XVFB_PID=""
+DISPLAY_VALUE=""
+
+start_display() {
+    if [ -n "$TEST_DISPLAY_ARG" ]; then
+        DISPLAY_VALUE=$TEST_DISPLAY_ARG
+        note "reusing the existing X display $DISPLAY_VALUE"
+        return 0
+    fi
+    if [ -n "$M2TW_TEST_DISPLAY" ]; then
+        DISPLAY_VALUE=$M2TW_TEST_DISPLAY
+        note "reusing the existing X display $DISPLAY_VALUE (M2TW_TEST_DISPLAY)"
+        return 0
+    fi
+    local n display
+    display=""
+    for ((n = 90; n <= 120; n++)); do
+        if [ ! -e "/tmp/.X11-unix/X$n" ] && [ ! -e "/tmp/.X$n-lock" ]; then
+            display=":$n"
+            break
+        fi
+    done
+    [ -n "$display" ] || setup_error "could not find a free X display (:90-:120 are in use)" \
+        "Pass --test-display DISPLAY to reuse an existing display."
+    DISPLAY_VALUE=$display
+    "${XVFB_CMD[@]}" "$display" -screen 0 1280x1024x24 -nolisten tcp \
+        >"$OUT_DIR/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    if [ -n "$M2TW_TEST_XVFB_CMD" ]; then
+        # Fake/testing Xvfb: a plain script that must simply stay alive.
+        sleep 0.3
+        if ! pid_alive "$XVFB_PID"; then
+            XVFB_PID=""
+            setup_error "the Xvfb command exited immediately (see $OUT_DIR/xvfb.log)" \
+                "M2TW_TEST_XVFB_CMD is a testing hook; unset it for the real Xvfb."
+        fi
+    else
+        # Real Xvfb: wait (up to 5 s) for its X socket before launching games.
+        local waited=0
+        while [ "$waited" -lt 50 ] && [ ! -e "/tmp/.X11-unix/X${display#:}" ]; do
+            pid_alive "$XVFB_PID" || break
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        if ! pid_alive "$XVFB_PID" || [ ! -e "/tmp/.X11-unix/X${display#:}" ]; then
+            XVFB_PID=""
+            setup_error "Xvfb failed to start on $display (see $OUT_DIR/xvfb.log)" \
+                "Check that no stale lock file blocks the display, or pass --test-display DISPLAY."
+        fi
+    fi
+    note "started private Xvfb on $DISPLAY_VALUE"
+}
+
+# stop_xvfb — stop only the private Xvfb this run started.
+stop_xvfb() {
+    [ -n "$XVFB_PID" ] || return 0
+    local pid=$XVFB_PID
+    XVFB_PID=""
+    kill -TERM "$pid" 2>/dev/null || true
+    local i=0
+    while pid_alive "$pid" && [ "$i" -lt 30 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if pid_alive "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+# --- process-tree cleanup (only our own launch) -----------------------------
+USE_SETSID=0
+if command -v setsid >/dev/null 2>&1; then
+    USE_SETSID=1
+fi
+CURRENT_WRAPPER_PID=""
+CURRENT_GAME=""
+
+kill_tree() { # PID SIGNAL
+    local pid=$1 sig=$2 kids k
+    kids=$(pgrep -P "$pid" 2>/dev/null || true)
+    for k in $kids; do
+        kill_tree "$k" "$sig"
+    done
+    kill -"$sig" "$pid" 2>/dev/null || true
+}
+
+# stop_current_game — stop the Proton wrapper started by this run (and only it).
+# The wrapper is started through setsid, so a whole process group can be
+# signalled; the process-tree fallback covers hosts without setsid.
+stop_current_game() {
+    [ -n "$CURRENT_WRAPPER_PID" ] || return 0
+    local pid=$CURRENT_WRAPPER_PID
+    CURRENT_WRAPPER_PID=""
+    if [ "$USE_SETSID" -eq 1 ] && [ "$pid" -gt 1 ]; then
+        kill -TERM -- "-$pid" 2>/dev/null || true
+    else
+        kill_tree "$pid" TERM
+    fi
+    local i=0
+    while pid_alive "$pid" && [ "$i" -lt $((M2TW_TEST_KILL_GRACE_SEC * 10)) ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if pid_alive "$pid"; then
+        if [ "$USE_SETSID" -eq 1 ] && [ "$pid" -gt 1 ]; then
+            kill -KILL -- "-$pid" 2>/dev/null || true
+        else
+            kill_tree "$pid" KILL
+        fi
+        sleep 0.2
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+# kill_leftover_game_processes EXE BASELINE - stop engine processes this case
+# started whose parent/process group escaped the wrapper teardown.  Only
+# processes not present before the launch are touched (the preflight already
+# refuses to run when a copy of the game is already running).
+kill_leftover_game_processes() { # EXE BASELINE_PIDS
+    local exe=$1 baseline=$2 pid alive=0 p
+    local -a pids=()
+    for pid in $(pgrep -x "$exe" 2>/dev/null); do
+        case " $baseline " in *" $pid "*) continue ;; esac
+        pids+=("$pid")
+    done
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 30 ]; do
+        alive=0
+        for p in "${pids[@]}"; do
+            kill -0 "$p" 2>/dev/null && alive=1
+        done
+        [ "$alive" -eq 0 ] && return 0
+        sleep 0.1
+        i=$((i + 1))
+    done
+    kill -KILL "${pids[@]}" 2>/dev/null || true
+}
+
+# stop_proton_wineservers GAME — terminate the wineserver session of the
+# prefix this game uses.  Proton leaves wineserver running after a launch
+# (normally harmless), but a wineserver that outlives its private Xvfb can make
+# the next launch hang.  Only wineserver processes whose WINEPREFIX is this
+# game's prefix are touched, so other Proton applications are unaffected.
+stop_proton_wineservers() { # GAME
+    local game=$1 prefix pid env
+    prefix=$(proton_data_path_for "$game")
+    [ -n "$prefix" ] || return 0
+    prefix=${prefix%/}
+    for pid in $(pgrep -x wineserver 2>/dev/null); do
+        env=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null || true)
+        case "$env" in
+            *"WINEPREFIX=${prefix}"*) kill -TERM "$pid" 2>/dev/null || true ;;
+        esac
+    done
+}
+
+# cleanup — always run on exit, Ctrl+C or SIGTERM; idempotent.
+cleanup() {
+    stop_current_game
+    [ -n "$CURRENT_GAME" ] && stop_proton_wineservers "$CURRENT_GAME"
+    stop_xvfb
+}
+on_signal() {
+    printf '\n[m2tw] interrupted - stopping the test causes and cleaning up\n' >&2
+    cleanup
+    exit 130
+}
+trap cleanup EXIT
+trap on_signal INT TERM
+
+# --- engine command line ----------------------------------------------------
+# proton_data_path_for GAME - STEAM_COMPAT_DATA_PATH for that game (v0.0022).
+# REX keeps the proton-autogen prefix this machine already uses for REX.exe;
+# M2EX gets its own prefix (Proton creates it on the first M2EX launch) because
+# M2TW's Steam client state is not the same as Rome's in the shared prefix.
+proton_data_path_for() { # GAME
+    local game=$1 path=""
+    case "$game" in
+        rex)  path=$M2TW_REX_PROTON_DATA_PATH ;;
+        m2ex) path=$M2TW_M2EX_PROTON_DATA_PATH ;;
+    esac
+    if [ -z "$path" ]; then
+        if [ -n "$M2TW_PROTON_DATA_PATH" ]; then
+            path=$M2TW_PROTON_DATA_PATH
+        elif [ "$game" = m2ex ]; then
+            path="$HOME/Documents/Proton/env/m2ex"
+        else
+            path="$HOME/Documents/Proton/env/main"
+        fi
+    fi
+    printf '%s' "$path"
+}
+
+ENGINE_ARGS=()
+
+build_engine_args() { # GAME CASE
+    local game=$1 case_=$2 battle_name
+    ENGINE_ARGS=()
+    if [ -n "$TEST_BATTLE_NAME" ]; then
+        battle_name=$TEST_BATTLE_NAME
+    elif [ "$game" = rex ]; then
+        battle_name='custom/Battle_of_Asculum'
+    else
+        # M2EX ships the historical/custom battle worlds under battle/custom/.
+        battle_name='custom/agincourt'
+    fi
+    if [ "$game" = rex ]; then
+        ENGINE_ARGS=(-ne -nm -screen_res:1024,768)
+        # REX's -strat:/-battle: bypass needs an explicit setup path override.
+        # An installed build keeps its data tree in the game folder's data/
+        # directory, so load that directory as the mod root by default; a real
+        # mod (for example mods/R2) overrides it.
+        if [ -n "$TEST_MOD" ]; then
+            ENGINE_ARGS+=("-mod:$TEST_MOD")
+        else
+            ENGINE_ARGS+=("-mod:data")
+        fi
+        case "$case_" in
+            campaign) ENGINE_ARGS+=("-strat:$TEST_CAMPAIGN_NAME") ;;
+            battle)   ENGINE_ARGS+=("-battle:$battle_name" -ai) ;;
+        esac
+    else
+        ENGINE_ARGS=(--video.windowed)
+        [ -n "$TEST_MOD" ] && ENGINE_ARGS+=("--features.mod=$TEST_MOD")
+        case "$case_" in
+            campaign) ENGINE_ARGS+=("--misc.bypass_to_strategy=$TEST_CAMPAIGN_NAME") ;;
+            battle)   ENGINE_ARGS+=("--debug.bypass_to_battle=$battle_name" --ai.debug) ;;
+        esac
+    fi
+}
+
+# --- marker detection -------------------------------------------------------
+MARKER_TEXT=""
+
+detect_marker() { # CASE LOGFILE -> 0 and MARKER_TEXT when the marker is present
+    local case_=$1 log=$2
+    MARKER_TEXT=""
+    [ -r "$log" ] || return 1
+    case "$case_" in
+        menu)
+            grep -q -a -e 'phase ProcessInit -> DataBuild' -- "$log" 2>/dev/null || return 1
+            grep -q -a -e 'FrameStats' -- "$log" 2>/dev/null || return 1
+            MARKER_TEXT='phase ProcessInit -> DataBuild + FrameStats'
+            ;;
+        campaign)
+            grep -q -a -e 'phase DataBuild -> CampaignStart' -- "$log" 2>/dev/null || return 1
+            MARKER_TEXT='phase DataBuild -> CampaignStart'
+            ;;
+        battle)
+            grep -q -a -e 'Conflict Phase' -- "$log" 2>/dev/null || return 1
+            MARKER_TEXT='Conflict Phase'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+case_timeout() { # CASE -> seconds
+    if [ -n "$TEST_TIMEOUT_OVERRIDE" ]; then
+        printf '%s' "$TEST_TIMEOUT_OVERRIDE"
+        return 0
+    fi
+    case "$1" in
+        menu)     printf '%s' "$DEFAULT_TIMEOUT_MENU" ;;
+        campaign) printf '%s' "$DEFAULT_TIMEOUT_CAMPAIGN" ;;
+        battle)   printf '%s' "$DEFAULT_TIMEOUT_BATTLE" ;;
+    esac
+}
+
+# --- results ----------------------------------------------------------------
+RESULT_ROWS=()
+PASS_N=0
+FAIL_N=0
+SKIP_N=0
+ERROR_N=0
+
+# record_result GAME CASE STATUS MARKER DURATION EXIT_CODE CONSOLE SYSTEM DETAIL
+record_result() {
+    local game=$1 case_=$2 status=$3 marker=$4 duration=$5 exit_code=$6
+    local console=$7 system=$8 detail=$9
+    case "$status" in
+        pass)    PASS_N=$((PASS_N + 1)) ;;
+        fail)    FAIL_N=$((FAIL_N + 1)) ;;
+        skipped) SKIP_N=$((SKIP_N + 1)) ;;
+        *)       ERROR_N=$((ERROR_N + 1)) ;;
+    esac
+    local exit_json="null"
+    [ -n "$exit_code" ] && exit_json=$exit_code
+    RESULT_ROWS+=("$(printf '{"game":%s,"case":%s,"status":%s,"marker":%s,"durationSeconds":%s,"exitCode":%s,"consoleLog":%s,"systemLog":%s,"detail":%s}' \
+        "$(json_quote "$game")" "$(json_quote "$case_")" "$(json_quote "$status")" \
+        "$(json_quote "$marker")" "$duration" "$exit_json" \
+        "$(json_quote "$console")" "$(json_quote "$system")" "$(json_quote "$detail")")")
+}
+
+# --- one test case ----------------------------------------------------------
+# run_case GAME CASE GAMEDIR
+run_case() {
+    local game=$1 case_=$2 gamedir=$3
+    local label exe timeout console system_log system_copy
+    label=$(game_label "$game")
+    exe=$(game_exe "$game")
+    timeout=$(case_timeout "$case_")
+    console="$OUT_DIR/$game-$case_-console.log"
+    system_log="$gamedir/system.log.txt"
+    system_copy="$OUT_DIR/$game-$case_-system.log.txt"
+    build_engine_args "$game" "$case_"
+    PROTON_DATA_PATH=$(proton_data_path_for "$game")
+    if [ -n "$PROTON_DATA_PATH" ] && [ ! -d "$PROTON_DATA_PATH" ]; then
+        # Proton needs the STEAM_COMPAT_DATA_PATH directory to exist before it
+        # can take its pfx lock; create it for a first-time per-game prefix.
+        mkdir -p -- "$PROTON_DATA_PATH" 2>/dev/null || setup_error \
+            "cannot create the Proton prefix directory: $PROTON_DATA_PATH" \
+            "Check the path/permissions or set M2TW_PROTON_DATA_PATH."
+    fi
+
+    note "$label $case_: launching $exe (timeout ${timeout}s, display $DISPLAY_VALUE, prefix $PROTON_DATA_PATH)"
+    local start_ms
+    start_ms=$(now_ms)
+    # Freshness gate: system.log.txt is overwritten by every launch, but the
+    # previous case's log is still in place for a moment after this launch.  A
+    # marker only counts when the log was modified after this stamp (the file's
+    # nanosecond mtime wins over the stamp's) - otherwise an old log could turn
+    # a broken launch into a false PASS.
+    local baseline_pids
+    CURRENT_GAME=$game
+    baseline_pids=$(pgrep -x "$exe" 2>/dev/null | tr '\n' ' ')
+    local launch_stamp="$OUT_DIR/.launch-$game-$case_"
+    rm -f -- "$launch_stamp" 2>/dev/null || true
+    touch -- "$launch_stamp" 2>/dev/null || true
+
+    (
+        cd -- "$gamedir" || exit 98
+        export DISPLAY="$DISPLAY_VALUE"
+        export STEAM_COMPAT_DATA_PATH="$PROTON_DATA_PATH"
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH="$M2TW_STEAM_INSTALL_PATH"
+        if [ "$USE_SETSID" -eq 1 ]; then
+            exec setsid "${PROTON_CMD[@]}" waitforexitandrun "./$exe" "${ENGINE_ARGS[@]}"
+        else
+            exec "${PROTON_CMD[@]}" waitforexitandrun "./$exe" "${ENGINE_ARGS[@]}"
+        fi
+    ) >"$console" 2>&1 &
+    local wrapper=$!
+    CURRENT_WRAPPER_PID=$wrapper
+
+    local marker="" status="" detail="" exit_code="" alive elapsed_ms now
+    while :; do
+        now=$(now_ms)
+        elapsed_ms=$((now - start_ms))
+        alive=0
+        pid_alive "$wrapper" && alive=1
+        marker=""
+        if [ -r "$system_log" ] && \
+                find "$system_log" -newer "$launch_stamp" -print -quit 2>/dev/null | grep -q .; then
+            detect_marker "$case_" "$system_log" && marker=$MARKER_TEXT
+        fi
+
+        if [ -n "$marker" ] && [ "$alive" -eq 1 ]; then
+            if [ "$case_" = menu ] && [ "$elapsed_ms" -lt $((MENU_SETTLE_SEC * 1000)) ]; then
+                : # menu still needs the alive settle time; keep polling
+            else
+                status=pass
+                detail="marker '$marker' and the game was alive for ${elapsed_ms}ms"
+                break
+            fi
+        fi
+
+        if [ "$alive" -eq 0 ]; then
+            wait "$wrapper" 2>/dev/null
+            exit_code=$?
+            status=fail
+            detail="game exited before the $case_ marker (exit code $exit_code)"
+            break
+        fi
+
+        if [ "$elapsed_ms" -ge $((timeout * 1000)) ]; then
+            status=fail
+            detail="timeout after ${timeout}s waiting for the $case_ marker"
+            break
+        fi
+        sleep "$POLL_INTERVAL"
+    done
+
+    if [ "$status" = pass ]; then
+        # Contract: ~2 s grace after PASS, then stop the game.
+        sleep "$PASS_GRACE_SEC"
+    fi
+    local now2
+    now2=$(now_ms)
+    local duration
+    duration=$(awk -v a="$start_ms" -v b="$now2" 'BEGIN { printf "%.1f", (b - a) / 1000 }')
+
+    stop_current_game
+    kill_leftover_game_processes "$exe" "$baseline_pids"
+    stop_proton_wineservers "$game"
+
+    # Preserve the engine log for this case (before the next launch overwrites it).
+    if [ -r "$system_log" ]; then
+        cp -f -- "$system_log" "$system_copy" 2>/dev/null || warn "$label $case_: could not copy $system_log"
+    fi
+    rm -f -- "$launch_stamp" 2>/dev/null || true
+    if [ "$status" = fail ] && [ -r "$system_log" ]; then
+        local tail40
+        tail40=$(tail -n 40 -- "$system_log" 2>/dev/null | tr -d '\r' || true)
+        [ -n "$tail40" ] && detail="$detail; last log lines:
+$tail40"
+    fi
+
+    record_result "$game" "$case_" "$status" "$marker" "$duration" "$exit_code" \
+        "$console" "$system_copy" "$detail"
+
+    local duration_suffix
+    duration_suffix=$(printf '%ss' "$duration")
+    if [ "$status" = pass ]; then
+        note "$label $case_: PASS (${duration_suffix}, marker: $marker)"
+    else
+        note "$label $case_: FAIL (${duration_suffix}, $detail)"
+        if [ -r "$console" ] && [ ! -s "$console" ]; then
+            note "$label $case_: (console log empty; see $system_copy)"
+        fi
+    fi
+    return 0
+}
+
+# --- output directory + before logs ----------------------------------------
+OUT_DIR=""
+
+prepare_output_dir() {
+    local stamp
+    stamp=$(utc_stamp)
+    if [ -n "$TEST_OUT" ]; then
+        OUT_DIR=$TEST_OUT
+    elif [ -n "$M2TW_TEST_OUT_ROOT" ]; then
+        OUT_DIR=${M2TW_TEST_OUT_ROOT%/}/$stamp
+    else
+        OUT_DIR=$M2TW_STATE_DIR/game-tests/$stamp
+    fi
+    mkdir -p -- "$OUT_DIR" 2>/dev/null || setup_error "cannot create the output directory: $OUT_DIR" \
+        "Pass --test-out DIR with a writable folder."
+    OUT_DIR=$(abs_dir "$OUT_DIR")
+    [ -w "$OUT_DIR" ] || setup_error "the output directory is not writable: $OUT_DIR" \
+        "Pass --test-out DIR with a writable folder."
+}
+
+# archive_before_logs — copy an existing <game dir>/system.log.txt per game so a
+# failed launch can still be compared with what was there before (never move or
+# delete the original).
+archive_before_logs() {
+    local game dir
+    for game in "${GAMES[@]}"; do
+        case "$game" in
+            rex)  dir=$REX_DIR ;;
+            m2ex) dir=$M2EX_DIR ;;
+        esac
+        if [ -r "$dir/system.log.txt" ]; then
+            if cp -f -- "$dir/system.log.txt" "$OUT_DIR/$game-before-system.log.txt" 2>/dev/null; then
+                note "$(game_label "$game"): archived the previous system.log.txt as $game-before-system.log.txt"
+            else
+                warn "$(game_label "$game"): could not archive the previous system.log.txt (continuing)"
+            fi
+        else
+            note "$(game_label "$game"): no previous system.log.txt to archive (continuing)"
+        fi
+    done
+}
+
+# --- JSON report ------------------------------------------------------------
+build_json() { # STARTED_ISO FINISHED_ISO
+    local started=$1 finished=$2 rows="" sep="" row
+    for row in "${RESULT_ROWS[@]}"; do
+        rows+="$sep$row"
+        sep=","
+    done
+    local rex_json m2ex_json
+    rex_json=$(json_quote "$REX_DIR")
+    m2ex_json=$(json_quote "$M2EX_DIR")
+    printf '{"schema":1,"tool":"m2tw-latest-build","version":%s,"startedAt":%s,"finishedAt":%s,"gameDirs":{"rex":%s,"m2ex":%s},"results":[%s],"summary":{"pass":%d,"fail":%d,"skipped":%d,"error":%d}}\n' \
+        "$(json_quote "$TOOL_VERSION")" "$(json_quote "$started")" "$(json_quote "$finished")" \
+        "$rex_json" "$m2ex_json" "$rows" "$PASS_N" "$FAIL_N" "$SKIP_N" "$ERROR_N"
+}
+
+print_report() { # STARTED_ISO FINISHED_ISO
+    local started=$1 finished=$2 json
+    json=$(build_json "$started" "$finished")
+    # The summary file is best-effort (the contract calls it optional).
+    printf '%s\n' "$json" >"$OUT_DIR/summary.json" 2>/dev/null || true
+    if [ "$TEST_JSON" -eq 1 ]; then
+        printf '%s\n' "$json"
+    else
+        say ""
+        say "output: $OUT_DIR"
+        say "game-load tests: $PASS_N passed, $FAIL_N failed, $SKIP_N skipped, $ERROR_N error(s)"
+    fi
+    if [ "$FAIL_N" -gt 0 ] || [ "$ERROR_N" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# --- main -------------------------------------------------------------------
+main() {
+    parse_args "$@"
+    local started_iso
+    started_iso=$(utc_iso)
+
+    check_host_tools
+    resolve_games
+    check_steam
+    resolve_proton
+    resolve_xvfb
+    local game
+    for game in "${GAMES[@]}"; do
+        check_game_not_running "$game"
+    done
+
+    prepare_output_dir
+    archive_before_logs
+    local skipped_game
+    for skipped_game in "${SKIPPED_GAMES[@]}"; do
+        for case_ in "${CASES[@]}"; do
+            record_result "$skipped_game" "$case_" skipped "" 0.0 "" "" "" \
+                "game folder not resolved; see the startup warning"
+            note "$(game_label "$skipped_game") $case_: SKIP (game folder not resolved)"
+        done
+    done
+    start_display
+
+    local case_
+    for game in "${GAMES[@]}"; do
+        local gamedir
+        case "$game" in
+            rex)  gamedir=$REX_DIR ;;
+            m2ex) gamedir=$M2EX_DIR ;;
+        esac
+        for case_ in "${CASES[@]}"; do
+            run_case "$game" "$case_" "$gamedir"
+        done
+    done
+
+    stop_xvfb
+    local finished_iso
+    finished_iso=$(utc_iso)
+    print_report "$started_iso" "$finished_iso"
+    local rc=$?
+    return "$rc"
+}
+
+main "$@"
+exit $?

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "profile": "host",
+  "ok": false,
+  "present": ["git", "bash", "python3", "rsync", "curl"],
+  "missing": [
+    {
+      "command": "VBoxManage",
+      "packages": ["virtualbox"],
+      "required": true,
+      "reason": "needed to start the Windows build VM"
+    },
+    {
+      "command": "7z",
+      "packages": ["p7zip-full"],
+      "required": true,
+      "reason": "needed to pack/unpack build artifacts"
+    }
+  ],
+  "missing_optional": [
+    {
+      "command": "notify-send",
+      "packages": ["libnotify-bin"],
+      "required": false,
+      "reason": "desktop notifications"
+    }
+  ]
+}

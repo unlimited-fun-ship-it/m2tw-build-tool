@@ -1,0 +1,3371 @@
+#!/usr/bin/env bash
+# m2tw-latest-build — one-click "fetch latest from GitHub, then build" launcher.
+#
+# What it does, in order:
+#   1. checks the host build dependencies (launcher/m2tw-deps.sh --profile host)
+#      and, when any are missing, prints the missing list plus the planned
+#      package download/installed sizes (apt-get or pacman) and then follows
+#      M2TW_INSTALL_MISSING: prompt (ask [Y/n]), yes (install now) or no (fail
+#      with instructions);
+#   2. estimates the free space the requested branches/config/target need
+#      (see --space-plan: source mirrors, package sizes from previous runs,
+#      temp + guest estimate) and stops early when it cannot fit;
+#   3. checks commands, the local build pipeline and the locks;
+#   3. for every configured branch (M2TW_BRANCHES; --branches overrides,
+#      --branch forces a single branch) checks that this machine can read the
+#      private <owner>/<game-repo> repo and moves the branch's pipeline-owned source
+#      mirror to the newest commit of the branch; the upstream branch is
+#      force-pushed sometimes, so the mirror is reset hard rather than merged;
+#   4. skips a branch whose exact commit was already published for it (unless
+#      --force);
+#   5. runs the existing pipeline once per branch:
+#        rex-build.sh --source <mirror> --branch <branch> --config <config> \
+#                     --target <target> [--stop]
+#      which imports the source, starts the Windows 11 build VM, builds REX +
+#      M2EX, verifies the artifacts and publishes an immutable run;
+#   6. prints a per-branch aggregate summary, optionally installs the finished
+#      packages into the configured game directories (M2TW_INSTALL_AFTER_BUILD,
+#      through pipeline/rex-install-build.sh; M2TW_INSTALL_PROMPT=1 asks with a
+#      desktop dialog first; M2TW_BRANCH_REX_DIRS / M2TW_BRANCH_M2EX_DIRS give
+#      each branch its own install folder), and sends a desktop notification.
+#
+# With the user's permission, a build/dry run also checks the Windows build VM
+# first (launcher/m2tw-vm-setup.sh): it reports an installed manager/VM that is
+# missing and offers the guided setup - the recommended VirtualBox install plus
+# creating or being walked through a Windows VM, with the requirements including
+# the disk space (launcher/VM-SETUP.md).  M2TW_VM_SETUP=auto|1|0 controls that
+# check; --vm-check is the read-only report and --vm-setup runs the wizard.
+#
+# The build pipeline itself deliberately never fetches from the network (see
+# pipeline/PLAN.md: "Source acquisition: local clone/ZIP/directory only").  All
+# GitHub access lives in this host-side wrapper; the pipeline only ever sees a
+# clean local clone.
+#
+# Usage:
+#   m2tw-latest-build                fetch the newest commit of every configured
+#                                    branch and build it
+#   m2tw-latest-build --status       only report whether newer commits exist
+#   m2tw-latest-build --dry-run      fetch and validate, stop before building
+#   m2tw-latest-build --check-github only check GitHub repo access and the
+#                                    local gh/git login setup (read-only: no
+#                                    fetch, no build, no VM, no prompts; prints
+#                                    the GUI sign-in route when the login is
+#                                    missing)
+#   m2tw-latest-build --space-plan [--json]
+#                                     only estimate the disk space this build
+#                                     needs (read-only; exit 1 when it does
+#                                     not fit)
+#   m2tw-latest-build --vm-check [--json]
+#                                     only check (read-only, never prompts) that
+#                                     a VM manager and the Windows build VM
+#                                     exist; exit 1 when something is missing
+#   m2tw-latest-build --vm-setup    guided Windows build VM setup: with your
+#                                     permission reports the installed VM
+#                                     managers, offers to install VirtualBox and
+#                                     offers to create/guide a Windows VM
+#                                     (requirements incl. disk space; see
+#                                     launcher/VM-SETUP.md; needs a terminal or
+#                                     desktop session)
+#   m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all
+#                                     opt-in headless game-load smoke tests:
+#                                     launch the installed build on a private
+#                                     Xvfb display and wait for the engine-log
+#                                     evidence that the screen loaded; see
+#                                     launcher/m2tw-game-load-test --help
+#   m2tw-latest-build --force        rebuild even if the commit is already built
+#   m2tw-latest-build --branch NAME  build only NAME (single-branch mode)
+#   m2tw-latest-build --branches LIST  build exactly these branches (a b,c)
+#   m2tw-latest-build --no-wait      do not pause before the window closes
+#   m2tw-latest-build --version      print the tool version
+#   m2tw-latest-build --help         show this help
+#
+# Settings are environment variables or ~/.config/m2tw-latest-build.env:
+#   M2TW_REPO_URL      repo to fetch        default https://github.com/<owner>/<game-repo>.git
+#   M2TW_BRANCH        branch to fetch      default 2022 (single-branch fallback)
+#   M2TW_BRANCHES      branches to build    default $M2TW_BRANCH
+#   M2TW_GH_LOGIN      gui|prompt|yes|no    default prompt: GUI-first sign-in
+#                                            when the Build Manager is available
+#                                            (gui = open it directly; yes/no =
+#                                            terminal `gh auth login` flow)
+#   M2TW_GH_CMD        command              default gh (GitHub CLI used for the
+#                                            terminal sign-in and --check-github)
+#   M2TW_GUI_CMD       command              default: m2tw-build-manager from PATH,
+#                                            ~/.local/bin or the tool folder (the
+#                                            GUI sign-in window; fakes in tests)
+#   M2TW_GH_GUI_TIMEOUT seconds            default 300 (wait for the GUI sign-in)
+#   M2TW_GITHUB_CLIENT_ID  client id        optional, GUI only: enables the
+#                                            browser device-code sign-in in the
+#                                            Build Manager (default: empty)
+#   M2TW_CLONES_DIR    mirror parent        default <tool folder>/clones
+#   M2TW_CLONE_DIR     mirror override      default $M2TW_CLONES_DIR/m2tw-<branch>;
+#                                            @BRANCH@ is substituted per branch
+#   M2TW_PIPELINE_DIR  pipeline root        default the tool folder (parent of launcher/)
+#   M2TW_ARTIFACTS_ROOT published builds    default: pipeline config.env ARTIFACTS_ROOT
+#   M2TW_CONFIG        Fast|Debug|Release|Bench|Retail default Release
+#                       (Fast/Bench are dev configs: the pipeline uses the
+#                       native zip packager and publishes <GAME>-<Config>.zip)
+#   M2TW_TARGET        all|rex|m2ex         default all
+#   M2TW_STOP_VM       auto|1|0             default auto (stop only a VM this run started)
+#   M2TW_VM_SETUP      auto|1|0             default auto: with your permission,
+#                                            check the Windows build VM before a
+#                                            build/dry run (asks once in a
+#                                            terminal) and offer the guided setup;
+#                                            1 = always run the read-only check,
+#                                            0 = never check (launcher/VM-SETUP.md)
+#   M2TW_VM_NAME       VM name              default pipeline config.env VM_NAME
+#   M2TW_VM_SETUP_SH   helper path          default launcher/m2tw-vm-setup.sh (tests)
+#   M2TW_OPEN_ARTIFACTS  1|0                default 0 (open the folder on success)
+#   M2TW_NOTIFY        1|0                  default 1 (desktop notifications)
+#   M2TW_FORCE         1|0                  default 0 (rebuild even if published)
+#   M2TW_INSTALL_MISSING prompt|yes|no      default prompt (install missing host deps)
+#   M2TW_RETENTION_PER_BRANCH  N            exported as RETENTION_PER_BRANCH when set
+#   M2TW_RETENTION_RUNS        N            exported as RETENTION_RUNS when set
+#   M2TW_INSTALL_AFTER_BUILD   1|0          default 0 (install finished builds)
+#   M2TW_INSTALL_PROMPT        1|0          default 0 (ask before that install)
+#   M2TW_INSTALL_MODE          copy|inplace default copy
+#   M2TW_INSTALL_ROOT          dir          default $HOME/.local/share/m2tw-builds/installs
+#   M2TW_REX_GAME_DIR / M2TW_M2EX_GAME_DIR         install targets (empty = auto)
+#   M2TW_REX_VANILLA_DIR / M2TW_M2EX_VANILLA_DIR   copy-mode base copies
+#   M2TW_BRANCH_REX_DIRS / M2TW_BRANCH_M2EX_DIRS   per-branch install targets:
+#                                            "branch=/absolute/game/folder" entries
+#                                            separated by ";" (first "=" splits
+#                                            branch from folder; whitespace is
+#                                            trimmed; invalid entries only warn).
+#                                            A branch listed here is installed
+#                                            after a successful build of that
+#                                            branch even when
+#                                            M2TW_INSTALL_AFTER_BUILD=0, and its
+#                                            target wins over the global ones.
+#   M2TW_HEADLESS_TESTS 1|0                 default 0: run headless REX/M2EX
+#                                            game-load tests after a successful
+#                                            build that installed into a game
+#                                            folder (global auto-install or a
+#                                            per-branch target).  Failures only
+#                                            warn.  Edited in M2TW Build
+#                                            Manager -> "Headless Tests".
+#   M2TW_HEADLESS_TEST_GAMES "rex m2ex"      games to test (rex/m2ex subset)
+#   M2TW_HEADLESS_TEST_CASES "menu campaign battle"  tests to run
+#   M2TW_HEADLESS_TEST_CAMPAIGN imperial_campaign    campaign name
+#   M2TW_HEADLESS_TEST_BATTLE / ..._MOD / ..._TIMEOUT  optional test options
+#   M2TW_HEADLESS_TEST_OUT_ROOT / ..._DISPLAY  optional output/display
+#   M2TW_GAME_LOAD_TEST_SH helper path      default launcher/m2tw-game-load-test
+#   M2TW_MIN_FREE_GIB  disk reserve after the build   default 10
+#   M2TW_SPACE_CHECK   1|0                  default 1 (free-space build preflight)
+#   M2TW_EST_SOURCE_GB       per-branch source estimate when no mirror yet (GiB) 4.5
+#   M2TW_EST_PACKAGE_MULTIPLIER  published-package multiplier (verification temp) 2.5
+#   M2TW_EST_TEMP_GB         build temp/log headroom (GiB)                    1
+#   M2TW_EST_GUEST_GB        Windows guest build estimate (GiB)               20
+#   M2TW_GUEST_FREE_GB       known F: free space for the guest comparison (optional)
+#   M2TW_GIT_TIMEOUT   network timeout (s)  default 120
+#   M2TW_CLONE_TIMEOUT first-clone timeout  default 3600
+#   M2TW_STATE_DIR     logs + lock          default ~/.local/state/m2tw-latest-build
+#   M2TW_CONFIG_FILE   settings file        default ~/.config/m2tw-latest-build.env
+#
+# Exit codes mirror rex-build.sh: 0 ok/up-to-date, 2 usage, 3 preflight,
+# 4 source/fetch (including an unreadable GitHub repo or an unwritable path),
+# 5 VM/SSH, 6 bundle, 7 build, 8 verify, 9 publish, 75 already running.  With
+# several branches the first failing branch decides the exit code; branches
+# after it are reported as "not attempted".
+# --space-plan exits 0 when the estimate fits and 1 when it theoretically does
+# not (2 on usage errors); a real build refuses to start with exit 3.
+# --check-github exits 0 only when the repo access test works, otherwise 4.
+# --vm-check exits 0 when a VM manager and the build VM are ready and 1 when
+# something is missing (--json prints the report; the helper may also exit 2 on
+# usage errors or 3 on an environment error).  --vm-setup returns the helper's
+# exit code (0 = done or deliberately skipped, 1 = an attempted step failed,
+# 2 = usage/consent needed in a non-interactive environment).  In a build/dry
+# run a missing VM is only a warning: the pipeline reports the hard failure.
+# The --test-* modes exec launcher/m2tw-game-load-test and return its exit
+# codes: 0 = every requested game-load case passed (or a game was skipped),
+# 1 = at least one case failed, 2 = setup/usage error.
+
+set -uo pipefail
+
+APP_NAME="M2TW Auto-Build"
+APP_ICON_NAME="m2tw-autobuild"
+
+# Directory of this script in the repo.  The live ~/.local/bin entry is a
+# symlink into the repo, so resolve the symlink before taking the dirname.
+_m2tw_self=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null || true)
+[ -n "$_m2tw_self" ] || _m2tw_self=${BASH_SOURCE[0]}
+SCRIPT_DIR=$(cd -- "$(dirname -- "$_m2tw_self")" >/dev/null 2>&1 && pwd -P)
+unset _m2tw_self
+DEPS_SH="$SCRIPT_DIR/m2tw-deps.sh"
+# Opt-in after-build headless tests (v0.0022): the helper path is overridable
+# for tests/fakes; the real script lives next to this launcher.
+: "${M2TW_GAME_LOAD_TEST_SH:=$SCRIPT_DIR/m2tw-game-load-test}"
+GAME_LOAD_TEST_SH=$M2TW_GAME_LOAD_TEST_SH
+
+# --- optional user config (exported environment variables win over it) -----
+: "${M2TW_CONFIG_FILE:=${XDG_CONFIG_HOME:-$HOME/.config}/m2tw-latest-build.env}"
+if [ -r "$M2TW_CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$M2TW_CONFIG_FILE" || {
+        printf '[m2tw] warning: could not read %s; using defaults\n' "$M2TW_CONFIG_FILE" >&2
+    }
+fi
+
+# --- defaults (env / config file override any of these) --------------------
+: "${M2TW_REPO_URL:=https://github.com/<owner>/<game-repo>.git}"
+: "${M2TW_BRANCH:=2022}"
+: "${M2TW_BRANCHES:=}"
+# The tool folder is the parent of this launcher's directory, so the same file
+# works both in the repository and in an unpacked share kit (no build-machine
+# path is baked in).  A live ~/.local/bin symlink is resolved above.
+: "${M2TW_PIPELINE_DIR:=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)}"
+: "${M2TW_CLONES_DIR:=$M2TW_PIPELINE_DIR/clones}"
+: "${M2TW_CLONE_DIR:=}"
+: "${M2TW_CONFIG:=Release}"
+: "${M2TW_TARGET:=all}"
+: "${M2TW_STOP_VM:=auto}"
+: "${M2TW_OPEN_ARTIFACTS:=0}"
+: "${M2TW_NOTIFY:=1}"
+: "${M2TW_FORCE:=0}"
+: "${M2TW_MIN_FREE_GIB:=10}"
+: "${M2TW_GIT_TIMEOUT:=120}"
+: "${M2TW_CLONE_TIMEOUT:=3600}"
+: "${M2TW_STATE_DIR:=${XDG_STATE_HOME:-$HOME/.local/state}/m2tw-latest-build}"
+: "${M2TW_INSTALL_MISSING:=prompt}"
+: "${M2TW_RETENTION_PER_BRANCH:=}"
+: "${M2TW_RETENTION_RUNS:=}"
+: "${M2TW_INSTALL_AFTER_BUILD:=0}"
+: "${M2TW_INSTALL_PROMPT:=0}"
+: "${M2TW_INSTALL_MODE:=copy}"
+: "${M2TW_INSTALL_ROOT:=$HOME/.local/share/m2tw-builds/installs}"
+: "${M2TW_REX_GAME_DIR:=}"
+: "${M2TW_M2EX_GAME_DIR:=}"
+: "${M2TW_REX_VANILLA_DIR:=}"
+: "${M2TW_M2EX_VANILLA_DIR:=}"
+# Per-branch post-build install targets (v0.0017): "branch=/absolute/game/folder"
+# entries separated by ";".  A branch listed here is installed after a successful
+# build of that branch even when M2TW_INSTALL_AFTER_BUILD=0 and its target wins
+# over M2TW_REX_GAME_DIR / M2TW_M2EX_GAME_DIR.  Invalid entries only warn.
+: "${M2TW_BRANCH_REX_DIRS:=}"
+: "${M2TW_BRANCH_M2EX_DIRS:=}"
+# Opt-in headless game-load tests after a successful build that installed the
+# build into a game folder (v0.0022; M2TW Build Manager -> "Headless Tests").
+# Default 0 = the Auto Builder never runs them.  Failures only warn.
+: "${M2TW_HEADLESS_TESTS:=0}"
+: "${M2TW_HEADLESS_TEST_GAMES:=rex m2ex}"
+: "${M2TW_HEADLESS_TEST_CASES:=menu campaign battle}"
+: "${M2TW_HEADLESS_TEST_CAMPAIGN:=imperial_campaign}"
+: "${M2TW_HEADLESS_TEST_BATTLE:=}"
+# Default mod folder for the headless tests: "data" loads the install's
+# own data folder as a mod (the right choice for an unmodded/base-data build);
+# set a real mod (e.g. mods/R2) to test a modded install, or empty for M2EX
+# unmodded.
+: "${M2TW_HEADLESS_TEST_MOD:=data}"
+: "${M2TW_HEADLESS_TEST_TIMEOUT:=}"
+: "${M2TW_HEADLESS_TEST_OUT_ROOT:=}"
+: "${M2TW_HEADLESS_TEST_DISPLAY:=}"
+# Free-space planning (see --space-plan and the build preflight).
+: "${M2TW_SPACE_CHECK:=1}"
+: "${M2TW_EST_SOURCE_GB:=4.5}"
+: "${M2TW_EST_PACKAGE_MULTIPLIER:=2.5}"
+: "${M2TW_EST_TEMP_GB:=1}"
+: "${M2TW_EST_GUEST_GB:=20}"
+: "${M2TW_GUEST_FREE_GB:=}"
+# GitHub sign-in onboarding (see --check-github and check_github_access).
+# gui|prompt|yes|no: the GUI sign-in window is preferred when the Build Manager
+# is available; prompt/yes/no keep the terminal gh flow as the headless fallback.
+: "${M2TW_GH_LOGIN:=prompt}"
+: "${M2TW_GH_CMD:=gh}"
+# GUI sign-in window: M2TW_GUI_CMD overrides the Build Manager command (tests
+# point it at a fake); the wait for the GUI sign-in is bounded by
+# M2TW_GH_GUI_TIMEOUT seconds.
+: "${M2TW_GUI_CMD:=}"
+: "${M2TW_GH_GUI_TIMEOUT:=300}"
+# Windows build VM onboarding (v0.0017; helper launcher/m2tw-vm-setup.sh, guide
+# launcher/VM-SETUP.md).  auto = with the user's permission run a read-only
+# check once per build/dry run in a terminal and offer the guided setup when a
+# manager/VM is missing; 1 = always run the read-only check; 0 = never.
+: "${M2TW_VM_SETUP:=auto}"
+# Helper path override (tests/fakes); the real script lives next to this file.
+: "${M2TW_VM_SETUP_SH:=$SCRIPT_DIR/m2tw-vm-setup.sh}"
+VM_SETUP_SH=$M2TW_VM_SETUP_SH
+
+# --- tool version -----------------------------------------------------------
+# The root VERSION file is the single source of truth for this tool version.
+# `git describe --tags --always` is the fallback for a checkout without that
+# file (older versions, or an unpacked tree without the marker), and "unknown"
+# is the last resort.  M2TW_PIPELINE_DIR is the tool folder by default, so the
+# same lookup works in the repository and in an unpacked share kit.
+resolve_tool_version() {
+    local file="$M2TW_PIPELINE_DIR/VERSION" value=""
+    if [ -r "$file" ]; then
+        value=$(sed -n '1p' "$file" 2>/dev/null | tr -d '[:space:]')
+    fi
+    if [ -z "$value" ] && command -v git >/dev/null 2>&1; then
+        value=$(git -C "$M2TW_PIPELINE_DIR" describe --tags --always 2>/dev/null || true)
+    fi
+    printf '%s' "${value:-unknown}"
+}
+TOOL_VERSION=$(resolve_tool_version)
+
+# GitHub CLI used for the guided sign-in and --check-github.  Kept as a word
+# list so M2TW_GH_CMD can point at a wrapper/fake in tests; the default is the
+# plain `gh` on PATH.
+read -r -a GH_CMD <<<"${M2TW_GH_CMD:-gh}"
+
+# --- GUI sign-in window (the Build Manager) ---------------------------------
+# GitHub sign-in is GUI-first: the failure hints point at M2TW Build Manager ->
+# GitHub tab, and M2TW_GH_LOGIN=gui opens `m2tw-build-manager --github-signin`.
+# M2TW_GUI_CMD overrides the command (tests use a fake); otherwise the live
+# wrapper on PATH, in ~/.local/bin, or in the tool folder is used.  GUI_AVAILABLE
+# only says the wrapper exists; opening it also needs a graphical session.
+GUI_CMD=()
+GUI_AVAILABLE=0
+resolve_gui_command() {
+    local candidate
+    if [ -n "$M2TW_GUI_CMD" ]; then
+        read -r -a GUI_CMD <<<"$M2TW_GUI_CMD"
+        if [ "${#GUI_CMD[@]}" -gt 0 ] \
+                && command -v -- "${GUI_CMD[0]}" >/dev/null 2>&1; then
+            GUI_AVAILABLE=1
+        fi
+        return 0
+    fi
+    for candidate in \
+        "$(command -v m2tw-build-manager 2>/dev/null || true)" \
+        "$HOME/.local/bin/m2tw-build-manager" \
+        "$M2TW_PIPELINE_DIR/gui/m2tw-build-manager"; do
+        [ -n "$candidate" ] || continue
+        if [ -x "$candidate" ]; then
+            GUI_CMD=("$candidate")
+            GUI_AVAILABLE=1
+            return 0
+        fi
+    done
+    return 0
+}
+resolve_gui_command
+
+# gui_session_available — a graphical session can show the sign-in window.
+gui_session_available() {
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+# gui_login_possible — the Build Manager wrapper exists and can be displayed.
+gui_login_possible() {
+    [ "$GUI_AVAILABLE" -eq 1 ] && gui_session_available
+}
+
+# gui_signin_command_text — the exact command that opens the sign-in window.
+gui_signin_command_text() {
+    printf '%s --github-signin' "${GUI_CMD[*]}"
+}
+
+# gui_signin_hint_text — the GUI-first next step for a missing login.  Callers
+# only use this when GUI_AVAILABLE is set (the wrapper exists).
+gui_signin_hint_text() {
+    printf 'No terminal needed: open M2TW Build Manager -> GitHub tab (Sign in to GitHub), or run: %s' \
+        "$(gui_signin_command_text)"
+}
+
+# Reuse the pipeline's own artifacts location / VM name / guest minimum unless
+# told otherwise.
+ARTIFACTS_ROOT=""
+VM_NAME=""
+PIPELINE_GUEST_MIN_GB=""
+if [ -r "$M2TW_PIPELINE_DIR/pipeline/config.env" ]; then
+    while IFS= read -r line; do
+        case "$line" in
+            ARTIFACTS_ROOT=*) ARTIFACTS_ROOT=${line#*=} ;;
+            VM_NAME=*)        VM_NAME=${line#*=} ;;
+            MIN_GUEST_FREE_GB=*) PIPELINE_GUEST_MIN_GB=${line#*=} ;;
+        esac
+    done < <(bash -c 'source "$1" >/dev/null 2>&1; if [ -f "$2" ]; then source "$2" >/dev/null 2>&1; fi; printf "%s\n" "ARTIFACTS_ROOT=${ARTIFACTS_ROOT:-}" "VM_NAME=${VM_NAME:-windows11}" "MIN_GUEST_FREE_GB=${MIN_GUEST_FREE_GB:-}"' \
+                 _ "$M2TW_PIPELINE_DIR/pipeline/config.env" "$M2TW_PIPELINE_DIR/pipeline/config.local.env" 2>/dev/null || true)
+fi
+: "${M2TW_ARTIFACTS_ROOT:=${ARTIFACTS_ROOT:-$M2TW_PIPELINE_DIR/builds}}"
+: "${M2TW_VM_NAME:=${VM_NAME:-windows11}}"
+: "${PIPELINE_GUEST_MIN_GB:=${PIPELINE_GUEST_MIN_GB:-20}}"
+
+REX_BUILD="$M2TW_PIPELINE_DIR/pipeline/rex-build.sh"
+INSTALL_BUILD="$M2TW_PIPELINE_DIR/pipeline/rex-install-build.sh"
+STATE_DIR="$M2TW_STATE_DIR"
+LOG_FILE="$STATE_DIR/last-run.log"
+# File marking "the guided gh sign-in was already offered in this run"; main
+# points it at the state directory for write modes and at TMPDIR for --status.
+GH_LOGIN_OFFERED_FILE="$STATE_DIR/gh-login-offered"
+ICON=""
+for candidate in \
+    "$HOME/.local/share/icons/hicolor/scalable/apps/${APP_ICON_NAME}.svg" \
+    "/usr/share/icons/hicolor/scalable/apps/${APP_ICON_NAME}.svg"; do
+    [ -f "$candidate" ] && { ICON=$candidate; break; }
+done
+
+MODE=build
+NO_WAIT=0
+SPACE_JSON=0
+case "$M2TW_FORCE" in
+    1|yes|true) FORCE=1 ;;
+    *)          FORCE=0 ;;
+esac
+BRANCHES=()
+BRANCH_ARG=""
+BRANCHES_ARG=""
+BRANCH=""
+MIRROR=""
+CURRENT_BRANCH_INDEX=0
+HEAD_SHA=""
+REMOTE_SHA=""
+IN_BRANCH=0
+RESULT_FILE=""
+START_SECONDS=$SECONDS
+RUN_START_EPOCH=0
+VM_WAS_RUNNING=0
+# Parsed per-branch install targets (v0.0017): branch -> absolute game folder.
+# Filled by branch_dirs_init (called from parse_args); invalid entries only warn.
+declare -A BRANCH_INSTALL_DIRS_REX=()
+declare -A BRANCH_INSTALL_DIRS_M2EX=()
+
+# --- output / notification helpers -----------------------------------------
+set_title() {
+    if [ -w /dev/tty ] 2>/dev/null; then
+        { printf '\033]0;%s\007' "$1" >/dev/tty; } 2>/dev/null || true
+    fi
+}
+
+say()  { printf '[m2tw] %s\n' "$*"; }
+warn() { printf '[m2tw] warning: %s\n' "$*" >&2; }
+
+notify() {
+    local urgency=$1 title=$2 body=$3
+    [ "$M2TW_NOTIFY" = 1 ] || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local -a args=(--app-name "$APP_NAME" --urgency "$urgency" "$title" "$body")
+    [ -n "$ICON" ] && args=(--icon "$ICON" "${args[@]}")
+    if [ "$urgency" = critical ]; then
+        # A critical notification persists in Cinnamon until dismissed, so a
+        # later success closes it automatically (see dismiss_failure_notification)
+        # and a new failure replaces the previous bubble instead of stacking.
+        dismiss_failure_notification
+        local id=""
+        id=$(notify-send -p "${args[@]}" 2>/dev/null) || id=""
+        if [ -n "$id" ] && [ -d "$STATE_DIR" ]; then
+            printf '%s\n' "$id" >"$STATE_DIR/failure-notification-id" 2>/dev/null || true
+        fi
+    else
+        notify-send "${args[@]}" >/dev/null 2>&1 || true
+    fi
+}
+
+# Close the persistent failure bubble left by an earlier failed run, if any.
+# Called when a run finishes successfully (or finds everything already built),
+# so the desktop does not keep showing a stale failure.
+dismiss_failure_notification() {
+    local id_file="$STATE_DIR/failure-notification-id" id=""
+    [ -f "$id_file" ] || return 0
+    id=$(sed -n '1p' "$id_file" 2>/dev/null || true)
+    rm -f "$id_file" 2>/dev/null || true
+    [ -n "$id" ] || return 0
+    command -v gdbus >/dev/null 2>&1 || return 0
+    gdbus call --session --dest org.freedesktop.Notifications \
+        --object-path /org/freedesktop/Notifications \
+        --method org.freedesktop.Notifications.CloseNotification "$id" >/dev/null 2>&1 || true
+}
+
+pause_before_close() {
+    [ "$NO_WAIT" -eq 0 ] || return 0
+    [ "$MODE" = build ] || return 0
+    [ "$IN_BRANCH" -eq 0 ] || return 0   # one pause at the end, not per branch
+    [ -t 0 ] || return 0
+    printf '\nPress Enter to close this window... '
+    read -r _ || true
+}
+
+# finish CODE — leave the terminal window readable, then exit with CODE.
+finish() {
+    local code=$1
+    pause_before_close
+    exit "$code"
+}
+
+# fatal CODE MESSAGE [HINT...] — loud failure + notification + readable window.
+fatal() {
+    local code=$1 msg=$2
+    shift 2
+    printf '\n[m2tw] ERROR: %s\n' "$msg" >&2
+    local hint
+    for hint in "$@"; do
+        printf '  - %s\n' "$hint" >&2
+    done
+    if [ "$MODE" = build ]; then
+        notify critical "$APP_NAME failed" "$msg"
+    else
+        notify low "$APP_NAME $MODE failed" "$msg"
+    fi
+    finish "$code"
+}
+
+usage() {
+    cat <<'EOF'
+m2tw-latest-build — fetch the latest commits from the configured game source repository, then build them.
+
+Usage:
+  m2tw-latest-build                fetch the newest commit of every configured
+                                   branch and build it
+  m2tw-latest-build --status       only report whether newer commits exist
+  m2tw-latest-build --dry-run      fetch and validate, stop before building
+  m2tw-latest-build --check-github only check GitHub repo access and the local
+                                   gh/git login setup (read-only: prints the
+                                   tool version, the repo/branches, the gh
+                                   login state, the github.com git credential
+                                   helper, a `git ls-remote` access test and
+                                   the GUI sign-in route when the login is
+                                   missing; fetches/builds nothing and never
+                                   prompts)
+  m2tw-latest-build --space-plan [--json]
+                                   only estimate the disk space this build needs
+                                   (read-only; exit 1 when it does not fit)
+  m2tw-latest-build --vm-check [--json]
+                                   only check (read-only, never prompts) that a
+                                   VM manager and the Windows build VM exist;
+                                   exit 1 when something is missing
+  m2tw-latest-build --vm-setup     guided Windows build VM setup: with your
+                                   permission report the installed VM managers,
+                                   offer to install VirtualBox and offer to
+                                   create/guide a Windows VM (requirements incl.
+                                   disk space; launcher/VM-SETUP.md)
+  m2tw-latest-build --force        rebuild even if the commit is already built
+  m2tw-latest-build --branch NAME  build only NAME (single-branch mode)
+  m2tw-latest-build --branches LIST  build exactly these branches ("a b,c")
+  m2tw-latest-build --repo-url URL   fetch/build from URL instead of M2TW_REPO_URL
+  m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all
+                                   opt-in headless game-load smoke tests: launch
+                                   the installed build on a private Xvfb display
+                                   through Proton and wait for the engine-log
+                                   evidence that the requested screen loaded
+                                   (see launcher/m2tw-game-load-test --help)
+  m2tw-latest-build --no-wait      do not pause before the window closes
+  m2tw-latest-build --version      print the tool version and exit
+  m2tw-latest-build --help         show this help
+
+Branches come from M2TW_BRANCHES (space/comma-separated) in
+~/.config/m2tw-latest-build.env; --branch wins as single-branch mode, then
+--branches overrides the configured list.  A branch whose latest commit is
+already published is skipped unless --force; the run ends with an aggregate
+per-branch summary.
+
+Before building, the launcher checks the host dependencies with
+launcher/m2tw-deps.sh and, when some are missing, shows the missing list plus
+the planned package download/installed sizes (apt-get on Debian/Ubuntu/Mint,
+pacman on Arch/CachyOS).  M2TW_INSTALL_MISSING controls what happens:
+prompt = ask [Y/n], yes = install now, no = fail with instructions.
+
+With the user's permission it also checks the Windows build VM before a build
+or dry run (launcher/m2tw-vm-setup.sh): it reports whether a VM manager
+(VirtualBox, VMware, KVM/QEMU-libvirt, GNOME Boxes) and the expected build VM
+(M2TW_VM_NAME, default pipeline config.env VM_NAME, usually windows11) are
+present, and offers the guided setup - the recommended VirtualBox install plus
+creating or being walked through a Windows VM, with all the requirements
+including the disk space.  M2TW_VM_SETUP controls it: auto = ask once per build
+or dry run in a terminal (default), 1 = always run the read-only check,
+0 = never check.  --vm-check prints the read-only report, --vm-setup runs the
+wizard.  The tool never downloads Windows and never starts a VM for setup; the
+full guide is launcher/VM-SETUP.md.  A missing VM is only a warning here: the
+pipeline itself reports the hard VM/SSH failure.
+
+The private <owner>/<game-repo> repo needs a working GitHub login.  Sign-in is
+GUI-first when the M2TW Build Manager is available: the failure hints point at
+its GitHub tab ("Sign in to GitHub"), and M2TW_GH_LOGIN=gui opens
+`m2tw-build-manager --github-signin` and waits up to M2TW_GH_GUI_TIMEOUT
+seconds (default 300) for the login to appear before continuing.  The terminal
+`gh auth login` flow (M2TW_GH_LOGIN=prompt|yes|no, offered once, default
+prompt) is the headless/CLI fallback; it also runs `gh auth setup-git` when git
+has no github.com helper.  M2TW_GH_CMD overrides the gh binary and M2TW_GUI_CMD
+the Build Manager command.  M2TW_GITHUB_CLIENT_ID is optional and GUI-only: it
+enables the one-click browser device-code sign-in in the Build Manager (the
+GUI reads the same settings file).  Use --check-github for a read-only
+diagnosis.  The SSH URL (git@github.com:<owner>/<game-repo>.git) is an alternative
+to the gh login.
+
+It also estimates the free space this build needs (source mirrors, package
+sizes from previous matching runs, build temp and the Windows guest estimate)
+and refuses to start when a filesystem would be left with less than
+M2TW_MIN_FREE_GIB free (override with M2TW_SPACE_CHECK=0).  --space-plan prints
+the same estimate without fetching, building or starting the VM.  The estimate
+can be tuned with M2TW_EST_SOURCE_GB (4.5), M2TW_EST_PACKAGE_MULTIPLIER (2.5),
+M2TW_EST_TEMP_GB (1), M2TW_EST_GUEST_GB (20) and M2TW_GUEST_FREE_GB (optional
+known guest F: free space, for the comparison).
+
+M2TW_CONFIG accepts Fast, Debug, Release, Bench or Retail (default Release).
+Fast and Bench are development configurations: upstream build.py cannot select
+them, so the pipeline uses the tool's native zip packager and publishes
+<GAME>-Fast.zip / <GAME>-Bench.zip. Debug/Release/Retail keep the upstream
+build.py packaging and publish <GAME>-<Config>.7z.
+
+With M2TW_INSTALL_AFTER_BUILD=1 the finished packages are installed after a
+successful build (M2TW_INSTALL_MODE copy|inplace into M2TW_REX_GAME_DIR /
+M2TW_M2EX_GAME_DIR); M2TW_INSTALL_PROMPT=1 asks with a desktop dialog first.
+M2TW_BRANCH_REX_DIRS / M2TW_BRANCH_M2EX_DIRS give individual branches their own
+install folders ("branch=/absolute/game/folder" entries separated by ";"):
+a branch listed there is installed after every successful build of that branch
+even when M2TW_INSTALL_AFTER_BUILD=0, and its folder wins over the global ones.
+The M2TW Build Manager's Games tab edits the same settings, and its
+"Headless Tests" tab edits the optional after-build tests described below.
+
+It is safe to double-click more than once: a second launch while a build is
+running reports that a build is in progress instead of starting another one.
+
+The Auto Builder can optionally run headless game-load smoke tests after a
+successful build that installed into a game folder: M2TW_HEADLESS_TESTS=1
+(default 0).  M2TW_HEADLESS_TEST_GAMES (rex m2ex) and
+M2TW_HEADLESS_TEST_CASES (menu campaign battle) choose the games/tests;
+M2TW_HEADLESS_TEST_CAMPAIGN, ..._BATTLE, ..._MOD, ..._TIMEOUT, ..._OUT_ROOT and
+..._DISPLAY tune them.  A failing test only prints a warning; the build result
+is unaffected.  The same settings are editable in M2TW Build Manager ->
+"Headless Tests".
+
+Manual tests are OFF unless one of --test-menu, --test-campaign, --test-battle
+or --test-all is passed.  Then the launcher only
+forwards every argument to launcher/m2tw-game-load-test, which launches the
+installed game through Proton on a private Xvfb display (Steam must already be
+running), waits for the engine-log markers of the requested screen, stops the
+game it started and reports PASS/FAIL (JSON with --test-json; exit 0 pass/
+skipped, 1 failed case, 2 setup error).  --test-game selects rex, m2ex or both;
+--test-rex-dir/--test-m2ex-dir override the game folders; --test-mod,
+--test-campaign-name, --test-battle-name, --test-timeout, --test-out and
+--test-display tune the cases.  Nothing is built or installed by these modes.
+See the "headless game-load tests" section in the env template.
+
+Settings live in ~/.config/m2tw-latest-build.env (see the comments in that
+file) or in exported environment variables.  Everything the build itself uses
+is the REX/M2EX pipeline at ${M2TW_PIPELINE_DIR}/pipeline (the tool folder's
+"pipeline" directory); this launcher only owns the GitHub fetch, dependency
+preflight, post-build install and the notification/summary layer.
+
+Published builds are under ${M2TW_ARTIFACTS_ROOT}/, one per branch:
+  branches/<branch>      newest published build of that branch
+  latest                 newest published build overall
+  runs/<run-id>/         packages + manifest + build log for one build
+
+Exit codes: 0 ok/up-to-date, 2 usage, 3 preflight, 4 source/fetch (including
+an unreadable GitHub repo or an unwritable path), 5 VM/SSH, 6 bundle transfer,
+7 build, 8 verification, 9 publish, 75 already running.  --check-github exits
+0 only when the repository access test works, otherwise 4.  --vm-check exits 0
+when the manager and build VM are ready and 1 when something is missing;
+--vm-setup returns the helper's code (0 done/skipped, 1 failed, 2 usage or a
+consent prompt needed without a terminal).
+EOF
+    printf '\nm2tw-latest-build %s\n' "$TOOL_VERSION"
+}
+
+# --- argument parsing -------------------------------------------------------
+# normalize_branches — fill BRANCHES from, in order of precedence:
+#   --branch NAME (single branch), --branches LIST, M2TW_BRANCHES, M2TW_BRANCH
+normalize_branches() {
+    local spec
+    if [ -n "$BRANCH_ARG" ]; then
+        BRANCHES=("$BRANCH_ARG")
+        return 0
+    fi
+    if [ -n "$BRANCHES_ARG" ]; then
+        spec=$BRANCHES_ARG
+    elif [ -n "$M2TW_BRANCHES" ]; then
+        spec=$M2TW_BRANCHES
+    else
+        spec=$M2TW_BRANCH
+    fi
+    spec=${spec//,/ }
+    read -r -a BRANCHES <<<"$spec"
+}
+
+validate_branches() {
+    local b
+    local -a unique=()
+    local seen=" "
+    if [ "${#BRANCHES[@]}" -eq 0 ]; then
+        printf 'error: no branches configured (set M2TW_BRANCHES or use --branch/--branches)\n' >&2
+        exit 2
+    fi
+    for b in "${BRANCHES[@]}"; do
+        case "$b" in
+            ''|*[!A-Za-z0-9._/-]*|*..*)
+                printf 'error: invalid branch name: %s\n' "$b" >&2
+                exit 2
+                ;;
+        esac
+        case "$seen" in
+            *" $b "*) continue ;;
+        esac
+        seen+=" $b "
+        unique+=("$b")
+    done
+    BRANCHES=("${unique[@]}")
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --status)      MODE=status ;;
+            --dry-run)     MODE=dry-run ;;
+            --check-github) MODE=check-github ;;
+            --space-plan)  MODE=space-plan ;;
+            --vm-check)    MODE=vm-check ;;
+            --vm-setup)    MODE=vm-setup ;;
+            --json)        SPACE_JSON=1 ;;
+            --version)
+                printf 'm2tw-latest-build %s\n' "$TOOL_VERSION"
+                exit 0
+                ;;
+            --force)    FORCE=1 ;;
+            --no-wait)  NO_WAIT=1 ;;
+            --branch)
+                [ "$#" -ge 2 ] || { printf 'error: --branch needs a name\n' >&2; exit 2; }
+                BRANCH_ARG=$2
+                shift
+                ;;
+            --branch=*)
+                BRANCH_ARG=${1#*=}
+                ;;
+            --branches)
+                [ "$#" -ge 2 ] || { printf 'error: --branches needs a list\n' >&2; exit 2; }
+                BRANCHES_ARG=$2
+                shift
+                ;;
+            --branches=*)
+                BRANCHES_ARG=${1#*=}
+                ;;
+            --repo-url)
+                [ "$#" -ge 2 ] || { printf 'error: --repo-url needs a URL
+' >&2; exit 2; }
+                M2TW_REPO_URL=$2
+                shift
+                ;;
+            --repo-url=*)
+                M2TW_REPO_URL=${1#*=}
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                printf 'error: unknown option: %s (try --help)\n' "$1" >&2
+                exit 2
+                ;;
+        esac
+        shift
+    done
+
+    normalize_branches
+    validate_branches
+    if [ -z "${M2TW_REPO_URL:-}" ]; then
+        printf 'error: the source repository URL is empty (set M2TW_REPO_URL or pass --repo-url)\n' >&2
+        exit 2
+    fi
+    # Per-branch install targets (M2TW_BRANCH_REX_DIRS / M2TW_BRANCH_M2EX_DIRS):
+    # parsed once here, invalid entries only warn (never fatal).
+    branch_dirs_init
+
+    case "$M2TW_CONFIG" in
+        Fast|Debug|Release|Bench|Retail) ;;
+        Debug-san|Bench-clang|Retail-clang)
+            printf 'error: unsupported M2TW_CONFIG: %s - clang configurations need ClangCL + clang vcpkg triplets; not supported by this tool; see upstream docs/HOW_COMPILE.md\n' "$M2TW_CONFIG" >&2
+            exit 2
+            ;;
+        *) printf 'error: invalid M2TW_CONFIG: %s (Fast|Debug|Release|Bench|Retail)\n' "$M2TW_CONFIG" >&2; exit 2 ;;
+    esac
+    case "$M2TW_TARGET" in
+        all|rex|m2ex|romans|rtw|medieval2|m2) ;;
+        *) printf 'error: invalid M2TW_TARGET: %s\n' "$M2TW_TARGET" >&2; exit 2 ;;
+    esac
+    case "$M2TW_STOP_VM" in
+        auto|1|0|yes|no|true|false) ;;
+        *) printf 'error: invalid M2TW_STOP_VM: %s (auto|1|0)\n' "$M2TW_STOP_VM" >&2; exit 2 ;;
+    esac
+    case "$M2TW_FORCE" in
+        1|0|yes|no|true|false) ;;
+        *) printf 'error: invalid M2TW_FORCE: %s (1|0)\n' "$M2TW_FORCE" >&2; exit 2 ;;
+    esac
+    case "$M2TW_INSTALL_MISSING" in
+        prompt|yes|no) ;;
+        *) printf 'error: invalid M2TW_INSTALL_MISSING: %s (prompt|yes|no)\n' "$M2TW_INSTALL_MISSING" >&2; exit 2 ;;
+    esac
+    case "$M2TW_GH_LOGIN" in
+        gui|prompt|yes|no) ;;
+        *) printf 'error: invalid M2TW_GH_LOGIN: %s (gui|prompt|yes|no)\n' "$M2TW_GH_LOGIN" >&2; exit 2 ;;
+    esac
+    case "$M2TW_GH_GUI_TIMEOUT" in
+        ''|*[!0-9]*) printf 'error: invalid M2TW_GH_GUI_TIMEOUT: %s (seconds >= 1)\n' "$M2TW_GH_GUI_TIMEOUT" >&2; exit 2 ;;
+    esac
+    [ "$M2TW_GH_GUI_TIMEOUT" -ge 1 ] || {
+        printf 'error: invalid M2TW_GH_GUI_TIMEOUT: %s (seconds >= 1)\n' "$M2TW_GH_GUI_TIMEOUT" >&2
+        exit 2
+    }
+    # Windows build VM onboarding: auto asks once per build/dry run in a
+    # terminal, 1 always runs the read-only check, 0 never checks.
+    case "$M2TW_VM_SETUP" in
+        auto) M2TW_VM_SETUP=auto ;;
+        1|yes|true)  M2TW_VM_SETUP=1 ;;
+        0|no|false)  M2TW_VM_SETUP=0 ;;
+        *) printf 'error: invalid M2TW_VM_SETUP: %s (auto|1|0)\n' "$M2TW_VM_SETUP" >&2; exit 2 ;;
+    esac
+    case "$M2TW_INSTALL_MODE" in
+        copy|inplace) ;;
+        *) printf 'error: invalid M2TW_INSTALL_MODE: %s (copy|inplace)\n' "$M2TW_INSTALL_MODE" >&2; exit 2 ;;
+    esac
+    case "$M2TW_INSTALL_AFTER_BUILD" in
+        1|yes|true)  M2TW_INSTALL_AFTER_BUILD=1 ;;
+        0|no|false)  M2TW_INSTALL_AFTER_BUILD=0 ;;
+        *) printf 'error: invalid M2TW_INSTALL_AFTER_BUILD: %s (1|0)\n' "$M2TW_INSTALL_AFTER_BUILD" >&2; exit 2 ;;
+    esac
+    case "$M2TW_INSTALL_PROMPT" in
+        1|yes|true)  M2TW_INSTALL_PROMPT=1 ;;
+        0|no|false)  M2TW_INSTALL_PROMPT=0 ;;
+        *) printf 'error: invalid M2TW_INSTALL_PROMPT: %s (1|0)\n' "$M2TW_INSTALL_PROMPT" >&2; exit 2 ;;
+    esac
+    local n
+    for n in "$M2TW_RETENTION_PER_BRANCH" "$M2TW_RETENTION_RUNS"; do
+        [ -n "$n" ] || continue
+        case "$n" in
+            ''|*[!0-9]*) printf 'error: retention values must be integers >= 1: %s\n' "$n" >&2; exit 2 ;;
+        esac
+        [ "$n" -ge 1 ] || { printf 'error: retention values must be >= 1: %s\n' "$n" >&2; exit 2; }
+    done
+    case "$M2TW_SPACE_CHECK" in
+        1|yes|true)  M2TW_SPACE_CHECK=1 ;;
+        0|no|false)  M2TW_SPACE_CHECK=0 ;;
+        *) printf 'error: invalid M2TW_SPACE_CHECK: %s (1|0)\n' "$M2TW_SPACE_CHECK" >&2; exit 2 ;;
+    esac
+    space_validate_number M2TW_EST_SOURCE_GB "$M2TW_EST_SOURCE_GB" 0
+    space_validate_number M2TW_EST_PACKAGE_MULTIPLIER "$M2TW_EST_PACKAGE_MULTIPLIER" 0
+    space_validate_number M2TW_EST_TEMP_GB "$M2TW_EST_TEMP_GB" 1
+    space_validate_number M2TW_EST_GUEST_GB "$M2TW_EST_GUEST_GB" 1
+    if [ -n "$M2TW_GUEST_FREE_GB" ]; then
+        space_validate_number M2TW_GUEST_FREE_GB "$M2TW_GUEST_FREE_GB" 1
+    fi
+    if [ "$SPACE_JSON" -eq 1 ] && [ "$MODE" != space-plan ] && [ "$MODE" != vm-check ]; then
+        printf 'error: --json is only valid with --space-plan or --vm-check\n' >&2
+        exit 2
+    fi
+}
+
+# --- branch-specific paths --------------------------------------------------
+branch_slug() { printf '%s' "${1//\//_}"; }
+branch_link_name() { printf '%s' "${BRANCH//\//_}"; }
+
+# mirror_for_branch — the pipeline-owned local source mirror for BRANCH.
+# A configured M2TW_CLONE_DIR may contain @BRANCH@ (multi-branch); without the
+# placeholder it is used verbatim for a single branch and suffixed per branch
+# when several branches are built (keeping the old single-branch default).
+mirror_for_branch() { # BRANCH
+    local b=$1 slug
+    slug=$(branch_slug "$b")
+    if [[ "$M2TW_CLONE_DIR" == *"@BRANCH@"* ]]; then
+        printf '%s' "${M2TW_CLONE_DIR//@BRANCH@/$slug}"
+    elif [ -n "$M2TW_CLONE_DIR" ]; then
+        if [ "${#BRANCHES[@]}" -eq 1 ]; then
+            printf '%s' "$M2TW_CLONE_DIR"
+        else
+            printf '%s-%s' "$M2TW_CLONE_DIR" "$slug"
+        fi
+    else
+        printf '%s/m2tw-%s' "${M2TW_CLONES_DIR%/}" "$slug"
+    fi
+}
+
+# --- per-branch install targets (v0.0017) -----------------------------------
+# M2TW_BRANCH_REX_DIRS / M2TW_BRANCH_M2EX_DIRS accept ';'-separated
+# "BRANCH=/absolute/game/folder" entries.  Each entry is split on the FIRST '=',
+# whitespace around the branch and folder is trimmed and empty segments are
+# ignored (so a trailing ';' is fine).  A malformed entry or a relative folder
+# is ignored - never fatal - and reported in one warning per key.  Branch names
+# containing ';' or '=' are unsupported (the GUI refuses to save them); '~' is
+# not expanded, so a '~/...' folder counts as relative.
+branch_dirs_trim() { # VALUE -> VALUE without leading/trailing whitespace
+    local value=$1
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    printf '%s' "$value"
+}
+
+# branch_dirs_parse KEY VALUE ASSOCNAME - fill the associative array named
+# ASSOCNAME with branch -> absolute folder parsed from VALUE.
+branch_dirs_parse() { # KEY VALUE ASSOCNAME
+    local key=$1 value=$2 out=$3
+    local rest=$value entry branch dir invalid=0 first=""
+    local -n target=$out
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *';'*) entry=${rest%%;*}; rest=${rest#*;} ;;
+            *)     entry=$rest; rest="" ;;
+        esac
+        entry=$(branch_dirs_trim "$entry")
+        [ -n "$entry" ] || continue          # empty segments are ignored
+        case "$entry" in
+            *=*) ;;
+            *)
+                invalid=$((invalid + 1))
+                [ -n "$first" ] || first=$entry
+                continue
+                ;;
+        esac
+        branch=$(branch_dirs_trim "${entry%%=*}")
+        dir=$(branch_dirs_trim "${entry#*=}")
+        if [ -z "$branch" ] || [ -z "$dir" ]; then
+            invalid=$((invalid + 1))
+            [ -n "$first" ] || first=$entry
+            continue
+        fi
+        case "$dir" in
+            /*) ;;
+            *)
+                invalid=$((invalid + 1))
+                [ -n "$first" ] || first=$entry
+                continue
+                ;;
+        esac
+        target[$branch]=$dir
+    done
+    if [ "$invalid" -gt 0 ]; then
+        local noun=entries
+        [ "$invalid" -eq 1 ] && noun=entry
+        warn "$key: ignoring $invalid invalid $noun (first: '$first'); entries are 'BRANCH=/absolute/game/folder' separated by ';' (relative DIRs are not supported and '~' is not expanded)"
+    fi
+}
+
+# branch_dirs_init - (re)fill the branch -> folder maps from the two env keys.
+# Called once from parse_args; invalid entries only warn (never fatal).
+branch_dirs_init() {
+    BRANCH_INSTALL_DIRS_REX=()
+    BRANCH_INSTALL_DIRS_M2EX=()
+    branch_dirs_parse M2TW_BRANCH_REX_DIRS  "$M2TW_BRANCH_REX_DIRS"  BRANCH_INSTALL_DIRS_REX
+    branch_dirs_parse M2TW_BRANCH_M2EX_DIRS "$M2TW_BRANCH_M2EX_DIRS" BRANCH_INSTALL_DIRS_M2EX
+}
+
+# branch_dir_for GAME [BRANCH] - the configured per-branch folder for the
+# current BRANCH (or for BRANCH), empty when the branch has no target for GAME.
+branch_dir_for() { # GAME [BRANCH]
+    local game=$1 b=${2:-${BRANCH:-}} dir=""
+    [ -n "$b" ] || return 0
+    case "$game" in
+        rex)  [ -n "${BRANCH_INSTALL_DIRS_REX[$b]+x}" ]  && dir=${BRANCH_INSTALL_DIRS_REX[$b]} ;;
+        m2ex) [ -n "${BRANCH_INSTALL_DIRS_M2EX[$b]+x}" ] && dir=${BRANCH_INSTALL_DIRS_M2EX[$b]} ;;
+    esac
+    printf '%s' "$dir"
+}
+
+# --- eager setup: transcript + single-instance lock -------------------------
+init_state() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || {
+        printf 'error: cannot create state directory: %s\n' "$STATE_DIR" >&2
+        exit 3
+    }
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
+    local f
+    for f in "$LOG_FILE" "$STATE_DIR/pipeline-console.log"; do
+        if [ -f "$f" ] && [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+            mv -f "$f" "$f.1" 2>/dev/null || true
+        fi
+    done
+}
+
+# The lock is taken after preflight (see main): helpers started before it may
+# leave daemons behind, and a daemon inheriting the lock descriptor would keep
+# holding the lock after this script exits.
+acquire_lock() {
+    exec 9>"$STATE_DIR/launcher.lock" || exit 3
+    if ! flock -n 9; then
+        printf '[m2tw] Another M2TW Auto-Build run is already in progress.\n' >&2
+        printf '[m2tw] Check the existing build window/terminal.\n' >&2
+        notify low "$APP_NAME already running" "A build is already in progress."
+        exit 75
+    fi
+}
+
+start_transcript() {
+    if command -v tee >/dev/null 2>&1; then
+        exec > >(tee -a "$LOG_FILE") 2>&1
+    fi
+}
+
+# --- small utilities --------------------------------------------------------
+free_gib() { # free_gib PATH -> integer GiB available on PATH's filesystem
+    local probe=$1
+    while [ ! -e "$probe" ]; do
+        probe=$(dirname -- "$probe")
+        [ "$probe" = / ] && break
+    done
+    df -Pk "$probe" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 1048576 }'
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || fatal 3 "required command not found: $1" "${2:-}"
+}
+
+banner() {
+    local title branch_list
+    branch_list=$(printf '%s ' "${BRANCHES[@]}")
+    branch_list=${branch_list% }
+    case "$MODE" in
+        build)   title="fetch latest + build REX + M2EX: $branch_list" ;;
+        status)  title="check for new commits: $branch_list" ;;
+        dry-run) title="fetch + validate (no build): $branch_list" ;;
+    esac
+    set_title "$APP_NAME $TOOL_VERSION — $title"
+    printf '=====================================================================\n'
+    printf ' %s %s — %s\n' "$APP_NAME" "$TOOL_VERSION" "$title"
+    printf ' repo:    %s\n' "$M2TW_REPO_URL"
+    printf ' branch:  %s\n' "$branch_list"
+    printf ' config:  %s / target %s\n' "$M2TW_CONFIG" "$M2TW_TARGET"
+    case "$M2TW_CONFIG" in
+        Fast|Bench) printf ' packaging: %s is a development configuration -> native zip packager (<GAME>-%s.zip)\n' "$M2TW_CONFIG" "$M2TW_CONFIG" ;;
+    esac
+    if [ "${#BRANCHES[@]}" -eq 1 ]; then
+        printf ' mirror:  %s\n' "$(mirror_for_branch "${BRANCHES[0]}")"
+    elif [ -n "$M2TW_CLONE_DIR" ]; then
+        printf ' mirrors: %s (one per branch)\n' "$M2TW_CLONE_DIR"
+    else
+        printf ' mirrors: %s/m2tw-<branch>\n' "${M2TW_CLONES_DIR%/}"
+    fi
+    printf ' started: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+    printf '=====================================================================\n\n'
+}
+
+# --- free-space plan (--space-plan and the build preflight) -----------------
+# Estimates the disk space the requested branches/config/target need before
+# anything is fetched, built, or installed.  Read-only: it never contacts the
+# network and never starts the VM.
+#
+# Items are compared per filesystem: available - required must leave at least
+# M2TW_MIN_FREE_GIB free ("reserve") after the build.  The per-item fields are
+# reported in the JSON/human table; the overall ok also aggregates all items
+# that live on the same filesystem, so several branches on one disk are
+# budgeted together.
+
+SPACE_ITEM_NAME=()
+SPACE_ITEM_PATH=()
+SPACE_ITEM_REQ=()
+SPACE_ITEM_AVAIL=()
+SPACE_ITEM_AFTER=()
+SPACE_ITEM_OK=()
+SPACE_REQUIRED_HOST=0
+SPACE_PLAN_OK=1
+SPACE_SHORTFALL=0
+SPACE_SHORTFALL_PATH=""
+SPACE_SHORTFALL_NAMES=""
+SPACE_GUEST_REQ=0
+SPACE_GUEST_AVAIL=""
+SPACE_GUEST_OK=""
+SPACE_GUEST_NOTE=""
+SPACE_NOTES=()
+SPACE_DEPS_BYTES=0
+SPACE_ARTIFACTS_BYTES=0
+SPACE_RESERVE_BYTES=0
+declare -A SPACE_FS_REQ=()
+declare -A SPACE_FS_AVAIL=()
+declare -A SPACE_FS_MOUNT=()
+declare -A SPACE_FS_NAMES=()
+
+json_quote() { # json_quote VALUE -> "value"
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\t'/\\t}
+    printf '"%s"' "$s"
+}
+
+json_bool() { if [ "${1:-0}" -eq 1 ]; then printf 'true'; else printf 'false'; fi; }
+
+space_bytes_gib() { awk -v g="${1:-0}" 'BEGIN { printf "%.0f", g * 1073741824 }'; }
+space_bytes_mul() { awk -v b="${1:-0}" -v m="${2:-1}" 'BEGIN { printf "%.0f", b * m }'; }
+
+space_bytes_human() {
+    awk -v b="${1:-0}" 'BEGIN {
+        if (b < 0) { printf "-"; b = -b }
+        if (b >= 1073741824) printf "%.1f GiB", b / 1073741824
+        else if (b >= 1048576) printf "%.1f MiB", b / 1048576
+        else if (b >= 1024) printf "%.1f KiB", b / 1024
+        else printf "%d B", b
+    }'
+}
+
+space_validate_number() { # NAME VALUE ALLOW_ZERO(0|1)
+    local name=$1 value=$2 allow_zero=${3:-0}
+    if ! awk -v v="$value" -v z="$allow_zero" 'BEGIN {
+            if (v !~ /^[0-9]+([.][0-9]+)?$/) exit 1
+            if (v + 0 > 0) exit 0
+            exit (z == 1 && v + 0 == 0) ? 0 : 1
+        }'; then
+        printf 'error: invalid %s: %s\n' "$name" "$value" >&2
+        exit 2
+    fi
+}
+
+# space_nearest_parent PATH — nearest existing ancestor of PATH (or /).
+space_nearest_parent() {
+    local probe=${1:-/}
+    while [ ! -e "$probe" ]; do
+        case "$probe" in
+            */*) probe=${probe%/*}; [ -n "$probe" ] || probe=/ ;;
+            *) probe=/ ;;
+        esac
+        [ "$probe" = / ] && break
+    done
+    printf '%s' "${probe:-/}"
+}
+
+# space_fs_info PATH — "filesystem|mount|available_bytes" for PATH's filesystem.
+space_fs_info() {
+    local path=$1 parent
+    parent=$(space_nearest_parent "$path")
+    df -Pk -- "$parent" 2>/dev/null | awk '
+        NR == 2 { printf "%s|%s|%.0f", $1, $6, $4 * 1024 }' || true
+}
+
+# space_du_bytes PATH — apparent bytes used (du -sb), 0 when the path is absent.
+space_du_bytes() {
+    local path=$1
+    [ -e "$path" ] || { printf '0'; return 0; }
+    command -v du >/dev/null 2>&1 || { printf '0'; return 0; }
+    du -sb -- "$path" 2>/dev/null | awk '{ printf "%.0f", $1; exit }'
+}
+
+space_plan_required_games() {
+    case "$M2TW_TARGET" in
+        all) printf 'rex m2ex' ;;
+        rex|romans|rtw) printf 'rex' ;;
+        m2ex|medieval2|m2) printf 'm2ex' ;;
+        *) printf 'rex m2ex' ;;
+    esac
+}
+
+space_plan_reset() {
+    SPACE_ITEM_NAME=(); SPACE_ITEM_PATH=(); SPACE_ITEM_REQ=()
+    SPACE_ITEM_AVAIL=(); SPACE_ITEM_AFTER=(); SPACE_ITEM_OK=()
+    SPACE_REQUIRED_HOST=0
+    SPACE_PLAN_OK=1
+    SPACE_SHORTFALL=0
+    SPACE_SHORTFALL_PATH=""
+    SPACE_SHORTFALL_NAMES=""
+    SPACE_NOTES=()
+    SPACE_DEPS_BYTES=0
+    SPACE_ARTIFACTS_BYTES=0
+    SPACE_FS_REQ=(); SPACE_FS_AVAIL=(); SPACE_FS_MOUNT=(); SPACE_FS_NAMES=()
+    SPACE_RESERVE_BYTES=$(space_bytes_gib "$M2TW_MIN_FREE_GIB")
+    SPACE_GUEST_REQ=$(space_bytes_gib "$M2TW_EST_GUEST_GB")
+    SPACE_GUEST_AVAIL=""
+    SPACE_GUEST_OK=""
+    SPACE_GUEST_NOTE=""
+}
+
+# space_plan_add_item NAME PATH REQUIRED_BYTES — record one host item.
+space_plan_add_item() {
+    local name=$1 path=$2 req=${3:-0}
+    case "$req" in
+        ''|*[!0-9]*) req=0 ;;
+    esac
+    [ "$req" -ge 0 ] || req=0
+    local info fs mount avail after ok
+    info=$(space_fs_info "$path")
+    if [ -n "$info" ]; then
+        fs=${info%%|*}
+        mount=${info#*|}
+        mount=${mount%%|*}
+        avail=${info##*|}
+    else
+        fs="filesystem:$path"
+        mount=$path
+        avail=0
+        SPACE_NOTES+=("could not determine free space for $path; counting it as 0")
+    fi
+    after=$((avail - req))
+    ok=1
+    [ "$after" -ge "$SPACE_RESERVE_BYTES" ] || ok=0
+    SPACE_ITEM_NAME+=("$name")
+    SPACE_ITEM_PATH+=("$path")
+    SPACE_ITEM_REQ+=("$req")
+    SPACE_ITEM_AVAIL+=("$avail")
+    SPACE_ITEM_AFTER+=("$after")
+    SPACE_ITEM_OK+=("$ok")
+    SPACE_REQUIRED_HOST=$((SPACE_REQUIRED_HOST + req))
+    SPACE_FS_REQ[$fs]=$(( ${SPACE_FS_REQ[$fs]:-0} + req ))
+    SPACE_FS_AVAIL[$fs]=$avail
+    SPACE_FS_MOUNT[$fs]=$mount
+    SPACE_FS_NAMES[$fs]="${SPACE_FS_NAMES[$fs]:-}${SPACE_FS_NAMES[$fs]:+ }$name"
+}
+
+# space_plan_deps_component — space needed to install missing host tools.
+space_plan_deps_component() {
+    local json line="" total="" dl="" il="" missing="" source="" note=""
+    if [ ! -f "$DEPS_SH" ]; then
+        SPACE_NOTES+=("dependencies: dependency manager not found ($DEPS_SH); not counted")
+        return 0
+    fi
+    json=$(bash "$DEPS_SH" plan --json --profile host 2>/dev/null) || true
+    if [ -z "$json" ]; then
+        SPACE_NOTES+=("dependencies: dependency manager did not return a plan; not counted")
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        line=$(printf '%s' "$json" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("PARSE")
+    raise SystemExit(0)
+
+
+def number(key):
+    try:
+        return max(0, int(data.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+missing = data.get("missing") or []
+download = number("download_bytes")
+install = number("install_bytes")
+print("DEP\t%d\t%d\t%d\t%d\t%s"
+      % (download + install, download, install, len(missing),
+         data.get("source") or ""))
+') || line=""
+    fi
+    if [ -n "$line" ] && [ "$line" != PARSE ]; then
+        IFS=$'\t' read -r _ total dl il missing source <<<"$line"
+    else
+        # Best effort without python3: the plan JSON is printed on one line.
+        dl=$(printf '%s' "$json" | sed -n 's/.*"download_bytes":\([0-9][0-9]*\).*/\1/p' | head -1)
+        il=$(printf '%s' "$json" | sed -n 's/.*"install_bytes":\([0-9][0-9]*\).*/\1/p' | head -1)
+        dl=${dl:-0}
+        il=${il:-0}
+        total=$((dl + il))
+        missing=""
+        source=""
+    fi
+    SPACE_DEPS_BYTES=${total:-0}
+    if [ -n "$missing" ] && [ "$missing" -gt 0 ]; then
+        note="dependencies: ${missing} missing host command(s); download $(space_bytes_human "$dl") + installed $(space_bytes_human "$il")"
+    else
+        note="dependencies: all required host tools present"
+    fi
+    SPACE_NOTES+=("$note")
+}
+
+space_plan_source_component() {
+    local b mirror size req
+    for b in "${BRANCHES[@]}"; do
+        mirror=$(mirror_for_branch "$b")
+        if [ -d "$mirror" ]; then
+            size=$(space_du_bytes "$mirror")
+            req=$(space_bytes_mul "$size" 1.15)
+            [ "$req" -ge 268435456 ] || req=268435456
+            SPACE_NOTES+=("source:$b: existing mirror footprint $(space_bytes_human "$size") + 15% headroom (the next fetch is usually much smaller)")
+        else
+            req=$(space_bytes_gib "$M2TW_EST_SOURCE_GB")
+            SPACE_NOTES+=("source:$b: no local mirror yet; estimated M2TW_EST_SOURCE_GB=$M2TW_EST_SOURCE_GB")
+        fi
+        space_plan_add_item "source:$b" "$mirror" "$req"
+    done
+}
+
+space_plan_packages_component() {
+    local games line="" kind game bytes run g
+    local total=0 found=" " note_detail="" scaled temp
+    games=$(space_plan_required_games)
+    local -a needed=()
+    read -r -a needed <<<"$games"
+    if command -v python3 >/dev/null 2>&1 && [ -d "$M2TW_ARTIFACTS_ROOT/runs" ]; then
+        line=$(python3 - "$M2TW_ARTIFACTS_ROOT" "$M2TW_CONFIG" "$games" <<'PY'
+import glob
+import json
+import os
+import sys
+
+root, config, games_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+needed = [game for game in games_arg.split() if game]
+sizes = {}
+runs = []
+for path in glob.glob(os.path.join(root, "runs", "*", "result.json")):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except Exception:
+        continue
+    if data.get("status") != "success":
+        continue
+    if str(data.get("config", "")).lower() != config.lower():
+        continue
+    run_id = str(data.get("run_id") or os.path.basename(os.path.dirname(path)))
+    ended = str(data.get("ended_utc") or "")
+    per_game = {}
+    for artifact in data.get("artifacts") or []:
+        game = str(artifact.get("game") or "").strip().lower()
+        if game in ("rex", "romans", "rtw"):
+            game = "rex"
+        elif game in ("m2ex", "m2", "medieval2"):
+            game = "m2ex"
+        else:
+            continue
+        try:
+            size = int(artifact.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size > 0:
+            per_game[game] = max(per_game.get(game, 0), size)
+    runs.append((ended, run_id, per_game))
+runs.sort(key=lambda item: (item[0], item[1]))
+for _ended, run_id, per_game in reversed(runs):
+    for game in needed:
+        if game not in sizes and game in per_game:
+            sizes[game] = (per_game[game], run_id)
+    if all(game in sizes for game in needed):
+        break
+for game in needed:
+    if game in sizes:
+        print("PKG\t%s\t%d\t%s" % (game, sizes[game][0], sizes[game][1]))
+    else:
+        print("DEFAULT\t%s" % game)
+PY
+) || line=""
+    fi
+    if [ -n "$line" ]; then
+        while IFS=$'\t' read -r kind game bytes run; do
+            [ -n "$kind" ] || continue
+            case "$kind" in
+                PKG)
+                    total=$((total + ${bytes:-0}))
+                    found+="$game "
+                    note_detail+="${note_detail:+; }$game from run ${run:-?}"
+                    ;;
+            esac
+        done <<<"$line"
+    fi
+    for g in "${needed[@]}"; do
+        case "$found" in
+            *" $g "*) continue ;;
+        esac
+        case "$g" in
+            rex)
+                total=$((total + $(space_bytes_gib 0.16)))
+                note_detail+="${note_detail:+; }rex default 0.16 GiB"
+                ;;
+            m2ex)
+                total=$((total + $(space_bytes_gib 0.28)))
+                note_detail+="${note_detail:+; }m2ex default 0.28 GiB"
+                ;;
+        esac
+    done
+    scaled=$(space_bytes_mul "$total" "$M2TW_EST_PACKAGE_MULTIPLIER")
+    temp=$(space_bytes_gib "$M2TW_EST_TEMP_GB")
+    SPACE_ARTIFACTS_BYTES=$((scaled + temp))
+    SPACE_NOTES+=("artifacts: $note_detail; packages x $M2TW_EST_PACKAGE_MULTIPLIER + $M2TW_EST_TEMP_GB GiB temp")
+}
+
+space_plan_guest_component() {
+    local pipeline_min=${PIPELINE_GUEST_MIN_GB:-20}
+    SPACE_GUEST_REQ=$(space_bytes_gib "$M2TW_EST_GUEST_GB")
+    if [ -n "$M2TW_GUEST_FREE_GB" ]; then
+        SPACE_GUEST_AVAIL=$(space_bytes_gib "$M2TW_GUEST_FREE_GB")
+        if [ "$SPACE_GUEST_AVAIL" -ge "$SPACE_GUEST_REQ" ]; then
+            SPACE_GUEST_OK=1
+        else
+            SPACE_GUEST_OK=0
+        fi
+        SPACE_GUEST_NOTE="compared with the supplied M2TW_GUEST_FREE_GB=${M2TW_GUEST_FREE_GB} GiB; no VM was started (the pipeline enforces >= ${pipeline_min} GiB free on F: when the VM starts)"
+    else
+        SPACE_GUEST_AVAIL=""
+        SPACE_GUEST_OK=""
+        SPACE_GUEST_NOTE="not checked: the space plan never starts the VM (the pipeline enforces >= ${pipeline_min} GiB free on F: at VM start; set M2TW_GUEST_FREE_GB to compare now)"
+    fi
+    SPACE_NOTES+=("guest: $(space_bytes_human "$SPACE_GUEST_REQ") estimated for the Windows build; $SPACE_GUEST_NOTE")
+}
+
+space_plan_finish() {
+    local fs req avail short guest_short i
+    SPACE_PLAN_OK=1
+    SPACE_SHORTFALL=0
+    SPACE_SHORTFALL_PATH=""
+    SPACE_SHORTFALL_NAMES=""
+    for i in "${!SPACE_ITEM_NAME[@]}"; do
+        [ "${SPACE_ITEM_OK[$i]}" -eq 1 ] || SPACE_PLAN_OK=0
+    done
+    for fs in "${!SPACE_FS_REQ[@]}"; do
+        req=${SPACE_FS_REQ[$fs]}
+        avail=${SPACE_FS_AVAIL[$fs]}
+        short=$((req + SPACE_RESERVE_BYTES - avail))
+        if [ "$short" -gt 0 ]; then
+            SPACE_PLAN_OK=0
+            if [ "$short" -gt "$SPACE_SHORTFALL" ]; then
+                SPACE_SHORTFALL=$short
+                SPACE_SHORTFALL_PATH=${SPACE_FS_MOUNT[$fs]:-$fs}
+                SPACE_SHORTFALL_NAMES=${SPACE_FS_NAMES[$fs]:-}
+            fi
+        fi
+    done
+    if [ -n "$SPACE_GUEST_OK" ] && [ "$SPACE_GUEST_OK" -eq 0 ]; then
+        SPACE_PLAN_OK=0
+        guest_short=$((SPACE_GUEST_REQ - SPACE_GUEST_AVAIL))
+        if [ "$guest_short" -gt "$SPACE_SHORTFALL" ]; then
+            SPACE_SHORTFALL=$guest_short
+            SPACE_SHORTFALL_PATH="F: (Windows guest disk)"
+            SPACE_SHORTFALL_NAMES="guest"
+        fi
+    fi
+}
+
+space_plan_collect() {
+    space_plan_reset
+    space_plan_deps_component
+    space_plan_add_item "dependencies" "/" "$SPACE_DEPS_BYTES"
+    space_plan_source_component
+    space_plan_packages_component
+    space_plan_add_item "artifacts" "$M2TW_ARTIFACTS_ROOT" "$SPACE_ARTIFACTS_BYTES"
+    space_plan_guest_component
+    space_plan_finish
+}
+
+space_plan_human() {
+    local i note status
+    printf '\n'
+    printf 'space plan — config %s, target %s, branches: %s\n' \
+        "$M2TW_CONFIG" "$M2TW_TARGET" "${BRANCHES[*]}"
+    printf '  %-26s %12s %12s %12s %s\n' 'item' 'required' 'available' 'free after' 'status'
+    for i in "${!SPACE_ITEM_NAME[@]}"; do
+        status='ok'
+        [ "${SPACE_ITEM_OK[$i]}" -eq 1 ] || status='LOW'
+        printf '  %-26s %12s %12s %12s %s\n' \
+            "${SPACE_ITEM_NAME[$i]}" \
+            "$(space_bytes_human "${SPACE_ITEM_REQ[$i]}")" \
+            "$(space_bytes_human "${SPACE_ITEM_AVAIL[$i]}")" \
+            "$(space_bytes_human "${SPACE_ITEM_AFTER[$i]}")" \
+            "$status"
+    done
+    if [ -n "$SPACE_GUEST_OK" ]; then
+        status='ok'
+        [ "$SPACE_GUEST_OK" -eq 1 ] || status='LOW'
+        printf '  %-26s %12s %12s %12s %s\n' 'guest (Windows VM)' \
+            "$(space_bytes_human "$SPACE_GUEST_REQ")" \
+            "$(space_bytes_human "$SPACE_GUEST_AVAIL")" '-' "$status"
+    else
+        printf '  %-26s %12s %12s %12s %s\n' 'guest (Windows VM)' \
+            "$(space_bytes_human "$SPACE_GUEST_REQ")" 'not checked' '-' 'n/a'
+    fi
+    printf '  reserve kept free after the build: %s per filesystem\n' \
+        "$(space_bytes_human "$SPACE_RESERVE_BYTES")"
+    printf '  total host requirement: %s\n' "$(space_bytes_human "$SPACE_REQUIRED_HOST")"
+    for note in "${SPACE_NOTES[@]}"; do
+        printf '  note: %s\n' "$note"
+    done
+    if [ "$SPACE_PLAN_OK" -eq 1 ]; then
+        printf 'SPACE OK\n'
+    else
+        printf 'WARNING: theoretically not enough free space: short by %s' \
+            "$(space_bytes_human "$SPACE_SHORTFALL")"
+        [ -n "$SPACE_SHORTFALL_PATH" ] && printf ' on %s' "$SPACE_SHORTFALL_PATH"
+        [ -n "$SPACE_SHORTFALL_NAMES" ] && printf ' (items: %s)' "$SPACE_SHORTFALL_NAMES"
+        printf '\n'
+    fi
+}
+
+space_plan_json() {
+    local i note first
+    printf '{"schema":1,"ok":%s,"branches":[' "$(json_bool "$SPACE_PLAN_OK")"
+    first=1
+    for note in "${BRANCHES[@]}"; do
+        [ "$first" -eq 1 ] || printf ','
+        first=0
+        json_quote "$note"
+    done
+    printf '],"items":['
+    first=1
+    for i in "${!SPACE_ITEM_NAME[@]}"; do
+        [ "$first" -eq 1 ] || printf ','
+        first=0
+        printf '{"name":'
+        json_quote "${SPACE_ITEM_NAME[$i]}"
+        printf ',"kind":"host","path":'
+        json_quote "${SPACE_ITEM_PATH[$i]}"
+        printf ',"required_bytes":%s,"available_bytes":%s,"free_after_bytes":%s,"ok":%s}' \
+            "${SPACE_ITEM_REQ[$i]}" "${SPACE_ITEM_AVAIL[$i]}" \
+            "${SPACE_ITEM_AFTER[$i]}" "$(json_bool "${SPACE_ITEM_OK[$i]}")"
+    done
+    printf '],"required_host_bytes":%s,"guest":{"estimated_required_bytes":%s,"available_bytes":' \
+        "$SPACE_REQUIRED_HOST" "$SPACE_GUEST_REQ"
+    if [ -n "$SPACE_GUEST_AVAIL" ]; then
+        printf '%s' "$SPACE_GUEST_AVAIL"
+    else
+        printf 'null'
+    fi
+    printf ',"ok":'
+    if [ -n "$SPACE_GUEST_OK" ]; then
+        json_bool "$SPACE_GUEST_OK"
+    else
+        printf 'null'
+    fi
+    printf ',"note":'
+    json_quote "$SPACE_GUEST_NOTE"
+    printf '},"notes":['
+    first=1
+    for note in "${SPACE_NOTES[@]}"; do
+        [ "$first" -eq 1 ] || printf ','
+        first=0
+        json_quote "$note"
+    done
+    printf ']}\n'
+}
+
+# run_space_plan_command — the read-only --space-plan command.
+run_space_plan_command() {
+    space_plan_collect
+    if [ "$SPACE_JSON" -eq 1 ]; then
+        space_plan_json
+    else
+        space_plan_human
+    fi
+    if [ "$SPACE_PLAN_OK" -eq 1 ]; then
+        exit 0
+    fi
+    exit 1
+}
+
+# space_preflight — build mode: refuse to start when the plan does not fit.
+space_preflight() {
+    if [ "$M2TW_SPACE_CHECK" -ne 1 ]; then
+        say 'space check disabled (M2TW_SPACE_CHECK=0); skipping the free-space preflight'
+        return 0
+    fi
+    say 'checking free space for this build (--space-plan) ...'
+    space_plan_collect
+    space_plan_human
+    if [ "$SPACE_PLAN_OK" -eq 1 ]; then
+        return 0
+    fi
+    fatal 3 "not enough free space to build: short by $(space_bytes_human "$SPACE_SHORTFALL")${SPACE_SHORTFALL_PATH:+ on $SPACE_SHORTFALL_PATH}" \
+        "offending items: ${SPACE_SHORTFALL_NAMES:-host filesystems}" \
+        'Free space first, or build fewer branches / a smaller target or config.' \
+        'Inspect old runs: ./pipeline/rex-cleanup.sh --dry-run' \
+        'Override this check (not recommended): M2TW_SPACE_CHECK=0'
+}
+
+# space_preflight_report — dry-run mode: print the plan, do not enforce it.
+space_preflight_report() {
+    [ "$M2TW_SPACE_CHECK" -eq 1 ] || return 0
+    space_plan_collect
+    space_plan_human
+    if [ "$SPACE_PLAN_OK" -ne 1 ]; then
+        warn 'dry run: the space plan reports not enough free space; a real build would stop here'
+    fi
+}
+
+# --- early environment preflight: pipeline layout + writable paths ----------
+# Runs before the state directory, the free-space plan and any GitHub access, so
+# a wrong path or a missing pipeline is reported immediately instead of after a
+# dependency or network step.  Read-only modes (--status, --check-github) never
+# write and never build, so they skip these checks; --space-plan exits earlier.
+writable_dir_or_fatal() { # VAR CURRENT_SUGGESTION
+    local var=$1 path=$2 suggestion=$3
+    if [ -z "$path" ]; then
+        fatal 4 "$var is empty" \
+            "Set it to a writable directory, for example: $var=$suggestion" \
+            "Settings file: $M2TW_CONFIG_FILE"
+    fi
+    if [ -d "$path" ]; then
+        if [ -w "$path" ]; then
+            return 0
+        fi
+        fatal 4 "$var points at a directory that is not writable: $path" \
+            "Use a writable location in your home directory, for example: $var=$suggestion" \
+            "Edit $M2TW_CONFIG_FILE (or export $var) and run again."
+    fi
+    if mkdir -p -- "$path" 2>/dev/null; then
+        return 0
+    fi
+    local nearest reason="cannot create it"
+    nearest=$(space_nearest_parent "$path")
+    if [ -d "$nearest" ] && [ ! -w "$nearest" ]; then
+        reason="the nearest existing parent is not writable: $nearest"
+    fi
+    fatal 4 "$var is not writable: $path ($reason)" \
+        "Use a writable location in your home directory, for example: $var=$suggestion" \
+        "Edit $M2TW_CONFIG_FILE (or export $var) and run again." \
+        'Read-only modes never need writable paths: --status, --check-github, --space-plan.'
+}
+
+writable_preflight() {
+    case "$MODE" in
+        status|check-github|space-plan) return 0 ;;
+    esac
+    if [ ! -d "$M2TW_PIPELINE_DIR" ]; then
+        fatal 3 "pipeline directory not found: $M2TW_PIPELINE_DIR" \
+            'Set M2TW_PIPELINE_DIR to the tool folder (the directory that contains pipeline/ and launcher/).' \
+            "Settings file: $M2TW_CONFIG_FILE"
+    fi
+    if [ ! -x "$REX_BUILD" ]; then
+        fatal 3 "build pipeline not found: $REX_BUILD" \
+            'Expected the REX/M2EX pipeline under M2TW_PIPELINE_DIR (default: the tool folder, the parent of launcher/).' \
+            "Settings file: $M2TW_CONFIG_FILE"
+    fi
+    if [ ! -x "$M2TW_PIPELINE_DIR/pipeline/rex-import-source.sh" ]; then
+        fatal 3 "pipeline helper missing: $M2TW_PIPELINE_DIR/pipeline/rex-import-source.sh" \
+            'Restore the pipeline directory from this repo (or re-run launcher/install.sh).'
+    fi
+
+    # M2TW_STATE_DIR holds the logs/lock; the source mirrors and the published
+    # artifacts are the two big writable trees.  mkdir -p here is what the tool
+    # would do later anyway, so the failure names the exact setting now.
+    writable_dir_or_fatal M2TW_STATE_DIR "$M2TW_STATE_DIR" \
+        '$HOME/.local/state/m2tw-latest-build'
+    if [ -n "$M2TW_CLONE_DIR" ]; then
+        local b parent
+        for b in "${BRANCHES[@]}"; do
+            parent=$(dirname -- "$(mirror_for_branch "$b")")
+            writable_dir_or_fatal M2TW_CLONE_DIR "$parent" \
+                '$HOME/.local/share/m2tw-builds/clones'
+        done
+    else
+        writable_dir_or_fatal M2TW_CLONES_DIR "$M2TW_CLONES_DIR" \
+            '$HOME/.local/share/m2tw-builds/clones'
+    fi
+    writable_dir_or_fatal M2TW_ARTIFACTS_ROOT "$M2TW_ARTIFACTS_ROOT" \
+        '$HOME/.local/share/m2tw-builds/artifacts'
+    say 'writable paths ok (state, source mirrors, artifacts)'
+}
+
+# --- preflight --------------------------------------------------------------
+preflight() {
+    local cmd
+    for cmd in git flock python3 timeout df; do
+        require_cmd "$cmd" 'Install missing host tools: bash launcher/m2tw-deps.sh plan --profile host'
+    done
+    local need=$M2TW_MIN_FREE_GIB avail b mirror
+    for b in "${BRANCHES[@]}"; do
+        mirror=$(mirror_for_branch "$b")
+        avail=$(free_gib "$mirror")
+        [ -n "$avail" ] || fatal 3 "cannot determine free disk space for $mirror"
+        if [ "$avail" -lt "$need" ]; then
+            fatal 3 "only ${avail} GiB free for the source mirror of branch $b ($mirror); need at least ${need} GiB" \
+                "Free space under the source mirrors: bash $M2TW_PIPELINE_DIR/pipeline/rex-cleanup.sh --dry-run"
+        fi
+    done
+    avail=$(free_gib "$M2TW_ARTIFACTS_ROOT")
+    [ -n "$avail" ] || fatal 3 "cannot determine free disk space for $M2TW_ARTIFACTS_ROOT"
+    if [ "$avail" -lt "$need" ]; then
+        fatal 3 "only ${avail} GiB free for build artifacts; need at least ${need} GiB" \
+            "Free space under $M2TW_ARTIFACTS_ROOT: bash $M2TW_PIPELINE_DIR/pipeline/rex-cleanup.sh --dry-run"
+    fi
+
+    # Another pipeline run (e.g. started by hand) would hold this lock.
+    local pipe_lock="$M2TW_PIPELINE_DIR/state/rex-build.lock"
+    if [ -e "$pipe_lock" ] && ! flock -n "$pipe_lock" -c true 2>/dev/null; then
+        fatal 75 "the REX/M2EX pipeline is already running (lock: $pipe_lock)" \
+            'Wait for that run to finish, then double-click the shortcut again.'
+    fi
+
+    log_vm_state
+    say "preflight ok: branches ${BRANCHES[*]}; pipeline at $M2TW_PIPELINE_DIR"
+}
+
+log_vm_state() {
+    command -v VBoxManage >/dev/null 2>&1 || return 0
+    # Capture through a temp file instead of a pipe: VBoxManage may leave a
+    # VBoxSVC/VBoxXPCOMIPCD daemon behind, and such a daemon inheriting our
+    # pipe (or the launcher lock fd) would keep this run's output/lock alive.
+    local state tmpf
+    tmpf=$(mktemp "${TMPDIR:-/tmp}/m2tw-vbstate.XXXXXX") || return 0
+    timeout 30 VBoxManage showvminfo "$M2TW_VM_NAME" --machinereadable \
+        >"$tmpf" 2>/dev/null 9>&- || true
+    state=$(sed -n 's/^VMState="\(.*\)"$/\1/p' "$tmpf" | head -1)
+    rm -f "$tmpf"
+    case "$state" in
+        running|paused)
+            VM_WAS_RUNNING=1
+            say "build VM '$M2TW_VM_NAME' is already $state; it will be left running afterwards"
+            ;;
+        "")
+            warn "build VM '$M2TW_VM_NAME' not found; the pipeline will report the problem"
+            ;;
+        *)
+            say "build VM '$M2TW_VM_NAME' is $state; the pipeline will start it"
+            ;;
+    esac
+}
+
+# --- GitHub access + mirror update -----------------------------------------
+# GitHub authentication onboarding, shared by the build/status path and the
+# read-only --check-github mode.  Everything here only reads: `gh auth status`,
+# `git config` and one `git ls-remote --heads` probe per branch.
+#
+#   github_repo_slug      owner/name for the `gh api repos/<slug>` hint
+#   gh_cmd_available      is the configured gh command (M2TW_GH_CMD) usable?
+#   gh_auth_status_filtered  `gh auth status`, token values removed
+#   print_gh_status       gh presence/version + login summary (never a token)
+#   github_credential_helper[_present]  git's github.com credential helper
+#   classify_github_error  no-credential vs no-access vs network
+#   github_access_probe    run `git ls-remote --heads` for one branch
+#   github_next_steps      concrete manual commands for a failure class
+#   maybe_gh_login         guided `gh auth login` (M2TW_GH_LOGIN)
+#   github_access_failure  class-specific fatal(4) with those commands
+#   run_check_github_command  the read-only --check-github mode
+
+# github_repo_slug [URL] — owner/name of the GitHub repo, for the gh api hint.
+# Falls back to the upstream <owner>/<game-repo> when the URL is not a GitHub URL
+# (for example the local paths the tests use).
+github_repo_slug() {
+    local url=${1:-$M2TW_REPO_URL} slug=""
+    case "$url" in
+        https://github.com/*)   slug=${url#https://github.com/} ;;
+        http://github.com/*)    slug=${url#http://github.com/} ;;
+        git@github.com:*)       slug=${url#git@github.com:} ;;
+        ssh://git@github.com/*) slug=${url#ssh://git@github.com/} ;;
+        git://github.com/*)     slug=${url#git://github.com/} ;;
+    esac
+    slug=${slug%/}
+    slug=${slug%.git}
+    printf '%s' "${slug:-<owner>/<game-repo>}"
+}
+
+gh_cmd_available() {
+    [ "${#GH_CMD[@]}" -gt 0 ] || return 1
+    command -v -- "${GH_CMD[0]}" >/dev/null 2>&1
+}
+
+# gh_auth_status_filtered — `gh auth status` output with token values removed.
+# The CLI prints the token on its own "Token:" line; that line is dropped and
+# any remaining credential-looking string is redacted, so it can never leak
+# into the terminal, the log or a bug report.
+gh_auth_status_filtered() {
+    local out
+    out=$("${GH_CMD[@]}" auth status 2>&1) || true
+    printf '%s\n' "$out" | sed -E \
+        -e '/[Tt]oken:[[:space:]]/d' \
+        -e 's/(gh[pousr]_[A-Za-z0-9]{10,})/<redacted>/g' \
+        -e 's/(github_pat_[A-Za-z0-9_]{10,})/<redacted>/g'
+}
+
+# print_gh_status — gh presence/version and the gh auth status summary
+# (hosts/accounts/active account/git protocol/scopes; never a token value).
+# Sets GH_AUTH_HAS_ACCOUNT so --check-github can point at the GUI sign-in when
+# no login is configured; GUI_HINT_PRINTED avoids repeating that same hint in
+# the per-branch next steps of the same report.
+GH_AUTH_HAS_ACCOUNT=0
+GUI_HINT_PRINTED=0
+print_gh_status() {
+    local version filtered account active protocol scopes
+    GH_AUTH_HAS_ACCOUNT=0
+    if ! gh_cmd_available; then
+        printf ' gh:         NOT FOUND (%s)\n' "${GH_CMD[*]}"
+        printf '             install the GitHub CLI (apt: gh, Arch/CachyOS: github-cli),\n'
+        printf '             or use the SSH repo URL git@github.com:<owner>/<game-repo>.git\n'
+        return 0
+    fi
+    printf ' gh:         %s\n' \
+        "$(command -v -- "${GH_CMD[0]}" 2>/dev/null || printf '%s' "${GH_CMD[0]}")"
+    version=$("${GH_CMD[@]}" --version 2>/dev/null | sed -n '1p')
+    printf ' version:    %s\n' "${version:-unknown}"
+    filtered=$(gh_auth_status_filtered)
+    if [ -z "$filtered" ]; then
+        printf ' auth:       gh auth status printed nothing (not logged in?)\n'
+        return 0
+    fi
+    printf ' auth status:\n'
+    printf '%s\n' "$filtered" | sed 's/^/   /'
+    account=$(printf '%s\n' "$filtered" \
+        | sed -nE 's/.*Logged in to [^ ]+ (account|as) ([^ ]+).*/\2/p' | head -1)
+    active=$(printf '%s\n' "$filtered" | grep -c 'Active account: true' 2>/dev/null || true)
+    protocol=$(printf '%s\n' "$filtered" \
+        | sed -nE 's/.*Git operations protocol:[[:space:]]*//p' | head -1)
+    scopes=$(printf '%s\n' "$filtered" \
+        | sed -nE 's/.*Token scopes:[[:space:]]*//p' | head -1)
+    if [ -n "$account" ]; then
+        GH_AUTH_HAS_ACCOUNT=1
+        if [ "${active:-0}" -gt 0 ] 2>/dev/null; then
+            printf ' account:    %s (active)\n' "$account"
+        else
+            printf ' account:    %s\n' "$account"
+        fi
+    fi
+    [ -n "$protocol" ] && printf ' protocol:   %s\n' "$protocol"
+    [ -n "$scopes" ] && printf ' scopes:     %s\n' "$scopes"
+    return 0
+}
+
+# github_credential_helper_present — true when git has a helper for github.com.
+github_credential_helper_present() {
+    local helper
+    helper=$(git config --get-all 'credential.https://github.com.helper' 2>/dev/null || true)
+    [ -n "$helper" ]
+}
+
+# print_github_credential_helper — the git credential helper git would use for
+# https://github.com (the one `gh auth setup-git` installs).
+print_github_credential_helper() {
+    local helper global
+    helper=$(git config --get-all 'credential.https://github.com.helper' 2>/dev/null || true)
+    printf ' helper for https://github.com:\n'
+    if [ -n "$helper" ]; then
+        printf '%s\n' "$helper" | sed 's/^/   /'
+        return 0
+    fi
+    global=$(git config --global --get-all credential.helper 2>/dev/null || true)
+    if [ -n "$global" ]; then
+        printf '   none configured for github.com (global credential.helper: %s)\n' "$global"
+    else
+        printf '   none configured (git may ask for a username/password)\n'
+    fi
+    printf '   fix: %s auth setup-git\n' "${GH_CMD[*]}"
+}
+
+# classify_github_error — turn git's ls-remote stderr into one of:
+#   no-credential  no login / expired credential (401 or a disabled prompt)
+#   no-access      logged in, but the account cannot read the private repo
+#   network        DNS/TLS/timeout/unreachable problems
+classify_github_error() { # DETAIL
+    shopt -s nocasematch
+    local class=network
+    if [[ "$1" == *"could not read Username"* || "$1" == *"could not read Password"* \
+          || "$1" == *"terminal prompts disabled"* || "$1" == *"Authentication failed"* \
+          || "$1" == *"invalid username or password"* || "$1" == *"401"* ]]; then
+        class=no-credential
+    elif [[ "$1" == *"Repository not found"* || "$1" == *"Access denied"* \
+          || "$1" == *"Permission to"*"denied"* || "$1" == *"403"* \
+          || "$1" == *"not authorized"* ]]; then
+        class=no-access
+    fi
+    shopt -u nocasematch
+    printf '%s' "$class"
+}
+
+# Probe results (read by the caller after github_access_probe).
+PROBE_RC=0
+PROBE_ERR=""
+PROBE_CLASS=""
+PROBE_SHA=""
+
+# github_access_probe BRANCH — run the same access test the build uses.
+# Returns 0 when the branch is readable (PROBE_SHA = newest commit), 1 when the
+# branch is missing or unreadable (PROBE_CLASS/PROBE_ERR say why).  Never
+# prompts: GIT_TERMINAL_PROMPT=0.
+github_access_probe() { # BRANCH
+    local branch=$1 err out rc=0
+    PROBE_RC=0
+    PROBE_ERR=""
+    PROBE_CLASS=""
+    PROBE_SHA=""
+    err=$(mktemp "${TMPDIR:-/tmp}/m2tw-lsremote.XXXXXX") || fatal 3 'cannot create a temp file'
+    out=$(GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+        git ls-remote --heads "$M2TW_REPO_URL" "refs/heads/$branch" 2>"$err") || rc=$?
+    PROBE_RC=$rc
+    if [ "$rc" -ne 0 ]; then
+        PROBE_ERR=$(sed -n '1,5p' "$err" 2>/dev/null | tr '\n' ' ')
+        rm -f "$err"
+        PROBE_ERR=${PROBE_ERR% }
+        PROBE_CLASS=$(classify_github_error "$PROBE_ERR")
+        return 1
+    fi
+    rm -f "$err"
+    PROBE_SHA=$(printf '%s\n' "$out" | awk 'NR == 1 { print $1 }')
+    if [ -z "$PROBE_SHA" ]; then
+        PROBE_CLASS=branch-missing
+        return 1
+    fi
+    PROBE_CLASS=ok
+    return 0
+}
+
+# github_next_steps CLASS BRANCH — one concrete next step per line (the same
+# commands in --check-github and in the build-time fatal hints).
+github_next_steps() { # CLASS BRANCH
+    local class=$1 branch=$2 gh="${GH_CMD[*]}" slug
+    slug=$(github_repo_slug "$M2TW_REPO_URL")
+    case "$class" in
+        no-credential)
+            printf 'No GitHub credential for this repo: sign in with the GitHub CLI, or use SSH.\n' ;;
+        no-access)
+            printf 'The logged-in GitHub account cannot read this private repo (wrong account or no collaborator access).\n' ;;
+        branch-missing)
+            printf "Branch '%s' does not exist in %s: fix M2TW_BRANCHES / --branch.\n" \
+                "$branch" "$M2TW_REPO_URL" ;;
+        *)
+            printf 'Could not reach the GitHub repository: check the network connection.\n' ;;
+    esac
+    printf 'Check the login: %s auth status\n' "$gh"
+    printf 'Sign in: %s auth login\n' "$gh"
+    printf 'Switch to the right account: %s auth switch --user <login>\n' "$gh"
+    printf 'Let git use gh as its github.com credential helper: %s auth setup-git\n' "$gh"
+    printf 'Check access to the repo: %s api repos/%s\n' "$gh" "$slug"
+    printf "Exact manual test: GIT_TERMINAL_PROMPT=0 git ls-remote --heads '%s' 'refs/heads/%s'\n" \
+        "$M2TW_REPO_URL" "$branch"
+    printf 'SSH alternative: ssh -T git@github.com, then set M2TW_REPO_URL=git@github.com:<owner>/<game-repo>.git in %s\n' \
+        "$M2TW_CONFIG_FILE"
+}
+
+# gui_gh_login — open the Build Manager sign-in window and wait for it.
+# Polls the repository access probe roughly every 2 s, up to
+# M2TW_GH_GUI_TIMEOUT seconds; the window writes the credential when the user
+# finishes the sign-in there.  Returns 0 once GitHub access works.  The window
+# is left open for the user (it is the Build Manager, not a helper process this
+# script owns); the caller falls back to the terminal flow on timeout.
+gui_gh_login() {
+    local timeout=${M2TW_GH_GUI_TIMEOUT:-300} pid attempts=0 deadline
+    say "opening the M2TW Build Manager GitHub sign-in window (waiting up to ${timeout}s): $(gui_signin_command_text)"
+    # M2TW_CONFIG_FILE is passed through so the GUI reads the same settings file
+    # (gh/GUI command overrides, M2TW_GITHUB_CLIENT_ID, ...).  fd 9 is the
+    # launcher lock: it must not leak into a long-lived GUI process.
+    M2TW_CONFIG_FILE="$M2TW_CONFIG_FILE" \
+        "${GUI_CMD[@]}" --github-signin >/dev/null 2>&1 9>&- &
+    pid=$!
+    deadline=$((SECONDS + timeout))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 2
+        attempts=$((attempts + 1))
+        if github_access_probe "$BRANCH"; then
+            say "the Build Manager sign-in window reports a working GitHub login (after ${attempts} check(s))"
+            return 0
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            # The window closed before the credential was usable: one last
+            # check (the login may have just landed), then stop waiting.
+            if github_access_probe "$BRANCH"; then
+                say 'the Build Manager sign-in window reports a working GitHub login'
+                return 0
+            fi
+            warn 'the Build Manager sign-in window closed before a working GitHub login was available'
+            return 1
+        fi
+    done
+    warn "the Build Manager sign-in window did not report a working GitHub login within ${timeout}s"
+    return 1
+}
+
+# maybe_gh_login — guided sign-in for a "no credential" failure only.
+# GUI-first: when the Build Manager exists and a graphical session is available
+# this offers/opens its sign-in window; the terminal `gh auth login` flow
+# (M2TW_GH_LOGIN=prompt/yes) remains the headless/CLI fallback.  Returns 0 when
+# the caller should retry the access check, 1 when no sign-in was started.
+maybe_gh_login() {
+    case "$M2TW_GH_LOGIN" in
+        no)
+            say 'M2TW_GH_LOGIN=no: not starting a GitHub sign-in; the manual commands are printed below'
+            return 1
+            ;;
+    esac
+    if [ -e "$GH_LOGIN_OFFERED_FILE" ]; then
+        return 1   # already offered once during this run
+    fi
+    : >"$GH_LOGIN_OFFERED_FILE" 2>/dev/null || true
+
+    local gui_attempt=0 answer=""
+    if [ "$M2TW_GH_LOGIN" = gui ]; then
+        if gui_login_possible; then
+            gui_attempt=1
+        else
+            warn 'M2TW_GH_LOGIN=gui: the M2TW Build Manager sign-in window is unavailable (no GUI wrapper or no graphical session); falling back to the terminal sign-in'
+        fi
+    elif [ "$M2TW_GH_LOGIN" = prompt ] && gui_login_possible && [ -t 0 ]; then
+        printf '\n[m2tw] GitHub login looks missing or expired.\n'
+        printf '       Open the M2TW Build Manager sign-in window (no terminal commands needed)? [Y/n] '
+        read -r answer || answer=n
+        case "$answer" in
+            ''|y|Y|yes|YES) gui_attempt=1 ;;
+            *)
+                say 'GitHub sign-in skipped (the manual commands are printed below)'
+                return 1
+                ;;
+        esac
+    fi
+
+    if [ "$gui_attempt" -eq 1 ]; then
+        if gui_gh_login; then
+            return 0
+        fi
+        warn 'the Build Manager sign-in did not produce a working GitHub login; falling back to the terminal sign-in'
+    fi
+
+    # Terminal/CLI fallback (v0.0015 behaviour) for headless/CLI users, and when
+    # the GUI window was unavailable, closed, or timed out.
+    if ! gh_cmd_available; then
+        warn "GitHub CLI not found (${GH_CMD[*]}); install gh (apt: gh, Arch/CachyOS: github-cli) or use an SSH M2TW_REPO_URL"
+        return 1
+    fi
+    if [ "$M2TW_GH_LOGIN" != yes ]; then
+        if [ ! -t 0 ]; then
+            say 'not running in a terminal: not offering the GitHub sign-in (set M2TW_GH_LOGIN=yes to run it anyway)'
+            return 1
+        fi
+        if [ "$gui_attempt" -eq 1 ]; then
+            printf 'Run the terminal GitHub sign-in instead? [Y/n] '
+        else
+            printf '\n[m2tw] GitHub login looks missing or expired. Run "%s auth login" now? [Y/n] ' "${GH_CMD[*]}"
+        fi
+        read -r answer || answer=n
+        case "$answer" in
+            ''|y|Y|yes|YES) ;;
+            *)
+                say 'GitHub sign-in skipped (the manual commands are printed below)'
+                return 1
+                ;;
+        esac
+    fi
+    say "starting the GitHub sign-in: ${GH_CMD[*]} auth login"
+    if ! "${GH_CMD[@]}" auth login; then
+        warn 'gh auth login did not finish successfully'
+        return 1
+    fi
+    if ! github_credential_helper_present; then
+        say "setting up the git credential helper: ${GH_CMD[*]} auth setup-git"
+        "${GH_CMD[@]}" auth setup-git >/dev/null 2>&1 \
+            || warn 'gh auth setup-git failed; git may still ask for a password'
+    fi
+    say 'GitHub sign-in finished; retrying the repository access check ...'
+    return 0
+}
+
+# github_access_failure CLASS BRANCH — fatal(4) with class-specific hints and
+# the concrete manual commands.  Never offers a sign-in itself.
+github_access_failure() { # CLASS BRANCH
+    local class=$1 branch=$2 detail=${PROBE_ERR:-unknown error}
+    local -a hints=()
+    local line
+    # GUI-first for a missing login: when the Build Manager is available, its
+    # GitHub tab is the first thing the user is pointed at.  The terminal
+    # `gh auth login` steps stay in the list as the headless/CLI fallback.
+    if [ "$class" = no-credential ] && [ "$GUI_AVAILABLE" -eq 1 ]; then
+        hints+=("$(gui_signin_hint_text)")
+    fi
+    case "$class" in
+        no-credential)
+            hints+=("git said: $detail"
+                    'The GitHub login is missing or expired.')
+            ;;
+        no-access)
+            hints+=("git said: $detail"
+                    'The login exists, but this account cannot read the private repo (wrong account, or the repo was not found).')
+            ;;
+        branch-missing)
+            fatal 4 "branch '$branch' was not found in $M2TW_REPO_URL" \
+                "Check the branch name; possible branches: git ls-remote --heads '$M2TW_REPO_URL'" \
+                'Fix M2TW_BRANCHES / --branches / --branch and run again.'
+            ;;
+        *)
+            hints+=("git said: $detail"
+                    'Could not reach the GitHub repository (network problem).')
+            ;;
+    esac
+    while IFS= read -r line; do
+        hints+=("$line")
+    done < <(github_next_steps "$class" "$branch")
+    fatal 4 "cannot read the private repo <owner>/<game-repo> (GitHub access problem: $class)" "${hints[@]}"
+}
+
+# check_github_access — verify the private repo is readable for $BRANCH and set
+# REMOTE_SHA to the newest commit on that branch.  Never needs a local mirror,
+# so --status works for a branch that was never fetched.  On a missing/expired
+# login it offers the guided sign-in once (GUI-first: Build Manager sign-in
+# window; terminal `gh auth login` as the headless/CLI fallback) and retries the
+# check once.
+check_github_access() {
+    say "checking GitHub access to $M2TW_REPO_URL (branch $BRANCH) ..."
+    if github_access_probe "$BRANCH"; then
+        REMOTE_SHA=$PROBE_SHA
+        say "latest origin/$BRANCH: ${REMOTE_SHA:0:12}"
+        return 0
+    fi
+    if [ "$PROBE_CLASS" = no-credential ] && maybe_gh_login; then
+        if github_access_probe "$BRANCH"; then
+            REMOTE_SHA=$PROBE_SHA
+            say "GitHub access works now: latest origin/$BRANCH: ${REMOTE_SHA:0:12}"
+            return 0
+        fi
+        warn "the GitHub access check still fails after the sign-in (class: $PROBE_CLASS)"
+    fi
+    github_access_failure "$PROBE_CLASS" "$BRANCH"
+}
+
+# run_check_github_command — read-only --check-github mode: no prompts, no
+# fetch, no build, no VM, no state/log writes.  Exit 0 only when every
+# configured branch passes the same `git ls-remote --heads` access test.
+run_check_github_command() {
+    local b branch_list failed=0
+    printf '=====================================================================\n'
+    printf ' m2tw-latest-build %s — GitHub access check (read-only)\n' "$TOOL_VERSION"
+    printf '=====================================================================\n'
+    printf ' repo:       %s\n' "$M2TW_REPO_URL"
+    printf ' github:     %s\n' "$(github_repo_slug "$M2TW_REPO_URL")"
+    branch_list=$(printf '%s ' "${BRANCHES[@]}")
+    printf ' branch(es): %s\n' "${branch_list% }"
+    printf ' settings:   %s\n' "$M2TW_CONFIG_FILE"
+    printf -- '---------------------------------------------------------------------\n'
+    printf ' GitHub CLI (gh):\n'
+    print_gh_status
+    # GUI-first: when no GitHub login is configured at all, point at the Build
+    # Manager sign-in window as well.  The diagnostics and the exit code are
+    # unchanged (the access test below still decides 0/4).
+    if [ "$GUI_AVAILABLE" -eq 1 ] && [ "$GH_AUTH_HAS_ACCOUNT" -eq 0 ]; then
+        printf ' sign-in:    no GitHub login detected\n'
+        printf ' gui hint:   %s\n' "$(gui_signin_hint_text)"
+        GUI_HINT_PRINTED=1
+    fi
+    printf -- '---------------------------------------------------------------------\n'
+    printf ' git credential helper:\n'
+    print_github_credential_helper
+    printf -- '---------------------------------------------------------------------\n'
+    printf ' repository access test (reads refs only; no fetch, no build, no VM):\n'
+    for b in "${BRANCHES[@]}"; do
+        printf " test:       GIT_TERMINAL_PROMPT=0 git ls-remote --heads '%s' 'refs/heads/%s'\n" \
+            "$M2TW_REPO_URL" "$b"
+        if github_access_probe "$b"; then
+            printf ' access:     branch %s OK (%s)\n' "$b" "${PROBE_SHA:0:12}"
+        else
+            failed=1
+            if [ "$PROBE_CLASS" = branch-missing ]; then
+                printf ' access:     branch %s NOT FOUND in %s\n' "$b" "$M2TW_REPO_URL"
+            else
+                printf ' access:     branch %s FAILED (%s)\n' "$b" "$PROBE_CLASS"
+            fi
+            [ -n "$PROBE_ERR" ] && printf ' git said:   %s\n' "$PROBE_ERR"
+            printf ' next steps:\n'
+            if [ "$PROBE_CLASS" = no-credential ] && [ "$GUI_AVAILABLE" -eq 1 ] \
+                    && [ "$GUI_HINT_PRINTED" -eq 0 ]; then
+                printf '   - %s\n' "$(gui_signin_hint_text)"
+                GUI_HINT_PRINTED=1
+            fi
+            github_next_steps "$PROBE_CLASS" "$b" | sed 's/^/   - /'
+        fi
+    done
+    printf -- '---------------------------------------------------------------------\n'
+    if [ "$failed" -eq 0 ]; then
+        printf 'GITHUB ACCESS OK\n'
+        exit 0
+    fi
+    printf 'GITHUB ACCESS FAILED\n'
+    exit 4
+}
+
+# --- Windows build VM onboarding (v0.0017) ----------------------------------
+# The build compiles inside a Windows VM (pipeline/config.env VM_NAME).  With
+# the user's permission the launcher checks that a VM manager and that build VM
+# exist and points at / runs launcher/m2tw-vm-setup.sh, which offers the
+# recommended VirtualBox install and an assisted or guided Windows-VM setup
+# (requirements including the disk space; guide: launcher/VM-SETUP.md).
+# M2TW_VM_SETUP controls the build-time check: auto = ask once per build/dry run
+# in a terminal, 1 = always run the read-only check, 0 = never.  --vm-check and
+# --vm-setup run the same helper directly.  A missing VM never blocks a build
+# here: the pipeline reports the hard VM/SSH failure itself.
+vm_setup_helper_available() { [ -f "$VM_SETUP_SH" ]; }
+
+vm_setup_hint() { printf 'bash %q setup' "$VM_SETUP_SH"; }
+
+vm_setup_ask() { # QUESTION — terminal [Y/n] prompt; 0 = yes, 1 = no/non-tty
+    local question=$1 answer=""
+    [ -t 0 ] || return 1
+    printf '\n[m2tw] %s [Y/n] ' "$question"
+    read -r answer || answer=n
+    case "$answer" in
+        ''|y|Y|yes|YES) return 0 ;;
+    esac
+    return 1
+}
+
+vm_check_json() { # read-only helper check; JSON on stdout, rc = helper status
+    M2TW_VM_NAME="$M2TW_VM_NAME" M2TW_PIPELINE_DIR="$M2TW_PIPELINE_DIR" \
+        bash "$VM_SETUP_SH" check --json 2>/dev/null 9>&-
+}
+
+vm_check_summary() { # JSON on stdin -> "ready: ..." / "missing: ..." / "unknown"
+    python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+managers = [str(m.get("name") or m.get("id") or "?")
+            for m in (data.get("managers") or []) if m.get("installed")]
+build_vm = data.get("build_vm") or {}
+missing = []
+if not managers:
+    missing.append("no VM manager installed")
+if not build_vm.get("found"):
+    name = build_vm.get("name") or "the configured build VM"
+    missing.append(str(name) + " not found")
+if missing:
+    print("missing: " + "; ".join(missing))
+elif data.get("ok"):
+    print("ready: " + ", ".join(managers))
+else:
+    print("unknown")
+' 2>/dev/null || printf 'unknown\n'
+}
+
+run_vm_check_command() { # MODE=vm-check (read-only; no prompts)
+    if ! vm_setup_helper_available; then
+        fatal 3 "VM setup helper not found: $VM_SETUP_SH" \
+            'The launcher and its helper must come from the same tool version; restore the launcher/ folder (or re-run launcher/install.sh).' \
+            'A build still needs a Windows VM: see launcher/VM-SETUP.md.'
+    fi
+    if [ "$SPACE_JSON" -eq 1 ]; then
+        M2TW_VM_NAME="$M2TW_VM_NAME" M2TW_PIPELINE_DIR="$M2TW_PIPELINE_DIR" \
+            bash "$VM_SETUP_SH" check --json 9>&-
+        exit $?
+    fi
+    printf '=====================================================================\n'
+    printf ' m2tw-latest-build %s — Windows build VM check (read-only)\n' "$TOOL_VERSION"
+    printf '=====================================================================\n'
+    printf ' build VM:  %s\n' "$M2TW_VM_NAME"
+    printf ' helper:    %s\n' "$VM_SETUP_SH"
+    printf -- '---------------------------------------------------------------------\n'
+    M2TW_VM_NAME="$M2TW_VM_NAME" M2TW_PIPELINE_DIR="$M2TW_PIPELINE_DIR" \
+        bash "$VM_SETUP_SH" check 9>&-
+    local rc=$?
+    printf -- '---------------------------------------------------------------------\n'
+    case "$rc" in
+        0)
+            printf 'VM READY\n'
+            exit 0
+            ;;
+        1)
+            printf 'VM NOT READY\n'
+            printf ' next steps:\n'
+            printf '   - run the guided setup: %s\n' "$(vm_setup_hint)"
+            printf '   - or read the guide: %s/VM-SETUP.md\n' "$SCRIPT_DIR"
+            exit 1
+            ;;
+        *)
+            printf 'VM CHECK FAILED (helper exit %d)\n' "$rc" >&2
+            exit "$rc"
+            ;;
+    esac
+}
+
+run_vm_setup_command() { # MODE=vm-setup (guided wizard; consent inside)
+    if ! vm_setup_helper_available; then
+        fatal 3 "VM setup helper not found: $VM_SETUP_SH" \
+            'The launcher and its helper must come from the same tool version; restore the launcher/ folder (or re-run launcher/install.sh).' \
+            'A build still needs a Windows VM: see launcher/VM-SETUP.md.'
+    fi
+    M2TW_VM_NAME="$M2TW_VM_NAME" M2TW_PIPELINE_DIR="$M2TW_PIPELINE_DIR" \
+        bash "$VM_SETUP_SH" setup 9>&-
+    exit $?
+}
+
+vm_health_preflight() { # build/dry run: consent-based VM check + setup offer
+    [ "$M2TW_VM_SETUP" = 0 ] && return 0
+    if ! vm_setup_helper_available; then
+        warn "Windows build VM check skipped: helper not found ($VM_SETUP_SH)" \
+             'A build needs a Windows VM; see launcher/VM-SETUP.md'
+        return 0
+    fi
+    local interactive=0 json="" rc=0 summary=""
+    [ -t 0 ] && interactive=1
+    if [ "$M2TW_VM_SETUP" = auto ] && [ "$interactive" -eq 0 ]; then
+        say "Windows build VM check skipped (non-interactive run); if a build fails because the VM is missing: $(vm_setup_hint)"
+        return 0
+    fi
+    if [ "$M2TW_VM_SETUP" = auto ] \
+            && ! vm_setup_ask "The build runs inside a Windows VM ('$M2TW_VM_NAME'). May I check (read-only) that a VM manager and that VM are present?"; then
+        say "VM check declined; continuing (guided setup any time: $(vm_setup_hint))"
+        return 0
+    fi
+    json=$(vm_check_json) || rc=$?
+    summary=$(printf '%s' "$json" | vm_check_summary)
+    case "$summary" in
+        ready:*)
+            say "Windows build VM check: $summary"
+            return 0
+            ;;
+    esac
+    warn "the Windows build VM is not ready ($summary)" \
+         "the pipeline will fail when it cannot start '$M2TW_VM_NAME'." \
+         'Run the guided setup to install VirtualBox and create or be guided through a Windows VM,' \
+         "or read: $SCRIPT_DIR/VM-SETUP.md"
+    if [ "$interactive" -eq 1 ] \
+            && vm_setup_ask 'Set up the Windows build VM now? (guided; requirements incl. disk space are shown first)'; then
+        M2TW_VM_NAME="$M2TW_VM_NAME" M2TW_PIPELINE_DIR="$M2TW_PIPELINE_DIR" \
+            bash "$VM_SETUP_SH" setup 9>&- \
+            || warn "the VM setup wizard did not finish; run it again with: $(vm_setup_hint)"
+    else
+        warn "skipping the VM setup; run it any time with: $(vm_setup_hint)"
+    fi
+    return 0
+}
+
+update_mirror() {
+    local clone=$MIRROR
+    if [ -d "$clone/.git" ]; then
+        local url
+        url=$(git -C "$clone" remote get-url origin 2>/dev/null || true)
+        if [ "$url" != "$M2TW_REPO_URL" ]; then
+            warn "mirror origin is '${url:-<none>}'; pointing it at $M2TW_REPO_URL"
+            git -C "$clone" remote set-url origin "$M2TW_REPO_URL" \
+                || fatal 4 "cannot update the mirror's origin remote"
+        fi
+        say "fetching origin/$BRANCH ..."
+        if ! GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" git -C "$clone" \
+                fetch --force --no-tags --prune origin \
+                "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
+            fatal 4 "git fetch failed; the source mirror was not updated" \
+                "Retry in a terminal: git -C '$clone' fetch --force origin $BRANCH" \
+                'If it asks for a password: gh auth login'
+        fi
+    else
+        if [ -e "$clone" ]; then
+            fatal 4 "source mirror path exists but is not a git clone: $clone" \
+                "Move it away (for example: mv '$clone' '${clone}.broken') and run again."
+        fi
+        mkdir -p "$(dirname -- "$clone")" || fatal 4 "cannot create $(dirname -- "$clone")"
+        say "first run: cloning $M2TW_REPO_URL (branch $BRANCH)"
+        say "this downloads several GB; later runs only fetch the differences"
+        if ! GIT_TERMINAL_PROMPT=0 timeout "$M2TW_CLONE_TIMEOUT" \
+                git clone --progress --no-tags --branch "$BRANCH" "$M2TW_REPO_URL" "$clone"; then
+            fatal 4 "cloning the source failed" \
+                'Check the network and GitHub access, then double-click the shortcut again.'
+        fi
+    fi
+
+    local remote_sha
+    remote_sha=$(git -C "$clone" rev-parse --verify "refs/remotes/origin/${BRANCH}^{commit}" 2>/dev/null) \
+        || fatal 4 "the mirror has no origin/$BRANCH after fetching"
+    say "latest origin/$BRANCH: ${remote_sha:0:12}"
+
+    local dirty
+    dirty=$(git -C "$clone" status --porcelain --untracked-files=normal 2>/dev/null || true)
+    if [ -n "$dirty" ]; then
+        warn "the pipeline-owned mirror had local changes; resetting it to origin/$BRANCH:"
+        printf '%s\n' "$dirty" | sed -n '1,10p'
+    fi
+
+    # -f discards local edits in the pipeline mirror; this mirror is not a
+    # place to keep work.  Untracked (non-ignored) files are removed too,
+    # because the pipeline refuses to import a dirty tree.
+    git -C "$clone" checkout -f -B "$BRANCH" "origin/$BRANCH" \
+        || fatal 4 "cannot check out origin/$BRANCH in $clone" \
+            'Check that the source mirror is writable and not locked by another process.'
+    git -C "$clone" clean -fdq || warn "could not remove all untracked files from the mirror"
+
+    HEAD_SHA=$(git -C "$clone" rev-parse HEAD 2>/dev/null) \
+        || fatal 4 "cannot resolve the mirror HEAD"
+    [ "$HEAD_SHA" = "$remote_sha" ] || fatal 4 \
+        "mirror HEAD (${HEAD_SHA:0:12}) does not match origin/$BRANCH (${remote_sha:0:12})" \
+        'The branch moved again during the fetch; simply run the shortcut again.'
+    [ -z "$(git -C "$clone" status --porcelain 2>/dev/null || true)" ] || fatal 4 \
+        "the mirror is still dirty after reset; the pipeline would refuse to import it" \
+        "Inspect with: git -C '$clone' status"
+
+    printf '\n'
+    say 'mirror is clean at commit:'
+    git -C "$clone" --no-pager log -1 --format='  %h  %cs  %s' HEAD || true
+    printf '\n'
+}
+
+# --- published-build lookups ------------------------------------------------
+manifest_commit() { # manifest_commit MANIFEST -> commit sha (or nothing)
+    python3 - "$1" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        m = json.load(f)
+    src = m.get('source') or {}
+    print(src.get('commit') or (m.get('request') or {}).get('source_commit') or '')
+except Exception:
+    print('')
+PY
+}
+
+# find_published_build — prints the run dir if HEAD_SHA is already published
+# for this branch with this config/target; returns non-zero otherwise.
+find_published_build() {
+    local link="$M2TW_ARTIFACTS_ROOT/branches/$(branch_link_name)"
+    local manifest="$link/manifest.json"
+    [ -f "$manifest" ] || return 1
+    python3 - "$manifest" "$HEAD_SHA" "$M2TW_CONFIG" "$M2TW_TARGET" <<'PY'
+import json, os, sys
+manifest_path, commit, config, target = sys.argv[1:]
+try:
+    with open(manifest_path, encoding='utf-8') as f:
+        m = json.load(f)
+except Exception:
+    sys.exit(1)
+src = m.get('source') or {}
+req = m.get('request') or {}
+build = m.get('build') or {}
+run_commit = src.get('commit') or req.get('source_commit')
+if run_commit != commit:
+    sys.exit(2)
+if req.get('config', build.get('config')) != config or req.get('target', build.get('target')) != target:
+    sys.exit(3)
+run_dir = os.path.realpath(os.path.dirname(manifest_path))
+for art in m.get('artifacts', []):
+    path = os.path.join(run_dir, art.get('name', ''))
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        sys.exit(4)
+print(run_dir)
+PY
+}
+
+describe_published() { # describe_published RUN_DIR
+    python3 - "$1" <<'PY'
+import json, os, sys
+run_dir = sys.argv[1]
+with open(os.path.join(run_dir, 'manifest.json'), encoding='utf-8') as f:
+    m = json.load(f)
+req = m.get('request') or {}
+src = m.get('source') or {}
+build = m.get('build') or {}
+run_id = m.get('run_id', os.path.basename(run_dir))
+commit = src.get('commit_short') or req.get('source_commit', '?')
+ref = src.get('ref') or '?'
+config = req.get('config', build.get('config', '?'))
+target = req.get('target', build.get('target', '?'))
+fmt = req.get('package_format', '?')
+started = build.get('build_started', '?')
+published = m.get('published_utc', '?')
+print('run:     ' + str(run_id))
+print('commit:  ' + str(commit) + ' (ref ' + str(ref) + ')')
+print('config:  ' + str(config) + ' / target ' + str(target) + ' / format ' + str(fmt))
+print('built:   ' + str(started) + ' -> ' + str(published))
+print('packages:')
+for art in sorted(m.get('artifacts', []), key=lambda a: a.get('name', '')):
+    print('  ' + str(art.get('name', '?')) + '  (%.1f MiB)' % (art.get('size', 0) / 1048576.0))
+print('folder:  ' + run_dir)
+PY
+}
+
+report_status() { # report_status — uses REMOTE_SHA; never builds, never fetches a mirror
+    printf '\n'
+    say "GitHub check for branch $BRANCH (nothing was built):"
+    local published
+    if published=$(find_published_build 2>/dev/null); then
+        say 'newest published build for this branch:'
+        describe_published "$published" | sed 's/^/  /'
+        printf '\n'
+        if [ "$(manifest_commit "$published/manifest.json")" = "$REMOTE_SHA" ]; then
+            say "UP TO DATE: commit ${REMOTE_SHA:0:12} is already built and published."
+        else
+            say "NEW COMMITS: latest is ${REMOTE_SHA:0:12}; the shortcut will build it."
+        fi
+    else
+        say "latest $BRANCH commit is ${REMOTE_SHA:0:12}."
+        say 'No published build exists for this branch yet; the shortcut will build it.'
+    fi
+}
+
+# --- run the pipeline -------------------------------------------------------
+decide_stop_vm() {
+    case "$M2TW_STOP_VM" in
+        1|yes|true) printf '1'; return ;;
+        0|no|false) printf '0'; return ;;
+    esac
+    # auto: stop only a VM that this run starts (never someone else's session)
+    if [ "$VM_WAS_RUNNING" -eq 1 ]; then printf '0'; else printf '1'; fi
+}
+
+run_pipeline() {
+    local stop_vm
+    stop_vm=$(decide_stop_vm)
+    local -a args=(--source "$MIRROR" --branch "$BRANCH"
+                   --config "$M2TW_CONFIG" --target "$M2TW_TARGET")
+    [ "$stop_vm" = 1 ] && args+=(--stop)
+    [ "$FORCE" = 1 ] && args+=(--force)
+
+    # Keep the pipeline publishing to the same artifacts tree this launcher
+    # looks at (normally the pipeline config.env default anyway).
+    export ARTIFACTS_ROOT=$M2TW_ARTIFACTS_ROOT
+
+    # Retention knobs are optional: export them only when the user configured
+    # them, so the pipeline's own defaults still apply otherwise.
+    if [ -n "$M2TW_RETENTION_PER_BRANCH" ]; then
+        export RETENTION_PER_BRANCH=$M2TW_RETENTION_PER_BRANCH
+    fi
+    if [ -n "$M2TW_RETENTION_RUNS" ]; then
+        export RETENTION_RUNS=$M2TW_RETENTION_RUNS
+    fi
+
+    printf -- '---------------------------------------------------------------------\n'
+    say "starting the build pipeline for branch $BRANCH (this is the long part; watch here)"
+    say "  $REX_BUILD ${args[*]}"
+    [ -n "$M2TW_RETENTION_PER_BRANCH" ] && say "  RETENTION_PER_BRANCH=$M2TW_RETENTION_PER_BRANCH"
+    [ -n "$M2TW_RETENTION_RUNS" ] && say "  RETENTION_RUNS=$M2TW_RETENTION_RUNS"
+    printf -- '---------------------------------------------------------------------\n\n'
+
+    local rc duration
+    START_SECONDS=$SECONDS
+    RUN_START_EPOCH=$(date +%s)
+    "$REX_BUILD" "${args[@]}" 9>&-
+    rc=$?
+    duration=$((SECONDS - START_SECONDS))
+
+    printf '\n---------------------------------------------------------------------\n'
+    if [ "$rc" -eq 0 ]; then
+        show_success "$duration"
+        return 0
+    fi
+    show_failure "$rc" "$duration"
+    return "$rc"
+}
+
+newest_pipeline_log_after() { # newest_pipeline_log_after EPOCH
+    local epoch=$1 dir="$M2TW_PIPELINE_DIR/logs" f
+    [ -d "$dir" ] || return 1
+    f=$(find "$dir" -maxdepth 1 -type f -name '*.log' -newermt "@$epoch" -printf '%T@ %p\n' 2>/dev/null \
+        | sort -rn | head -1 | cut -d' ' -f2-)
+    [ -n "$f" ] && printf '%s' "$f"
+}
+
+show_success() { # show_success DURATION_SECONDS
+    local duration=$1 published="" log
+    dismiss_failure_notification
+    set_title "$APP_NAME $TOOL_VERSION: build finished"
+    printf ' BUILD FINISHED in %dm %02ds\n' $((duration / 60)) $((duration % 60))
+    printf -- '---------------------------------------------------------------------\n'
+    if published=$(find_published_build 2>/dev/null); then
+        describe_published "$published" | sed 's/^/ /'
+    else
+        printf ' The pipeline finished, but no published build for branch %s was found.\n' "$BRANCH"
+        local latest
+        latest=$(readlink -f "$M2TW_ARTIFACTS_ROOT/latest" 2>/dev/null || true)
+        [ -n "$latest" ] && printf ' Latest published run overall: %s\n' "$latest"
+    fi
+    log=$(newest_pipeline_log_after "$((RUN_START_EPOCH - 5))" || true)
+    [ -n "$log" ] && printf ' log:     %s\n' "$log"
+    printf -- '---------------------------------------------------------------------\n'
+    notify normal "$APP_NAME: build finished" \
+        "REX + M2EX built from $BRANCH ${HEAD_SHA:0:8} in $((duration / 60))m."
+    if [ "$M2TW_OPEN_ARTIFACTS" = 1 ] && [ -n "$published" ]; then
+        xdg-open "$published" >/dev/null 2>&1 9>&- &
+    fi
+}
+
+show_failure() { # show_failure RC DURATION_SECONDS
+    local rc=$1 duration=$2 reason hint1='' hint2='' hint3='' log
+    case "$rc" in
+        2)  reason='usage/configuration error' ;;
+        3)  reason='host preflight / doctor check failed' ;;
+        4)  reason='source fetch or import failed' ;;
+        5)  reason='VM or SSH problem'
+            hint1='Try: ./pipeline/rex-status.sh'
+            hint2='If the VM is stuck: close any VirtualBox window and retry.' ;;
+        6)  reason='source bundle transfer or apply failed'
+            hint1='Retry the shortcut; published runs are not affected.' ;;
+        7)  reason='the build itself failed (compiler error or timeout)'
+            hint1='The run was NOT published.' ;;
+        8)  reason='artifact verification or fetch failed'
+            hint1='The run was NOT published.' ;;
+        9)  reason='publishing failed' ;;
+        75) reason='another REX/M2EX pipeline run holds the lock'
+            hint1='Wait for the other run to finish, then double-click again.' ;;
+        *)  reason='unexpected failure' ;;
+    esac
+    set_title "$APP_NAME $TOOL_VERSION: build FAILED (exit $rc)"
+    printf ' BUILD FAILED in %dm %02ds (exit %d)\n' $((duration / 60)) $((duration % 60)) "$rc"
+    printf -- '---------------------------------------------------------------------\n'
+    printf ' Reason:  %s\n' "$reason"
+    [ -n "$hint1" ] && printf ' Hint:    %s\n' "$hint1"
+    [ -n "$hint2" ] && printf ' Hint:    %s\n' "$hint2"
+    log=$(newest_pipeline_log_after "$((RUN_START_EPOCH - 5))" || true)
+    if [ "$rc" -eq 7 ] && [ -n "$log" ] && grep -aqE "error C1083:.*unity_" "$log" 2>/dev/null; then
+        hint3='stale MSVC unity-build state on the guest; see RUNBOOK "Build stops with error C1083".'
+    fi
+    [ -n "$log" ] && printf ' Log:     %s\n' "$log"
+    [ -n "$hint3" ] && printf ' Hint:    %s\n' "$hint3"
+    printf -- '---------------------------------------------------------------------\n'
+    [ -n "$log" ] && tail -n 20 "$log" 2>/dev/null | sed 's/^/ | /'
+    printf -- '---------------------------------------------------------------------\n'
+    notify critical "$APP_NAME: build failed (exit $rc)" "$reason"
+}
+
+# --- dependency manager preflight -------------------------------------------
+# parse_deps_check — turn `m2tw-deps.sh check --json` into tab-separated lines:
+#   OK | MISSING | PARSE
+#   REQ<TAB>command<TAB>packages<TAB>reason
+#   OPT<TAB>command<TAB>packages
+parse_deps_check() {
+    printf '%s' "$1" | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("PARSE")
+    raise SystemExit(0)
+
+
+def text(value):
+    if value is None:
+        return ""
+    return str(value).replace("\t", " ").replace("\n", " ")
+
+
+def packages(item):
+    return ",".join(str(p) for p in (item.get("packages") or []))
+
+
+print("OK" if data.get("ok") else "MISSING")
+for item in data.get("missing") or []:
+    print("REQ\t%s\t%s\t%s" % (text(item.get("command")), packages(item), text(item.get("reason"))))
+for item in data.get("missing_optional") or []:
+    print("OPT\t%s\t%s" % (text(item.get("command")), packages(item)))
+'
+}
+
+dependency_preflight() {
+    [ "$MODE" = build ] || return 0
+    local json parsed first kind cmd pkgs reason
+
+    if [ ! -f "$DEPS_SH" ]; then
+        fatal 3 "dependency manager not found: $DEPS_SH" \
+            'Restore the launcher directory from this repo (or re-run launcher/install.sh).'
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        warn 'python3 is missing, so the structured dependency check cannot be read; plain report:'
+        bash "$DEPS_SH" check --profile host || true
+        fatal 3 'python3 is required for the build pipeline' \
+            'Install it with the system package manager (apt: python3, Arch/CachyOS: python), or run:' \
+            "  bash $DEPS_SH install --yes --profile host"
+    fi
+
+    say 'checking host build dependencies (launcher/m2tw-deps.sh --profile host) ...'
+    json=$(bash "$DEPS_SH" check --json --profile host 2>/dev/null) || true
+    parsed=$(parse_deps_check "$json") || parsed=PARSE
+    first=$(printf '%s\n' "$parsed" | sed -n '1p')
+    case "$first" in
+        OK)
+            say 'all required host dependencies are present'
+            return 0
+            ;;
+        PARSE|"")
+            warn 'could not read the dependency check output; continuing without that preflight'
+            warn "  inspect with: bash $DEPS_SH check --profile host"
+            return 0
+            ;;
+    esac
+
+    printf '\n[m2tw] missing required build dependency(ies):\n' >&2
+    local -a missing_cmds=()
+    while IFS=$'\t' read -r kind cmd pkgs reason; do
+        case "$kind" in
+            REQ)
+                printf '  - %-12s package(s): %-20s %s\n' "$cmd" "${pkgs:-?}" "${reason:-}" >&2
+                missing_cmds+=("$cmd")
+                ;;
+            OPT)
+                printf '  - optional: %s (%s)\n' "$cmd" "${pkgs:-?}" >&2
+                ;;
+        esac
+    done <<<"$parsed"
+    printf '\n' >&2
+    say 'planned dependency install (sizes are approximate):'
+    bash "$DEPS_SH" plan --profile host || true
+    printf '\n' >&2
+
+    case "$M2TW_INSTALL_MISSING" in
+        no)
+            fatal 3 "missing required host dependencies: ${missing_cmds[*]}" \
+                'Automatic install is disabled (M2TW_INSTALL_MISSING=no).' \
+                "Install them with: bash $DEPS_SH install --yes --profile host" \
+                'Or set M2TW_INSTALL_MISSING=prompt (or yes) in ~/.config/m2tw-latest-build.env.'
+            ;;
+        yes)
+            say 'M2TW_INSTALL_MISSING=yes: installing the missing dependencies ...'
+            ;;
+        prompt)
+            if [ -t 0 ]; then
+                local answer=""
+                printf 'Install the missing dependencies now? [Y/n] '
+                read -r answer || answer=n
+                case "$answer" in
+                    ''|y|Y|yes|YES) ;;
+                    *)
+                        fatal 3 "missing required host dependencies: ${missing_cmds[*]}" \
+                            'Nothing was installed (the answer was "no").' \
+                            "Install them with: bash $DEPS_SH install --yes --profile host"
+                        ;;
+                esac
+            else
+                fatal 3 "missing required host dependencies: ${missing_cmds[*]}" \
+                    'Not running in a terminal, so the install prompt cannot be shown.' \
+                    "Install them with: bash $DEPS_SH install --yes --profile host" \
+                    'Or set M2TW_INSTALL_MISSING=yes in ~/.config/m2tw-latest-build.env.'
+            fi
+            ;;
+    esac
+
+    local install_rc=0
+    bash "$DEPS_SH" install --yes --profile host || install_rc=$?
+    if [ "$install_rc" -ne 0 ]; then
+        case "$install_rc" in
+            3) fatal 3 'could not elevate privileges to install the missing dependencies' \
+                   'Run the exact command printed above in a terminal, then start the build again.' ;;
+            *) fatal 3 "installing the missing host dependencies failed (exit $install_rc)" \
+                   "Inspect with: bash $DEPS_SH plan --profile host" \
+                   "Then retry: bash $DEPS_SH install --yes --profile host" ;;
+        esac
+    fi
+    json=$(bash "$DEPS_SH" check --json --profile host 2>/dev/null) || true
+    parsed=$(parse_deps_check "$json") || parsed=PARSE
+    first=$(printf '%s\n' "$parsed" | sed -n '1p')
+    if [ "$first" != OK ]; then
+        fatal 3 'some required host dependencies are still missing after the install' \
+            "See: bash $DEPS_SH check --profile host" \
+            'Read the package-manager output above, fix the package failure and retry.'
+    fi
+    say 'dependencies installed; continuing'
+}
+
+# --- optional post-build install -------------------------------------------
+is_steam_path() { # DIR -> 0 when DIR is inside a Steam library (never install there)
+    local dir=${1%/} steam
+    # Portable Steam locations only: no build-machine path is baked in.  Steam
+    # installs are read-only/verified, so a build is never extracted there.
+    for steam in \
+        "$HOME/.steam" \
+        "$HOME/.local/share/Steam" \
+        "$HOME/.var/app/com.valvesoftware.Steam" \
+        "$HOME/snap/steam/common" \
+        "$HOME/Steam"; do
+        case "$dir" in
+            "$steam"|"$steam"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+detect_vanilla_dir() { # GAME -> prints an auto-detected base-copy dir (or nothing)
+    local game=$1 json=""
+    [ -f "$INSTALL_BUILD" ] || return 0
+    json=$(bash "$INSTALL_BUILD" detect --json 2>/dev/null 9>&-) || return 0
+    printf '%s' "$json" | python3 -c '
+import json, sys
+
+game = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+candidates = ((data.get("games") or {}).get(game) or {}).get("candidates") or []
+for cand in candidates:
+    if (cand.get("kind") in ("vanilla", "patched-copy")
+            and cand.get("path") and cand.get("writable", True)):
+        print(cand["path"])
+        break
+' "$game"
+}
+
+# install_game_label GAME — REX/M2EX for the human-readable install messages.
+install_game_label() {
+    case "$1" in
+        rex)  printf 'REX' ;;
+        m2ex) printf 'M2EX' ;;
+        *)    printf '%s' "$1" ;;
+    esac
+}
+
+# install_game_dir GAME — the configured global post-build target folder (may be empty).
+install_game_dir() {
+    case "$1" in
+        rex)  printf '%s' "$M2TW_REX_GAME_DIR" ;;
+        m2ex) printf '%s' "$M2TW_M2EX_GAME_DIR" ;;
+        *)    printf '' ;;
+    esac
+}
+
+# post_build_target_games — the games the build asked for, one per line.
+post_build_target_games() {
+    case "$M2TW_TARGET" in
+        all)               printf 'rex\nm2ex\n' ;;
+        rex|romans|rtw)    printf 'rex\n' ;;
+        m2ex|medieval2|m2) printf 'm2ex\n' ;;
+    esac
+}
+
+# install_target_source GAME — where a post-build install of GAME would come
+# from (v0.0017 precedence):
+#   branch = the per-branch target for the current BRANCH (always acts, even
+#            when M2TW_INSTALL_AFTER_BUILD=0; it wins over the global target),
+#   global = the global M2TW_* _GAME_DIR / M2TW_INSTALL_ROOT fallback when
+#            M2TW_INSTALL_AFTER_BUILD=1,
+#   empty  = no install for GAME.
+install_target_source() { # GAME
+    local game=$1
+    if [ -n "$(branch_dir_for "$game")" ]; then
+        printf 'branch'
+    elif [ "$M2TW_INSTALL_AFTER_BUILD" = 1 ]; then
+        printf 'global'
+    fi
+}
+
+# resolved_install_dir GAME — the folder a post-build install of GAME would use
+# for the current BRANCH (empty when nothing would be installed).  In copy mode
+# an empty global target falls back to M2TW_INSTALL_ROOT/GAME, as before.
+resolved_install_dir() { # GAME
+    local game=$1 dir=""
+    dir=$(branch_dir_for "$game")
+    if [ -n "$dir" ]; then
+        printf '%s' "$dir"
+        return 0
+    fi
+    [ "$M2TW_INSTALL_AFTER_BUILD" = 1 ] || return 0
+    dir=$(install_game_dir "$game")
+    if [ -z "$dir" ] && [ "$M2TW_INSTALL_MODE" = copy ]; then
+        dir="$M2TW_INSTALL_ROOT/$game"
+    fi
+    printf '%s' "$dir"
+}
+
+# --- opt-in after-build headless tests (v0.0022) ----------------------------
+headless_tests_requested() {
+    case "$M2TW_HEADLESS_TESTS" in
+        1|yes|true|on|YES|TRUE|ON|Yes|True|On) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# headless_test_list VALUE -> lowercase words, comma/space separated, one line.
+headless_test_list() {
+    printf '%s\n' "${1:-}" \
+        | tr ',[:space:]' '  ' | tr '[:upper:]' '[:lower:]' | tr -s ' ' \
+        | sed 's/^ //; s/ $//'
+}
+
+# run_headless_tests_after_build GAMES... — run the configured headless
+# game-load tests for the game folders just installed by this branch.  Failure
+# is a warning only: the build/publish result is unaffected.
+run_headless_tests_after_build() { # GAMES...
+    headless_tests_requested || return 0
+    local -a installed=("$@") selected=() tested=() cases=() args=()
+    local game word dir list rc=0
+    list=$(headless_test_list "$M2TW_HEADLESS_TEST_GAMES")
+    for word in $list; do
+        case "$word" in
+            rex|m2ex) ;;
+            *) warn "headless tests: ignoring unknown game '$word' (M2TW_HEADLESS_TEST_GAMES: rex m2ex)"; continue ;;
+        esac
+        for game in "${installed[@]}"; do
+            [ "$game" = "$word" ] && selected+=("$word")
+        done
+    done
+    if [ "${#selected[@]}" -eq 0 ]; then
+        warn 'headless tests: enabled but none of the selected games was installed for this branch; skipping them'
+        return 0
+    fi
+    list=$(headless_test_list "$M2TW_HEADLESS_TEST_CASES")
+    for word in $list; do
+        case "$word" in
+            menu|campaign|battle) cases+=("$word") ;;
+            *) warn "headless tests: ignoring unknown test '$word' (M2TW_HEADLESS_TEST_CASES: menu campaign battle)" ;;
+        esac
+    done
+    if [ "${#cases[@]}" -eq 0 ]; then
+        warn 'headless tests: enabled but no valid test case is selected (M2TW_HEADLESS_TEST_CASES); skipping them'
+        return 0
+    fi
+    if [ ! -x "$GAME_LOAD_TEST_SH" ]; then
+        warn "headless tests: helper not found or not executable: $GAME_LOAD_TEST_SH; skipping them"
+        return 0
+    fi
+    for game in "${selected[@]}"; do
+        dir=$(resolved_install_dir "$game")
+        if [ -z "$dir" ]; then
+            warn "headless tests: no install folder resolved for $game; skipping that game"
+            continue
+        fi
+        tested+=("$game")
+    done
+    if [ "${#tested[@]}" -eq 0 ]; then
+        warn 'headless tests: no installed game folder could be resolved; skipping them'
+        return 0
+    fi
+    for word in "${cases[@]}"; do
+        args+=("--test-$word")
+    done
+    if [ "${#tested[@]}" -eq 1 ]; then
+        args+=(--test-game "${tested[0]}")
+    else
+        args+=(--test-game both)
+    fi
+    for game in "${tested[@]}"; do
+        dir=$(resolved_install_dir "$game")
+        if [ "$game" = rex ]; then
+            args+=(--test-rex-dir "$dir")
+        else
+            args+=(--test-m2ex-dir "$dir")
+        fi
+    done
+    [ -n "$M2TW_HEADLESS_TEST_MOD" ] && args+=(--test-mod "$M2TW_HEADLESS_TEST_MOD")
+    # The helper defaults to imperial_campaign, so only pass a custom name.
+    if [ -n "$M2TW_HEADLESS_TEST_CAMPAIGN" ] && [ "$M2TW_HEADLESS_TEST_CAMPAIGN" != imperial_campaign ]; then
+        args+=(--test-campaign-name "$M2TW_HEADLESS_TEST_CAMPAIGN")
+    fi
+    [ -n "$M2TW_HEADLESS_TEST_BATTLE" ] && args+=(--test-battle-name "$M2TW_HEADLESS_TEST_BATTLE")
+    [ -n "$M2TW_HEADLESS_TEST_TIMEOUT" ] && args+=(--test-timeout "$M2TW_HEADLESS_TEST_TIMEOUT")
+    say "headless tests: running '${cases[*]}' for '${tested[*]}' against the installed build ..."
+    M2TW_TEST_OUT_ROOT="$M2TW_HEADLESS_TEST_OUT_ROOT" \
+    M2TW_TEST_DISPLAY="$M2TW_HEADLESS_TEST_DISPLAY" \
+        bash "$GAME_LOAD_TEST_SH" "${args[@]}" 9>&- || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        say 'headless tests: PASS (the installed build loaded)'
+    else
+        warn "headless tests: FAILED (exit $rc); the build itself is still published"
+    fi
+    return 0
+}
+
+install_one_game() { # GAME
+    # Set for install_after_build: only a successful install may be tested.
+    INSTALLED_GAME_OK=0
+    INSTALLED_GAME_DIR=""
+    local game=$1 dir="" vanilla="" varname="" source="" rc=0
+    case "$game" in
+        rex)  vanilla=$M2TW_REX_VANILLA_DIR;  varname=M2TW_REX_GAME_DIR ;;
+        m2ex) vanilla=$M2TW_M2EX_VANILLA_DIR; varname=M2TW_M2EX_GAME_DIR ;;
+    esac
+
+    # v0.0017 precedence: a per-branch target for the current branch always
+    # acts; the global settings only apply when M2TW_INSTALL_AFTER_BUILD=1.
+    source=$(install_target_source "$game")
+    case "$source" in
+        branch)
+            dir=$(branch_dir_for "$game")
+            ;;
+        global)
+            dir=$(install_game_dir "$game")
+            if [ "$M2TW_INSTALL_MODE" = copy ]; then
+                [ -n "$dir" ] || dir="$M2TW_INSTALL_ROOT/$game"
+            elif [ -z "$dir" ]; then
+                warn "post-build install: M2TW_INSTALL_MODE=inplace but $varname is empty; skipping $game"
+                return 0
+            fi
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+
+    if [ "$M2TW_INSTALL_MODE" = copy ]; then
+        if [ -z "$vanilla" ]; then
+            vanilla=$(detect_vanilla_dir "$game" || true)
+            [ -n "$vanilla" ] && say "post-build install: auto-detected base copy for $game: $vanilla"
+        fi
+    fi
+
+    if is_steam_path "$dir"; then
+        warn "post-build install: refusing Steam library target for $game: $dir" \
+             'Steam installs are read-only; the build itself is still published.'
+        return 0
+    fi
+
+    local -a args=(install --game "$game" --run latest --dir "$dir" --json)
+    [ "$M2TW_INSTALL_MODE" = copy ] && [ -n "$vanilla" ] && args+=(--copy-from "$vanilla")
+    if [ "$source" = branch ]; then
+        say "post-build install: $game -> $dir (branch target, branch $BRANCH, mode $M2TW_INSTALL_MODE)"
+    else
+        say "post-build install: $game -> $dir (mode $M2TW_INSTALL_MODE)"
+    fi
+    ARTIFACTS_ROOT="$M2TW_ARTIFACTS_ROOT" \
+        bash "$INSTALL_BUILD" "${args[@]}" 9>&- || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        say "post-build install: $game installed into $dir"
+        INSTALLED_GAME_OK=1
+        INSTALLED_GAME_DIR=$dir
+    else
+        warn "post-build install: $game failed (exit $rc); the build itself is still published"
+        warn "  retry: bash $INSTALL_BUILD ${args[*]}"
+    fi
+}
+
+# prompt_install_after_build GAMES... — ask whether to install the packages that
+# were just built (M2TW_INSTALL_PROMPT=1): a desktop dialog when zenity can be
+# shown, else the terminal.  Shows the branch-resolved target folders and the
+# branch name.  Returns 1 to skip the install.
+prompt_install_after_build() {
+    local game label dir source lines="" text=""
+    for game in "$@"; do
+        label=$(install_game_label "$game")
+        dir=$(resolved_install_dir "$game")
+        source=$(install_target_source "$game")
+        if [ -n "$dir" ] && [ "$source" = branch ]; then
+            lines+="  $label -> $dir (branch ${BRANCH:-?} target)"$'\n'
+        elif [ -n "$dir" ]; then
+            lines+="  $label -> $dir"$'\n'
+        else
+            lines+="  $label -> no folder set (skipped)"$'\n'
+        fi
+    done
+    text="The build finished and its packages are on this machine.
+
+Branch: ${BRANCH:-?}
+Commit: ${HEAD_SHA:0:12}
+Config: $M2TW_CONFIG
+
+Install into:
+$lines
+A folder configured for this branch is installed even when the global
+auto-install is off.  The packages are extracted over the build files in those
+folders; no files are deleted.  You can also install later from M2TW Build
+Manager -> Games.
+
+Install now?"
+    if command -v zenity >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+        local -a args=(--question --title="$APP_NAME: build finished" --text="$text"
+                       --ok-label="Install now" --cancel-label="Not now"
+                       --no-markup --default-cancel --width=620
+                       --icon-name='gtk-dialog-question')
+        if zenity "${args[@]}" 9>&-; then
+            return 0
+        fi
+        return 1
+    fi
+    if [ -t 0 ]; then
+        printf '\n[m2tw] %s\n\n' "$text"
+        local answer=""
+        read -r -p 'Install now? [Y/n] ' answer || return 1
+        case "${answer:-y}" in
+            y|Y|yes|YES) return 0 ;;
+        esac
+        return 1
+    fi
+    warn 'post-build install prompt: no desktop dialog (zenity) and no terminal; skipping the install (the build itself is still published)'
+    return 1
+}
+
+install_after_build() { # called only after a successful branch build
+    local -a targets=() games=() installed_games=()
+    local game branch_any=0
+    while IFS= read -r game; do
+        [ -n "$game" ] && targets+=("$game")
+    done < <(post_build_target_games)
+    [ "${#targets[@]}" -gt 0 ] || return 0
+
+    # v0.0017: branch targets first (they act even with the global install
+    # off); the global settings stay as the fallback for the other games.
+    for game in "${targets[@]}"; do
+        if [ -n "$(branch_dir_for "$game")" ]; then
+            branch_any=1
+            games+=("$game")
+        elif [ "$M2TW_INSTALL_AFTER_BUILD" = 1 ]; then
+            games+=("$game")
+        fi
+    done
+
+    # A branch with only one of the two per-branch keys: install that game and
+    # say why the other one is skipped (when the global install is off too).
+    if [ "$branch_any" = 1 ] && [ "$M2TW_INSTALL_AFTER_BUILD" != 1 ]; then
+        for game in "${targets[@]}"; do
+            [ -n "$(branch_dir_for "$game")" ] && continue
+            say "post-build install: no branch target for $(install_game_label "$game") and M2TW_INSTALL_AFTER_BUILD=0; skipping it (the build itself is still published)"
+        done
+    fi
+    if [ "${#games[@]}" -eq 0 ]; then
+        headless_tests_requested && warn 'headless tests: enabled but this branch installed no game folder; skipping them (configure M2TW_INSTALL_AFTER_BUILD=1 or a per-branch install folder)'
+        return 0
+    fi
+
+    if [ ! -f "$INSTALL_BUILD" ]; then
+        if [ "$M2TW_INSTALL_AFTER_BUILD" = 1 ]; then
+            warn 'post-build install requested (M2TW_INSTALL_AFTER_BUILD=1) but the installer is missing:' \
+                 "  $INSTALL_BUILD" \
+                 '  That helper belongs to a later tool version; skipping the install step.'
+        else
+            warn 'post-build install requested by a per-branch install target but the installer is missing:' \
+                 "  $INSTALL_BUILD" \
+                 '  That helper belongs to a later tool version; skipping the install step.'
+        fi
+        headless_tests_requested && warn 'headless tests: enabled but the installer helper is missing; skipping the tests'
+        return 0
+    fi
+    if [ "$M2TW_INSTALL_PROMPT" = 1 ]; then
+        if ! prompt_install_after_build "${games[@]}"; then
+            say 'post-build install skipped (the build itself is still published).'
+            headless_tests_requested && warn 'headless tests: enabled but the install was skipped; skipping the tests'
+            return 0
+        fi
+    fi
+    for game in "${games[@]}"; do
+        install_one_game "$game"
+        [ "$INSTALLED_GAME_OK" = 1 ] && installed_games+=("$game")
+    done
+    if [ "${#installed_games[@]}" -gt 0 ]; then
+        run_headless_tests_after_build "${installed_games[@]}"
+    elif headless_tests_requested; then
+        warn 'headless tests: enabled but no game was installed for this branch; skipping them'
+    fi
+}
+
+# --- per-branch processing + aggregate summary ------------------------------
+record_result() { # BRANCH STATUS RC SHA [DETAIL]
+    [ -n "$RESULT_FILE" ] || return 0
+    printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" >>"$RESULT_FILE"
+}
+
+dry_run_report() {
+    local published="" game label dir source
+    if published=$(find_published_build 2>/dev/null); then
+        say 'this commit is already published:'
+        describe_published "$published" | sed 's/^/  /'
+    else
+        say 'this commit is not published yet'
+    fi
+    say 'dry run: stopping before the build. The shortcut would now run:'
+    local extra=""
+    [ "$(decide_stop_vm)" = 1 ] && extra=' --stop'
+    say "  $REX_BUILD --source $MIRROR --branch $BRANCH --config $M2TW_CONFIG --target $M2TW_TARGET$extra"
+    [ -n "$M2TW_RETENTION_PER_BRANCH" ] && say "  (RETENTION_PER_BRANCH=$M2TW_RETENTION_PER_BRANCH)"
+    [ -n "$M2TW_RETENTION_RUNS" ] && say "  (RETENTION_RUNS=$M2TW_RETENTION_RUNS)"
+    # v0.0017: the resolved post-build install targets for this branch (read-only).
+    while IFS= read -r game; do
+        [ -n "$game" ] || continue
+        label=$(install_game_label "$game")
+        dir=$(resolved_install_dir "$game")
+        source=$(install_target_source "$game")
+        case "$source" in
+            branch)
+                say "post-build install: $label -> $dir (branch target)"
+                ;;
+            global)
+                if [ -n "$dir" ]; then
+                    say "post-build install: $label -> $dir (global target)"
+                else
+                    say "post-build install: $label -> none (no global target configured)"
+                fi
+                ;;
+            *)
+                say "post-build install: $label -> none (no branch target; M2TW_INSTALL_AFTER_BUILD=0)"
+                ;;
+        esac
+    done < <(post_build_target_games)
+    if headless_tests_requested; then
+        local games_list cases_list
+        games_list=$(headless_test_list "$M2TW_HEADLESS_TEST_GAMES")
+        cases_list=$(headless_test_list "$M2TW_HEADLESS_TEST_CASES")
+        say "headless tests after a successful install: ${cases_list:-<none>} for ${games_list:-<none>} (M2TW_HEADLESS_TESTS=1)"
+    fi
+}
+
+process_branch() {
+    printf '\n'
+    printf -- '=====================================================================\n'
+    printf ' branch %s of %s: %s\n' "$CURRENT_BRANCH_INDEX" "${#BRANCHES[@]}" "$BRANCH"
+    printf ' mirror: %s\n' "$MIRROR"
+    printf -- '=====================================================================\n\n'
+
+    check_github_access
+    if [ "$MODE" = status ]; then
+        # No mirror is fetched in status mode: compare against the remote sha.
+        HEAD_SHA=$REMOTE_SHA
+        report_status
+        record_result "$BRANCH" checked 0 "$REMOTE_SHA"
+        return 0
+    fi
+
+    update_mirror
+    if [ "$MODE" = dry-run ]; then
+        dry_run_report
+        record_result "$BRANCH" dry-run 0 "$HEAD_SHA"
+        return 0
+    fi
+
+    local published=""
+    if [ "$FORCE" -eq 0 ] && published=$(find_published_build 2>/dev/null); then
+        printf ' Already published: nothing to build.\n'
+        printf -- '---------------------------------------------------------------------\n'
+        describe_published "$published" | sed 's/^/ /'
+        printf -- '---------------------------------------------------------------------\n'
+        say "commit ${HEAD_SHA:0:12} was already built for branch $BRANCH."
+        say 'Use "m2tw-latest-build --force" to rebuild it anyway.'
+        dismiss_failure_notification
+        notify low "$APP_NAME: already built" "$BRANCH ${HEAD_SHA:0:8} is already published."
+        record_result "$BRANCH" up-to-date 0 "$HEAD_SHA" "$published"
+        return 0
+    fi
+
+    local rc=0
+    run_pipeline || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        install_after_build
+        record_result "$BRANCH" built 0 "$HEAD_SHA"
+        return 0
+    fi
+    record_result "$BRANCH" failed "$rc" "$HEAD_SHA"
+    return "$rc"
+}
+
+print_summary() { # EXIT_RC
+    [ "${#BRANCHES[@]}" -gt 1 ] || return 0
+    local -A st=() rc_of=() sha=()
+    local b s r h _d
+    if [ -s "$RESULT_FILE" ]; then
+        while IFS=$'\t' read -r b s r h _d; do
+            st[$b]=$s
+            rc_of[$b]=$r
+            sha[$b]=$h
+        done <"$RESULT_FILE"
+    fi
+
+    local title
+    case "$MODE" in
+        build)   title='BUILD SUMMARY' ;;
+        status)  title='STATUS SUMMARY' ;;
+        dry-run) title='DRY-RUN SUMMARY' ;;
+    esac
+    printf '\n=====================================================================\n'
+    printf ' %s — %s branch(es)\n' "$title" "${#BRANCHES[@]}"
+    printf -- '---------------------------------------------------------------------\n'
+    local built=0 skipped=0 failed=0 other=0
+    for b in "${BRANCHES[@]}"; do
+        if [ -z "${st[$b]+x}" ]; then
+            printf ' %-24s not attempted\n' "$b"
+            failed=$((failed + 1))
+            continue
+        fi
+        case "${st[$b]}" in
+            built)
+                built=$((built + 1))
+                printf ' %-24s built       %s\n' "$b" "${sha[$b]:0:12}"
+                ;;
+            up-to-date)
+                skipped=$((skipped + 1))
+                printf ' %-24s up-to-date  %s\n' "$b" "${sha[$b]:0:12}"
+                ;;
+            checked)
+                other=$((other + 1))
+                printf ' %-24s checked     %s\n' "$b" "${sha[$b]:0:12}"
+                ;;
+            dry-run)
+                other=$((other + 1))
+                printf ' %-24s dry-run     %s\n' "$b" "${sha[$b]:0:12}"
+                ;;
+            failed)
+                failed=$((failed + 1))
+                printf ' %-24s FAILED      exit %s\n' "$b" "${rc_of[$b]}"
+                ;;
+            *)
+                other=$((other + 1))
+                printf ' %-24s %s\n' "$b" "${st[$b]}"
+                ;;
+        esac
+    done
+    printf -- '---------------------------------------------------------------------\n'
+    printf ' built %d, up-to-date %d, failed/not attempted %d' "$built" "$skipped" "$failed"
+    if [ "$MODE" != build ]; then
+        printf ', reported %d' "$other"
+    fi
+    printf '\n=====================================================================\n'
+}
+
+# --- opt-in headless game-load tests (v0.0021) ------------------------------
+# Any --test-* argument switches the launcher into test mode: the standalone
+# helper parses and runs it, so the build preflights (host dependencies, VM,
+# GitHub, lock, state, notifications) are skipped entirely.  Without a --test-*
+# argument the launcher behaves exactly as before.  exec means the helper owns
+# the terminal and its exit code becomes the launcher's (0 pass/skipped, 1 a
+# failed case, 2 setup/usage error).
+forward_game_load_tests() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --test-*)
+                if [ ! -x "$GAME_LOAD_TEST_SH" ]; then
+                    printf '[m2tw] ERROR: game-load test helper not found: %s\n' "$GAME_LOAD_TEST_SH" >&2
+                    printf '  - it ships as launcher/m2tw-game-load-test in this tool version\n' >&2
+                    exit 2
+                fi
+                exec "$GAME_LOAD_TEST_SH" "$@"
+                ;;
+        esac
+    done
+}
+
+# --- main -------------------------------------------------------------------
+main() {
+    forward_game_load_tests "$@"
+    parse_args "$@"
+    if [ "$MODE" = space-plan ]; then
+        run_space_plan_command
+    fi
+    # --check-github is read-only: run before the state directory/transcript so
+    # it writes nothing and works with unwritable paths.
+    if [ "$MODE" = check-github ]; then
+        run_check_github_command
+    fi
+    # --vm-check / --vm-setup only talk to the VM helper: no state directory,
+    # transcript or lock is needed (the check is read-only, the wizard asks for
+    # its own permissions).
+    if [ "$MODE" = vm-check ]; then
+        run_vm_check_command
+    fi
+    if [ "$MODE" = vm-setup ]; then
+        run_vm_setup_command
+    fi
+    # Fail fast on unusable paths before the dependency check, the space plan
+    # or any GitHub access (read-only modes skip the writable checks).
+    writable_preflight
+    # --status is a read-only mode: do not create or lock the state directory.
+    # The per-branch result file then lives in a temp dir (the aggregate summary
+    # is printed either way), so a non-writable M2TW_STATE_DIR cannot stop it.
+    if [ "$MODE" = status ]; then
+        RESULT_FILE=$(mktemp "${TMPDIR:-/tmp}/m2tw-status-results.XXXXXX") || RESULT_FILE=""
+        [ -n "$RESULT_FILE" ] && : >"$RESULT_FILE" 2>/dev/null || true
+        GH_LOGIN_OFFERED_FILE="${TMPDIR:-/tmp}/m2tw-status-gh-login-offered.$$"
+        rm -f "$GH_LOGIN_OFFERED_FILE" 2>/dev/null || true
+    else
+        init_state
+        start_transcript
+        RESULT_FILE="$STATE_DIR/branch-results.tsv"
+        : >"$RESULT_FILE"
+        # The guided gh sign-in is offered at most once per run (the branch
+        # loop runs in subshells, so this is tracked on disk).
+        GH_LOGIN_OFFERED_FILE="$STATE_DIR/gh-login-offered"
+        rm -f "$GH_LOGIN_OFFERED_FILE" 2>/dev/null || true
+    fi
+    banner
+    if [ "$MODE" = build ]; then
+        space_preflight
+    elif [ "$MODE" = dry-run ]; then
+        space_preflight_report
+    fi
+    dependency_preflight
+    if [ "$MODE" = build ] || [ "$MODE" = dry-run ]; then
+        # Consent-based Windows build VM check + guided setup offer (v0.0017).
+        vm_health_preflight
+    fi
+    preflight
+    # Take the single-instance lock only after preflight: helpers such as
+    # VBoxManage can leave daemons behind that would otherwise inherit the
+    # lock descriptor and keep holding the lock after this run exits.
+    # --status writes nothing, so it does not need the lock.
+    [ "$MODE" = status ] || acquire_lock
+
+    local overall_rc=0 rc=0 branch idx=0
+    IN_BRANCH=1
+    for branch in "${BRANCHES[@]}"; do
+        idx=$((idx + 1))
+        CURRENT_BRANCH_INDEX=$idx
+        BRANCH=$branch
+        MIRROR=$(mirror_for_branch "$branch")
+        HEAD_SHA=""
+        REMOTE_SHA=""
+        (
+            process_branch
+        )
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # fatal() exits the branch subshell without recording a result;
+            # still report the branch as failed in the aggregate summary.
+            if ! awk -F'\t' -v b="$branch" '$1 == b { found = 1 } END { exit !found }' \
+                    "$RESULT_FILE" 2>/dev/null; then
+                record_result "$branch" failed "$rc" ""
+            fi
+            [ "$overall_rc" -eq 0 ] && overall_rc=$rc
+            if [ "$MODE" = build ]; then
+                warn "branch $branch failed (exit $rc); stopping here (later branches were not attempted)"
+                break
+            fi
+            warn "branch $branch check failed (exit $rc); continuing with the other branches"
+        fi
+    done
+    IN_BRANCH=0
+
+    print_summary "$overall_rc"
+    if [ "$MODE" = status ]; then
+        # --status wrote only these two temp files; leave no trace behind.
+        rm -f "$RESULT_FILE" "$GH_LOGIN_OFFERED_FILE" 2>/dev/null || true
+    fi
+    finish "$overall_rc"
+}
+
+main "$@"

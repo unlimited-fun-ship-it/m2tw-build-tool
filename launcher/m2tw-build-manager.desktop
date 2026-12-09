@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=M2TW Build Manager
+GenericName=REX + M2EX build configuration
+Comment=Choose branches, build config and targets; manage retention and game installs
+Exec=@HOME@/.local/bin/m2tw-build-manager
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/m2tw-autobuild.svg
+Terminal=false
+Categories=Development;
+Keywords=m2tw;rex;m2ex;build;gui;manager;branches;retention;
+StartupNotify=true

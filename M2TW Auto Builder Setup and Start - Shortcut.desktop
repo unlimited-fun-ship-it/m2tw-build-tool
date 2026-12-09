@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=M2TW Auto Builder Setup and Start - Shortcut
+Name[en]=M2TW Auto Builder Setup and Start - Shortcut
+Comment=Install the REX/M2EX build tool shortcuts, check requirements and start the Build Manager
+Exec=sh -c "d=\\$(dirname \\"\\$GIO_LAUNCHED_DESKTOP_FILE\\"); exec bash \\"\\$d/SETUP-AND-START.sh\\""
+Icon=application-x-executable
+Terminal=false
+Categories=Utility;
+StartupNotify=false

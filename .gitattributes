@@ -1,0 +1,4 @@
+# The tool must restore byte-for-byte from a tag: never rewrite line endings on
+# checkout or commit. Guest PowerShell scripts, .cmd files, the launcher and the
+# docs are stored exactly as they work in place (mixed LF/CRLF on purpose).
+* -text

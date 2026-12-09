@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "steam_libraries": ["/home/somebody/SteamLibrary", "/home/somebody/.local/share/Steam"],
+  "games": {
+    "rex": {
+      "candidates": [
+        {
+          "path": "/home/somebody/SteamLibrary/steamapps/common/Rome Total War",
+          "kind": "steam",
+          "source": "steam",
+          "exe": "RomeTW.exe",
+          "has_build": false,
+          "writable": false
+        },
+        {
+          "path": "/home/somebody/Games/13_Latest_Build/REX",
+          "kind": "patched-copy",
+          "source": "scan",
+          "exe": "REX.exe",
+          "has_build": true,
+          "writable": true
+        },
+        {
+          "path": "/home/somebody/Games/06_Vanilla/RomeTotalWar",
+          "kind": "vanilla",
+          "source": "scan",
+          "exe": "RomeTW.exe",
+          "has_build": false,
+          "writable": true
+        }
+      ]
+    },
+    "m2ex": {
+      "candidates": [
+        {
+          "path": "/home/somebody/SteamLibrary/steamapps/common/Medieval II Total War",
+          "kind": "steam",
+          "source": "steam",
+          "exe": "medieval2.exe",
+          "has_build": false,
+          "writable": false
+        },
+        {
+          "path": "/home/somebody/Games/07_Patched/M2EX",
+          "kind": "patched-copy",
+          "source": "scan",
+          "exe": "M2EX.exe",
+          "has_build": true,
+          "writable": true
+        }
+      ]
+    }
+  }
+}

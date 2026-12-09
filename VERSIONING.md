@@ -1,0 +1,603 @@
+# Versioning the REX/M2EX build tool
+
+This directory is the build tool's **own local-only git repository**. It exists
+so that every version of the build tool can be inspected, compared, or restored.
+
+- There is **no remote**. Nothing is pushed to GitHub or anywhere else unless the
+  user explicitly asks.
+- The **m2tw game source** and the **built REX/M2EX packages are not part of this
+  repository** (they are build inputs/outputs and are ignored, see below).
+- The live one-click shortcuts and the live launcher point into this repository,
+  so checking out a tag switches the tool version that actually runs.
+
+Repo root: `$HOME/m2tw-build-tool`
+
+## What the tool is (tracked)
+
+| Path | What it is |
+| --- | --- |
+| `pipeline/` | Host pipeline: import, doctor, status, build, cleanup, interactive menu, VM helper, provisioner, plus `lib/` and `tests/` |
+| `pipeline/guest/` | Windows guest side: bundle apply, build, SSH bootstrap/hardening, fresh-Windows provisioner, outbox prune |
+| `pipeline/RUNBOOK.md`, `pipeline/PROVISION-BUILD.md` | Operations runbook and Windows provision/build reference |
+| `pipeline/config.env` | Host-side pipeline configuration (non-sensitive; SSH keys only) |
+| `pipeline/rex-menu.sh` | Optional "REX/M2EX Pipeline" menu/desktop launcher |
+| `launcher/m2tw-latest-build` | The one-click wrapper: fetch the newest `2022` commit from the private repo, then build REX + M2EX |
+| `launcher/m2tw-latest-build.env` | Default settings template for the launcher (the live per-user copy is `~/.config/m2tw-latest-build.env`, not tracked) |
+| `launcher/m2tw-autobuild.desktop` | Desktop shortcut "M2TW Auto-Build (2022)" |
+| `launcher/m2tw-autobuild.svg` | Shortcut/menu icon |
+| `launcher/install.sh` | (Re)installs the live shortcuts/icon/config from this repo, rendering the `.desktop` templates for the current `$HOME` |
+| `launcher/m2tw-deps.sh` | Linux dependency checker/installer: missing host tools, apt download + installed size estimates, sudo/pkexec install, `--json` for the GUI |
+| `launcher/m2tw-autobuild.desktop`, `launcher/m2tw-build-manager.desktop` | Desktop-entry **templates** (`@HOME@` placeholders rendered by `install.sh`) for the Auto-Build shortcut and the Build Manager GUI |
+| `launcher/tests/run-tests.sh` | Light launcher test suite (shortcut rendering, dependency JSON, multi-branch launcher behaviour) |
+| `gui/` | PyQt5 M2TW Build Manager: branches, build config, target, per-branch retention, game-dir detection/installation, dependency tab |
+| `windows/` | Windows-only, no-VM WinForms build manager, libraries, validation tests and README |
+| `pipeline/rex-install-build.sh` | Read-only Steam/game-dir detection and safe managed-copy installation of published REX/M2EX packages |
+| `README.md`, `PLAN.md` | Pipeline overview and implementation plan |
+| `LICENSE.md` | License and distribution terms (free, non-commercial sharing; privacy-clean) |
+| `build-guide/BUILD-GUIDE.md`, `build-guide/build-rex-m2ex.cmd` | Manual Windows VM build reference and its helper script |
+| `docs/windows-auto-build-guide-es.md` | Spanish handout for building on a standalone Windows machine |
+| `VERSIONING.md` | This file |
+
+## What is NOT in the repository (ignored)
+
+Runtime data, build inputs/outputs and VM artifacts are excluded via
+[.gitignore](.gitignore), including:
+
+- `src/`, `clones/`, `incoming/` - game source, source mirrors, imported archives
+- `bundles/`, `dist/` - generated source bundles and tools-only share kits
+- `logs/`, `state/`, `bootstrap/` - run logs, run state, VM bootstrap ISO workspace
+- VM/ISO artifacts (`*.iso`, `*.vdi`, `*.vmdk`, `*.ova`, `*.vbox`, ...)
+- built packages/archives (`*.7z`, `*.zip`, `*.tar.gz`, ...), lock files, caches
+
+The built packages live outside the repo under
+`$HOME/.local/share/m2tw-builds/`; the build VM lives under `$HOME/.local/share/m2tw-builds/vm/`.
+The manual fallback kit in `$HOME/.local/share/m2tw-builds/legacy-build-kit/`
+is a VM-side artifact and is not tracked; its `BUILD-GUIDE.md` /
+`build-rex-m2ex.cmd` source copies live in `build-guide/` here.
+
+Because `state/`, `logs/` etc. are untracked, links to them in `README.md` and
+`PLAN.md` only resolve on this machine while that runtime data exists.
+
+## Live integration
+
+| Live path | How it is wired |
+| --- | --- |
+| `~/.local/bin/m2tw-latest-build` | symlink -> `launcher/m2tw-latest-build` |
+| `~/.local/share/icons/hicolor/scalable/apps/m2tw-autobuild.svg` | symlink -> `launcher/m2tw-autobuild.svg` |
+| `~/.local/bin/m2tw-build-manager` | symlink -> `gui/m2tw-build-manager` (created when the GUI wrapper exists) |
+| `~/Desktop/m2tw-autobuild.desktop` | rendered from `launcher/m2tw-autobuild.desktop` (`@HOME@` -> current home) |
+| `~/.local/share/applications/m2tw-autobuild.desktop` | rendered from the same template |
+| `~/Desktop/m2tw-build-manager.desktop` | rendered from `launcher/m2tw-build-manager.desktop` |
+| `~/.local/share/applications/m2tw-build-manager.desktop` | rendered from the same template |
+| `~/.config/m2tw-latest-build.env` | per-user settings; template tracked in `launcher/` |
+| `<DSH workspace>/build-guide` | symlink -> `build-guide/` |
+| `<DSH workspace>/windows - how to use the auto build program (es).txt` | symlink -> `docs/windows-auto-build-guide-es.md` |
+
+Run `launcher/install.sh` after changing anything under `launcher/` (it refreshes
+the live symlinks and desktop entries); `launcher/install.sh --check` reports
+drift without changing anything.
+
+## Commit and tag policy
+
+- Every change to the tool is committed, **one commit per change**, with a clear
+  one-line message.
+- Every version that works gets an **annotated tag**, in order: `v0.0001`, `v0.0002`, ...
+  so any version can be inspected or restored. Version numbers are expressed as `v0.NNNN`:
+  the integer version divided by 10000, so the former `v5` is now `v0.0005` and the next
+  versions continue `v0.0006`, `v0.0007`, ...
+- `v0.0001` is the initial import of the working tool (2026-11-03). The last known-good
+  build of that version: `Release` / target `all`, upstream commit
+  `cb3481129e14`, run `20261103T081617Z-b86a78` (built 2026-11-03, both packages
+  verified).
+- `v0.0002` (2026-11-08): portable desktop shortcuts (`.desktop` templates rendered for the
+  current `$HOME`), Linux dependency manager with size estimates, multi-branch builds,
+  retention settings and optional post-build installation.
+- `v0.0003` (2026-11-08): per-branch retention engine, read-only Steam/game detection with only
+  safe managed-copy installation, and the PyQt5 M2TW Build Manager GUI.
+- `v0.0004` (2026-11-08): Windows-only no-VM build manager, plus additive
+  `-PrerequisitesOnly`/`-PreflightReportPath` switches in the fresh-Windows provisioner.
+- `v0.0005` (2026-11-08): installed-shortcut launcher fix (the GUI wrapper resolves symlinks to the
+  real repo path); disk-space budgeting: launcher `--space-plan` + build preflight refusal,
+  GUI space panels/confirmation guards, installer target-space guard,
+  Windows manager predicted-space planner; full-stack smoke test.
+- `v0.0006` (2026-11-08): fixed unreliable child-process exit codes in the Windows manager on
+  Windows PowerShell 5.1 (`Start-Process` without `-Wait` reported 0, which could hide failed
+  builds); deterministic prerequisite-summary test; the Windows-only tool was then executed and
+  validated on a real Windows 11 VM (manager self-test 9/9, 184-check validation suite).
+- `v0.0007` (2026-11-08): documentation-only: new `TLDR.md` (30-second quick start) and
+  `START-HERE.md` (one-page package-aware reading order), shipped in the repository root and
+  in both share kits.
+- `v0.0008` (2026-11-08): one-click Linux setup: `SETUP-AND-START.sh` at the share-kit root (and
+  repository root) installs the shortcuts/settings, checks missing requirements and offers to
+  install them with download/installed sizes, then offers to start the Build Manager.
+- `v0.0009` (2026-11-08): SETUP-AND-START.sh now creates/repairs a
+  `M2TW Auto Builder Setup and Start - Shortcut.desktop` in the package folder with the current
+  absolute path and the per-file trusted-launcher metadata, for file managers configured to
+  display (rather than run) executable text files. No file-manager preference is changed.
+- `v0.0010` (2026-11-08): the `M2TW Auto Builder Setup and Start - Shortcut.desktop` launcher is
+  now **portable** and ships inside the Linux package: it resolves the folder it was launched
+  from (`GIO_LAUNCHED_DESKTOP_FILE`), so it works wherever the package is unzipped and after the
+  folder is moved; SETUP-AND-START.sh writes the same portable form when it creates the shortcut.
+- `v0.0011` (2026-11-08): fixed the one-click setup closing its terminal too early after answering
+  "open the Build Manager now?", which could take the newly-starting GUI window down with it. The
+  setup now detaches the GUI with `nohup setsid`, waits for the real GUI process (up to ~10 s) plus
+  a short settle, captures the GUI output in `~/.local/state/m2tw-build-manager/launch.log`, and
+  reports a launch failure instead of closing silently.
+- `v0.0012` (2026-11-09): Windows-only manager — the default source is now the **git branch
+  `2022`** and every Build fetches the newest commit of it first (managed clone; "Local clone…"
+  mode is never auto-updated, and zip/folder modes are unchanged). Adds the optional Visual
+  Studio 2026 profiles: the first-use question defaults to **minimal build-only**; the
+  **repository-README parity** option installs the Insiders channel plus the full workload list
+  asked for by the m2tw repository README (including the Preview MSVC/ATL/MFC components), and an
+  existing Visual Studio install is only switched/modified with consent (ask every time, with a
+  "stop asking" checkbox; an explicit "Apply profile" action is always available). Adds
+  **GitHub Desktop** as an optional, user-initiated install (never required for a build), and
+  extends the Windows validation suite plus the Windows/provisioner docs. The Windows-only
+  manager was not re-executed on a real Windows machine in this change; the new behaviour is
+  validated by the cross-platform suite on Linux PowerShell 7 and parser checks only.
+- `v0.0013` (2026-11-12): aligns the tool with the upstream `docs/HOW_COMPILE.md` build guide
+  (branch `2022`, commit `52ef1850`):
+  - **Five configurations end to end**: `Fast`, `Debug`, `Release`, `Bench`, `Retail` in the
+    guest engine (`build.ps1`, `provision-and-build.ps1`), host pipeline (`rex-build.sh`), GUI,
+    Windows manager and launcher. `Fast`/`Bench` are development configurations that upstream
+    `build.py` cannot select, so they are packaged by the tool's native zip packager
+    (`<GAME>-<Config>.zip`; the host pipeline forces `--format zip` and logs the override);
+    `Debug`/`Release`/`Retail` keep the upstream `build.py` `.7z` packaging. The clang variants
+    (`Debug-san`, `Bench-clang`, `Retail-clang`) are rejected with a clear message (they need
+    ClangCL + clang vcpkg triplets). The Windows manager's old fake `Fast -> Release` mapping
+    and its engine-invalid `-SkipVcpkg` argument are gone; the success dialog names the right
+    package extension.
+  - **Stale-unity auto-recovery**: a failed full-solution build is retried after deleting the
+    affected generated `obj\<sln>\<project>-<Config>` unity-bundle directories (validated under
+    `<repo>\obj\<sln>`, max 2 attempts per solution, whole-`obj\<sln>` fallback, log line
+    `unity recovery: attempt N, removed <dirs>`). Manifest/result gained additive
+    `build.seconds`, `build.solutions[]` (per-solution timings) and `build.unity_recovery[]`.
+  - **Dependency repair**: vcpkg bootstrap is retried up to 3 times, 30 s apart, in both the
+    fresh-Windows provisioner and the build engine; `packages.config` NuGet packages are
+    restored with `nuget.exe` when available, else with
+    `msbuild <sln> /t:Restore /p:RestorePackagesConfig=true` (the upstream HOW_COMPILE method),
+    and `preflight.restore` records what was used. The build guarantees
+    `core.autocrlf=false` (enforced in the build path so `-PreflightOnly` stays read-only), and
+    the Windows managed clone is created with `core.autocrlf=false` and persists it.
+  - **Docs/tests/kit**: `build-guide/BUILD-GUIDE.md` (prerequisites, command line, full
+    configuration matrix, build times, build organisation, gotchas), `pipeline/RUNBOOK.md`,
+    `pipeline/PROVISION-BUILD.md`, the Spanish handout, TLDR/START-HERE and the share kits were
+    aligned with HOW_COMPILE; the Windows kit now also ships `build-guide/`. Suites: pipeline
+    114 pass, launcher 135 pass, Windows validation 376/376 (it now also covers the engine's
+    package-mode and stale-unity helpers), GUI smoke 16.
+  - **Real build verification**: Windows-VM **Release/all** build of upstream `2022` commit
+    `52ef1850846e35f583d3498ba4a23c5afe3463d4` through the v0.0013 host pipeline, run
+    `20261111T234813Z-245544` (published 2026-11-12T00:10:54Z): `BUILD_OK`; guest build
+    1149.2 s total (`romans` 505.3 s, `medieval2` 643.9 s; stable v145 toolset fallback
+    `14.52.37025`; `core.autocrlf=false`; NuGet restore skipped because the packages were
+    present). Packages: `REX-Release.7z` 157,605,902 B
+    SHA-256 `8abf94f845bb74d6633de7fa83ffa3bde53d9a2065991e3edbb49f98fb4d306b` and
+    `M2EX-Release.7z` 279,869,306 B
+    SHA-256 `d7fd26b07b6baada4500b5e9a22bf61d37bba1c8881f37f4915849e28d63f4de`; SHA-256,
+    7z integrity, source-data membership (REX 1109/1109, M2EX 1737/1737), app ids 4760/4700
+    and the `52ef1850` commit stamp were all verified; the VM was powered off after the run.
+    The stale-unity recovery did **not** fire on this run (the upstream unity reshuffle was
+    picked up cleanly), so that path is covered by the deterministic tests rather than live
+    evidence. The Windows manager GUI was validated statically/cross-platform (376/376) but was
+    not executed on a real Windows desktop in this change; the real build used the Linux host
+    pipeline.
+- `v0.0014` (2026-11-16): distribution and share-readiness release.
+  - **Distribution terms:** new root `LICENSE.md` — a plain-language license for free,
+    non-commercial sharing (use/copy/redistribute at no charge; nobody may sell it or charge
+    money or paid access for it; game rights stay with Creative Assembly/SEGA; keep the notice;
+    no warranty). Matching notices/links were added to `README.md`, `START-HERE.md`, `TLDR.md`,
+    the Linux GUI About tab, `windows/README.md`, the Windows manager About page and both share
+    packages' `SHARE-README.md`. The share kits now ship `LICENSE.md`.
+  - **Portable Linux share kit:** the launcher resolves the pipeline and its source mirrors
+    from its own tool folder (the parent of `launcher/`) instead of the builder's absolute
+    `$HOME` paths (`M2TW_PIPELINE_DIR` default; `M2TW_CLONES_DIR` default
+    `<tool folder>/clones`); help/error text and the settings template are path-neutral.
+    `pipeline/make-share-kit.sh` rewrites the two host-only `pipeline/config.env` defaults
+    (`ARTIFACTS_ROOT`, `VM_DISKS_DIR`) to `$HOME/.local/share/m2tw-builds...`, drops the
+    repo-only path-specific `pipeline/rex-menu.sh` from the kit, and adds a
+    share-kit note to the packaged `README.md`. The GUI's last-resort artifacts fallback is
+    portable as well (`$HOME/.local/share/m2tw-builds`). The Windows kit was already
+    self-contained.
+  - **Post-build install prompt:** the one-click launcher can ask with a desktop dialog before
+    installing a finished build into the configured game folders (`M2TW_INSTALL_PROMPT=1`;
+    zenity dialog, terminal fallback, install skipped when neither is available); default off.
+  - **Pipeline fixes:** the build lock file descriptor is closed for `VBoxManage`/VM/doctor
+    children so a long-lived `VBoxSVC` cannot keep the build lock after the launcher exits;
+    native-zip (`Fast`/`Bench`) package verification compares archive paths in `/`-separated
+    form.
+  - **Privacy audit:** both v0.0014 share packages were scanned with `share_audit` and a
+    dedicated PII scan — **0 findings** (no usernames, home-directory paths, e-mail addresses,
+    credentials, SSH keys, tokens, logs, `.git`/state/source data; the only external names are
+    the public `<owner>/<game-repo>` upstream references the tool needs).
+  - **Verification:** launcher suite **146 pass** (including the post-build-prompt tests and the
+    new `M2TW_INSTALL_PROMPT` validation), pipeline Linux-only suite **114 pass**, GUI
+    self-test + smoke **16 pass**, `launcher/install.sh --check` clean, and the generated kit
+    was installed into a throwaway `HOME` where its launcher resolved the kit's own pipeline
+    and portable artifacts/mirror defaults and its GUI self-test passed (portability check).
+    A real Windows-VM build was **not** re-run for this release: v0.0014 adds no build-engine
+    output change (the pipeline fixes affect locking and post-build verification), so the last
+    real build verification remains v0.0013's Release/all build of `52ef1850`. The Windows
+    validation suite was not re-run because PowerShell is not installed on the current host;
+    the Windows-side change is limited to the About text and the README license section.
+- `v0.0015` (2026-11-17): onboarding and portability release.
+  - **Tool version is explicit and visible:** new root [VERSION](VERSION) file (`v0.0015`) is the
+    single source of truth and is shipped in both share kits; `pipeline/make-share-kit.sh`
+    defaults its version label and `MANIFEST.json` `tool_version` from it (git-describe
+    fallback), `SETUP-AND-START.sh` prints it, and the launcher resolves it from
+    `<tool>/VERSION` (git-describe fallback). The M2TW Build Manager shows it in the window
+    title, initial status bar, About tab (source-labelled) and the new **GitHub** tab.
+  - **Launcher:** tool version in terminal title/banner/`--help` plus a new `--version`;
+    a new read-only `--check-github` diagnosis (tool version, repo/branch, gh CLI + filtered
+    `gh auth status` account/active account/protocol/scopes, git credential helper for
+    github.com, and the `git ls-remote` access test; exit 0 only when access works, else 4;
+    tokens are dropped/redacted and nothing is fetched/built/logged). GitHub failures are
+    classified (missing credential vs logged-in-but-no-repo-access — including GitHub's
+    "Repository not found" for private repos — vs network) and print concrete next commands
+    (`gh auth status`, `gh auth login`, `gh auth switch --user`, `gh auth setup-git`,
+    `gh api repos/<owner>/<game-repo>`, the exact manual `ls-remote` test) and the SSH alternative.
+    When the login is missing and a terminal is attached, the launcher offers to run
+    `gh auth login` once (`M2TW_GH_LOGIN=prompt|yes|no`), then wires git via
+    `gh auth setup-git`, then retries the probe; it never auto-logs-in on wrong-account /
+    repo-not-found cases. New `M2TW_GH_CMD` test override. A new early writable-path
+    preflight (build/dry-run, before deps/space/GitHub) creates/tests
+    `M2TW_STATE_DIR`/`M2TW_CLONES_DIR`/`M2TW_ARTIFACTS_ROOT` and fails fast with exit 4,
+    naming the env var, current path, portable `$HOME` suggestion and settings file; read-only
+    modes (`--status`, `--check-github`, `--space-plan`) need no writable paths and
+    `--status` no longer writes state/log or takes the lock. `is_steam_path` no longer carries
+    a machine-specific `$HOME` literal (keeps `~/.steam`, `~/.local/share/Steam`, adds
+    Flatpak/Snap/`~/Steam`).
+  - **Dependency manager:** `gh` is now a required host dependency. It supports `apt-get`
+    (Debian/Ubuntu/Mint; existing JSON/human behaviour unchanged) and `pacman`
+    (Arch/CachyOS), with per-item package-name mapping (`gh`→`github-cli`, `python3`→`python`,
+    `openssh-client`→`openssh`, `libnotify-bin`→`libnotify`, `python3-pyqt5`→`python-pyqt5`,
+    `pkexec`→`polkit`), pacman size estimates (`pacman -Si`, download+installed) and
+    `sudo`/`pkexec pacman -S --needed --noconfirm` installs; unsupported package managers get
+    a clear manual instruction instead of a traceback. New `M2TW_PKG_MANAGER`/`M2TW_PACMAN`
+    overrides for tests.
+  - **Build Manager (GUI):** new 6th **GitHub** tab — repo URL/branch/version, gh presence and
+    sign-in status (active account, protocol, scopes; no token handling), git credential-helper
+    wiring with a "Set up git credential helper" action, an explicit "Check repository access"
+    button (`GIT_TERMINAL_PROMPT=0 git ls-remote`, friendly auth/access/network hints and
+    copyable commands), a non-blocking "Sign in with GitHub (terminal)" action (8-terminal
+    detection, copyable fallback), and "Copy manual steps" including the SSH alternative. The
+    pure helpers live in `gui/m2tw_build_manager/github.py`; construction is inert (no
+    subprocess/network); `--version` prints GUI + tool version.
+  - **Portable pipeline defaults (share-kit fix):** `ARTIFACTS_ROOT` fallbacks in
+    `rex-build.sh`/`rex-status.sh`/`rex-cleanup.sh`/`rex-install-build.sh` now default to
+    `$HOME/.local/share/m2tw-builds`; `rex-install-build.sh` game-dir detection defaults to
+    `$HOME/Games` (`REX_GAME_SEARCH_ROOTS` in `config.env` supplies the build host's extra
+    roots, and the share-kit sanitizer rewrites it to the portable default; `--roots` /
+    `M2TW_GAME_SEARCH_ROOTS` still win); the hardcoded `$HOME/SteamLibrary` protection
+    literal is replaced by Steam-library detection + the new documented
+    `REX_INSTALL_PROTECTED_DIRS` (colon-separated, default empty); `rex-doctor.sh` uses the
+    configured `BOOTSTRAP_ISO` instead of a literal. `make-share-kit.sh` reads/packs `VERSION`,
+    excludes the builder-side packaging script, rewrites the new host-only config default, and
+    now aborts if any staged runtime file (launcher/pipeline/gui, excluding tests/docs) still
+    contains `$HOME`.
+  - **Docs:** START-HERE/TLDR/README/RUNBOOK document the one-time GitHub sign-in (gh install
+    incl. Arch `github-cli`, `gh auth login`, `--check-github`, SSH alternative, wrong-account
+    pitfalls), where the version is shown, and the writable-path fail-fast; the generated
+    Linux/Windows `SHARE-README.md` gained a "GitHub sign-in (one-time)" section and version
+    visibility.
+  - **Privacy audit:** the v0.0015 share kits and the changed tool tree were scanned with
+    `share_audit` + a PII/token scan — **0 findings** (no usernames, home paths, e-mail
+    addresses, credentials or real tokens; test fixtures only use an obviously fake
+    `gho_FAKE…` placeholder; the only external name is the public `<owner>/<game-repo>` upstream).
+  - **Verification:** launcher suite **262 pass** (146 baseline + 116 new: version/writable
+    preflight/`--check-github`/guided-login/gh+pacman deps), pipeline Linux-only suite
+    **121 pass** (114 baseline + 7 portability tests), GUI smoke **22 checks pass** and module +
+    wrapper `--self-test` OK, host-only full-stack smoke **31 pass / 0 fail / 1 skip**
+    (skip = Windows manager validation, no PowerShell on this host), `launcher/install.sh
+    --check` clean, real `m2tw-latest-build --check-github` on this host reports
+    `GITHUB ACCESS OK` for `2022` (`82c5c294db53`), and the wrong/unwritable-path preflight was
+    exercised (`M2TW_CLONES_DIR=/proc/...` → exit 4 with the setting named).
+  - **Share kits (regenerated from v0.0015):** `m2tw-build-tool-linux-v0.0015-20261117`
+    (74 files) and `m2tw-build-tool-windows-v0.0015-20261117` (21 files), each with
+    `VERSION` = `v0.0015`, `MANIFEST.json` `tool_version` = `v0.0015`, and a passing
+    `sha256sum -c SHA256SUMS`; the archive checksums and sizes are recorded in
+    `dist/SHA256SUMS` (the staged copies under `dist/` are not tracked). The Linux kit was
+    installed into a throwaway `HOME` where its launcher prints `m2tw-latest-build v0.0015`
+    and its `--check-github`/GUI `--version` resolve the kit's own `VERSION`; the packaged
+    `SETUP-AND-START.sh` banner shows `setup (v0.0015)`.
+  - A real Windows-VM build was **not** re-run: v0.0015 changes no build-engine output (launcher
+    UX, dependency manager, GUI, portability defaults, packaging and docs only), so the last
+    real build verification remains v0.0013's Release/all build of `52ef1850`. The Windows
+    validation suite was not re-run (no PowerShell on this host); the Windows package was
+    regenerated with the shared `VERSION`/GitHub-auth docs and contains no Windows-code change
+    beyond the regenerated README.
+- `v0.0016` (2026-11-17): in-window GitHub sign-in — no terminal needed for users.
+  - **Build Manager (GUI):** GitHub sign-in is now completely in-window; no terminal
+    emulator is launched and the user never types `gh` commands. New modal **Sign in to
+    GitHub…** dialog with two methods: (1) **personal access token** (always available) —
+    "Create token on GitHub" opens a prefilled `repo`-scope token page, the token is entered
+    in a masked field, validated in-process for the account and `<owner>/<game-repo>` read
+    access, then handed to the GitHub CLI credential store with
+    `gh auth login --with-token` (token on **stdin** only, never argv/env/files/logs/status),
+    followed by `gh auth setup-git` when the helper is missing and a status/access refresh;
+    (2) **browser device-code sign-in** (one-click) when the packager sets the new optional
+    `M2TW_GITHUB_CLIENT_ID` (a public GitHub OAuth App client id with device flow enabled) —
+    the dialog shows a code and opens `github.com/login/device`, polls with
+    pending/slow_down/expiry/denial handling and completes automatically. gh-missing shows a
+    "Go to Dependencies tab" path (apt `gh` / pacman `github-cli`), and the dialog keeps the
+    token cleared, unlogged and never echoed. New `m2tw-build-manager --github-signin`
+    (window on the GitHub tab with the dialog open) and `--github` (window on the tab); GUI
+    program version 1.1 → 1.2.
+  - **Launcher:** GUI-first authentication flow. Missing-login failures now lead with the
+    GUI hint ("open M2TW Build Manager → GitHub tab", or `<gui> --github-signin`) when the
+    GUI wrapper exists; the terminal `gh auth login` steps stay as the headless/CLI
+    fallback (wrong-account/no-access and network failures still never offer a sign-in). New
+    `M2TW_GH_LOGIN=gui` opens the Build Manager sign-in and polls the repo probe every ~2 s
+    up to `M2TW_GH_GUI_TIMEOUT` (default 300 s), then continues the run; `prompt` offers the
+    same on a graphical session, `yes`/`no` keep the terminal semantics, and headless
+    sessions fall back to the terminal flow. `--check-github` prints the GUI hint when
+    sign-in is missing; new `M2TW_GUI_CMD` test override, and the env template documents
+    `M2TW_GITHUB_CLIENT_ID` (GUI-only, optional) and the new GUI knobs.
+  - **Terminal users keep the full alternative:** `m2tw-latest-build --check-github`,
+    `gh auth login` / `gh auth status` / `gh auth setup-git` hints in the launcher, and the
+    GUI's "Copy manual steps" / command-line notes remain available — the GUI is never
+    required.
+  - **Docs:** README/START-HERE/TLDR/RUNBOOK describe the in-window sign-in (token scope
+    `repo` + creation URL, security guarantees, optional browser flow and how a tool owner
+    enables it via an OAuth App, GUI tab actions, the launcher GUI-first flow, and the
+    headless/CLI fallback); the generated Linux share-kit `SHARE-README.md` leads with the
+    no-terminal GUI sign-in and `SETUP-AND-START.sh` points at the GitHub tab.
+  - **Token safety:** the tool never writes or logs the token (in-process validation; token
+    passed to `gh` on stdin only); tests assert it never appears in argv/log/status/repr,
+    use a loopback mock GitHub server for the HTTP paths and fake `gh`/`git` commands, and a
+    source scan asserts no terminal-emulator launch path remains in the GUI.
+  - **Privacy audit:** `share_audit` on the tree and both v0.0016 share kits reports
+    **0 findings** (no real tokens, usernames, home paths or credentials; test fixtures use
+    only an obviously fake `gho_FAKE…` placeholder; the only external name is the public
+    `<owner>/<game-repo>` upstream).
+  - **Verification:** launcher suite **312 pass** (262 baseline + 50 GUI-first sign-in
+    tests), pipeline Linux-only suite **121 pass**, GUI smoke **27 checks pass** (22
+    baseline + token/device sign-in flows, stdin-only store, CLI flags and the
+    no-terminal source scan), module + wrapper `--self-test` OK including
+    `--github`/`--github-signin`, host-only full-stack smoke **31 pass / 0 fail / 1 skip**
+    (skip = Windows manager validation, no PowerShell on this host), `launcher/install.sh
+    --check` clean, and launcher/GUI version surfaces show `v0.0016` (GUI program 1.2). A
+    real GitHub sign-in was **not** executed: no real token was used, and the browser device
+    flow needs a registered OAuth App client id; both flows are covered by the loopback mock
+    server tests instead. No real Windows-VM build was re-run: v0.0016 changes no
+    build-engine output, so the last real build verification remains v0.0013's Release/all
+    build of `52ef1850`.
+  - **Share kits (regenerated from v0.0016):** `m2tw-build-tool-linux-v0.0016-<date>` and
+    `m2tw-build-tool-windows-v0.0016-<date>` with `VERSION`/`MANIFEST.json` `tool_version`
+    = `v0.0016` and passing `sha256sum -c SHA256SUMS`; archive checksums/sizes are recorded
+    in `dist/SHA256SUMS` (staged copies under `dist/` are untracked). The Linux kit was
+    installed into a throwaway `HOME` where the launcher prints `m2tw-latest-build v0.0016`
+    and the GUI prints `Tool version: v0.0016`.
+- `v0.0017` (2026-11-18): onboarding for new machines + per-branch installs.
+  - **VM setup wizard (new `launcher/m2tw-vm-setup.sh`, new guide `launcher/VM-SETUP.md`).**
+    With the user's permission it checks whether a virtual machine is installed: read-only
+    detection of VirtualBox (`VBoxManage`), VMware (`vmrun`), KVM/QEMU with libvirt
+    (`virsh`) and GNOME Boxes, the CPU virtualization support (`/dev/kvm`, vmx/svm), RAM,
+    vCPU and free space, and the expected build VM (`M2TW_VM_NAME` -> `pipeline/config.env`
+    `VM_NAME` -> `windows11`) plus any Windows guests. Commands: `check [--json]`,
+    `plan [--json]`, `guide [--json]`, `install-manager`, `create-vm [--dry-run]`, `setup`.
+    It offers the recommended **VirtualBox** install through `launcher/m2tw-deps.sh` (new
+    backward-compatible `--only PACKAGE` filter), offers a VirtualBox VM *shell* (VM + sparse
+    80 GiB disk + SATA controller + Windows 11 ISO attachment + SSH NAT port-forward on
+    127.0.0.1:2222) or a guided manual route, and lists all requirements including space:
+    Windows 11 x64 ISO ~6.5 GiB **user-supplied**, 80 GiB sparse disk (~60 GiB planned),
+    ~80-100 GiB free host disk (100+ recommended), 8-12 GiB VM RAM (16+ GiB host
+    recommended), 4-8 vCPU, 20 GiB guest free minimum, guest toolchain ~9 GiB download /
+    ~23 GiB installed, and time estimates. Safety: it never downloads Windows, never
+    installs Windows and never starts/stops a VM for the wizard; every probe is read-only
+    and time-limited (temp-file capture, no pipes), prompts are zenity-first with a terminal
+    fallback, and a non-TTY run without `--yes` only prints a pointer (never blocks).
+  - **Launcher integration:** `m2tw-latest-build --vm-check [--json]` (read-only report;
+    exit 0 ready / 1 missing) and `--vm-setup` (wizard), plus a consent-based build/dry-run
+    preflight controlled by `M2TW_VM_SETUP=auto|1|0` (default `auto`: asks once per run in a
+    terminal; `1` always checks; `0` never). A missing VM is **warning-only** - the pipeline
+    still reports the hard VM/SSH failure. `SETUP-AND-START.sh` gained a VM step
+    (`--no-vm` / `M2TW_SETUP_NO_VM=1` to skip it; exit 0 = done/skipped, 1 = an attempted
+    step failed) and the env template documents the new keys.
+  - **Per-branch auto-install locations:** `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS`
+    (`branch=/absolute/game/folder` entries separated by `;`, split on the first `=`;
+    malformed/relative entries warn and are ignored, never fatal). A branch with a target is
+    installed after every successful build of that branch **even when
+    `M2TW_INSTALL_AFTER_BUILD=0`**, and its target wins over the global `M2TW_*_GAME_DIR`; a
+    branch that sets only one key installs that game and says why the other is skipped;
+    copy-mode base-copy auto-detection, Steam refusal, `M2TW_INSTALL_PROMPT` (now listing the
+    branch-resolved paths) and warning-only install failures are preserved; `--dry-run`
+    prints the resolved targets read-only.
+  - **Build Manager GUI:** the Games tab gained the **"Per-branch install folders
+    (auto-install)"** table for the same keys (Branch | REX folder | M2EX folder, line edit +
+    Browse per folder, row sync with the Build tab, save-time warnings for Steam/relative/
+    unrepresentable entries - warning-only, save never blocked). GUI program version
+    1.2 -> 1.3.
+  - **Docs:** README (new "Virtual machine setup and onboarding" and "Per-branch build
+    installation" sections), TLDR, START-HERE, PLAN, gui/README and the generated Linux
+    share-kit `SHARE-README.md` cover both features; `launcher/m2tw-latest-build.env`
+    documents every new key (`M2TW_VM_SETUP`, `M2TW_VM_NAME`, `M2TW_VM_DIR`, `M2TW_VM_ISO`,
+    `M2TW_BRANCH_REX_DIRS`, `M2TW_BRANCH_M2EX_DIRS`, ...).
+  - **Privacy audit:** `share_audit` on the tree and both v0.0017 share kits reports
+    **0 findings** (no real tokens, usernames, home paths or credentials; new docs/tests use
+    `$HOME`/placeholders only).
+  - **Verification:** launcher suite **385 pass** (312 baseline + 58 per-branch-install + 15
+    launcher/VM-integration checks), new VM setup suite **278 pass**, GUI smoke **31 checks
+    pass** (27 baseline + 4 per-branch-folder checks), pipeline Linux-only suite **121
+    pass**, host full-stack smoke **34 pass / 0 fail / 1 skip** (skip = Windows manager
+    validation, no PowerShell on this host), `launcher/install.sh --check` clean, `bash -n`
+    on every launcher shell script and `py_compile` clean. A single **read-only**
+    `--vm-check` against the real host (approved by the user) detected VirtualBox 7.0.16 and
+    the existing `windows11` VM (poweroff) and reported `VM READY`; no VM was started, no
+    package was installed, and no real build or game install ran. No real Windows-VM build
+    was re-run: v0.0017 changes no build-engine output, so the last real build verification
+    remains v0.0013's Release/all build of `52ef1850`.
+  - **Share kits (regenerated from v0.0017):** `m2tw-build-tool-linux-v0.0017-20261118` and
+    `m2tw-build-tool-windows-v0.0017-20261118` with `VERSION`/`MANIFEST.json`
+    `tool_version` = `v0.0017`, passing `sha256sum -c SHA256SUMS`; archive
+    checksums/sizes are recorded in `dist/SHA256SUMS` (staged copies under `dist/` are
+    untracked). The Linux kit was installed into a throwaway `HOME` where the launcher prints
+    `m2tw-latest-build v0.0017`, the GUI prints `Tool version: v0.0017`, and the new
+    `launcher/m2tw-vm-setup.sh`, `launcher/VM-SETUP.md` and GUI per-branch keys are present.
+- `v0.0018` (2026-11-22): non-2022 git branch builds.
+  - **`rex-build.sh --ref <name>`**: the source git ref to import (default `SOURCE_REF`/
+    `2022`, git-clone sources only). It is forwarded to `rex-import-source.sh --ref` and the
+    guest `apply-bundle.ps1 -Ref`, so the guest checks out and builds that ref. `--branch`
+    remains only the retention/saved-build label. ZIP/directory sources keep their synthetic
+    ref and reject `--ref` with a clear error. Guest `apply-bundle.ps1` still defaults to
+    `-Ref 2022`, so older host tools keep working.
+  - **Docs/tests**: README and RUNBOOK document `--ref` including the clone + non-2022
+    example; `linux-only.sh` gained dry-run/validation/forwarding checks. Pipeline Linux-only
+    suite: **125 pass / 0 fail**.
+  - **Verification (real build):** `rex-build.sh --source <game-source clone>
+    --ref 2026-engine-parity/0 --branch engine-parity-0 --config Release --target all`
+    published run `20261122T025827Z-ca6388` (commit `2ee18b7ef`, 187.6 s): both `REX.exe`
+    and `M2EX.exe` built, build stamp verified, archives verified; host log shows
+    `fetching 2026-engine-parity/0 from bundle`. This is also the first end-to-end use of
+    the v0.0018 path (no temporary 2022-named source clone needed).
+- `v0.0019` (2026-11-22): shared-private-repository sanitization.
+  - Tracked configuration is portable: `pipeline/config.env` defaults to
+    `$HOME`/`XDG_DATA_HOME` locations; machine-specific values go in the untracked
+    `pipeline/config.local.env`, sourced after the tracked file. Explicit environment
+    variables still take precedence over both.
+  - Removed build-host filesystem paths and private-repository references from tracked
+    content; docs use portable placeholders. The path-specific optional
+    `pipeline/m2tw-pipeline.desktop` launcher was removed (use `pipeline/rex-menu.sh`).
+  - The shared private repository starts a fresh history at this version with one
+    sanitized commit; earlier commits and tags remain in the local-only history archive.
+  - Verification: pipeline Linux-only suite **126 pass**, GUI smoke **31 pass**,
+    launcher suite **385 pass / 0 fail**.
+- `v0.0020` (2026-11-22): user-selectable game source repository.
+  - **Linux Build Manager:** Build tab gained an editable **Source repository** field
+    (`M2TW_REPO_URL`, saved in the managed settings block; a Default button restores
+    the upstream default). It is used by *Refresh from remote* and passed to the
+    launcher (and therefore the build) immediately.
+  - **Linux launcher:** new `--repo-url URL` option; `M2TW_REPO_URL` and the settings
+    file remain supported.
+  - **Windows Build Manager:** Build tab gained an editable **Repository URL** field
+    bound to the existing `SourceRepoUrl` setting; *Refresh list*, the managed-clone
+    source stage and the next build use it.
+  - Docs (README, GUI README, Windows README, launcher env template) explain that any
+    repository with the dual-game layout works.
+  - Verification: GUI smoke **32 pass** (new source-repository test), launcher suite
+    **387 pass / 0 fail** (new `--repo-url` checks), pipeline Linux-only suite
+    **126 pass**; Windows validation checks were updated statically but cannot run on
+    this Linux host (no PowerShell).
+- `v0.0021` (2026-12-01): opt-in headless game-load smoke tests for both tools (off by default).
+  - **Linux tool:** new `launcher/m2tw-game-load-test` runner plus
+    `m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all` (options:
+    `--test-game rex|m2ex|both`, `--test-rex-dir`/`--test-m2ex-dir`, `--test-mod`,
+    `--test-campaign-name`, `--test-battle-name`, `--test-timeout`, `--test-out`,
+    `--test-display`, `--test-json`; exit 0/1/2). It launches REX.exe/M2EX.exe through Proton
+    on a private Xvfb display (:90-:120; never :0), requires Steam to be running, waits for
+    engine `system.log.txt` markers (menu: `phase ProcessInit -> DataBuild` + `FrameStats` +
+    10 s alive settle; campaign: `phase DataBuild -> CampaignStart`; battle: `Conflict Phase`),
+    kills only the processes it started, archives the before/after engine logs into the run
+    folder and writes `summary.json`; `M2TW_TEST_*` hooks exist for the fake-fixture tests.
+    `launcher/install.sh` also links `~/.local/bin/m2tw-game-load-test`.
+  - **Windows tool:** new `windows/lib/GameLoadTests.ps1` runner plus
+    `M2TW-Build-Manager.cmd -TestMenu|-TestCampaign|-TestBattle|-TestAll` (same
+    game/mod/timeout/json/output options). The switches run after module loading and before the
+    WinForms requirement, so no GUI opens; with no switch the manager is unchanged. Launch
+    matrix: REX `-ne -nm -screen_res:1024,768` (+ `-mod:`, `-strat:`, `-battle: ... -ai`),
+    M2EX `--video.windowed` (+ `--features.mod=`, `--misc.bypass_to_strategy=`,
+    `--debug.bypass_to_battle= ... --ai.debug`); Steam must be running; only its own process
+    tree is stopped.
+  - Docs: README, TLDR, Windows README, launcher env template; new suites
+    `launcher/tests/game-load-tests.sh` (95 checks) and
+    `windows/tests/game-load-tests.ps1` (142 checks), both fake-fixture based.
+  - Verification: launcher suite **387 pass/0 fail** (unchanged), Linux game-load suite
+    **95 pass/0 fail**, Windows validation suite **377 pass**, Windows game-load suite
+    **142 pass**; no live game launch was possible on this host (Steam not running) — the
+    engine recipes and log markers follow the proven REX headless notes from the earlier
+    engine validation (campaign `-strat:`, battle `-battle: ... -ai`, `phase DataBuild ->
+    CampaignStart`, `Conflict Phase`).
+- `v0.0022` (2026-12-01): opt-in **Headless Tests** GUI tab + after-build automatic game-load tests.
+  - **Linux Build Manager:** new **Headless Tests** tab (tab order Build, Storage, Games, Headless
+    Tests, Dependencies, About, GitHub) with the master switch (`M2TW_HEADLESS_TESTS`, default off),
+    REX/M2EX game checkboxes, main-menu/campaign/battle test checkboxes and campaign/battle/mod/
+    timeout/output/display options. Settings persist in the managed env block (nine keys matching
+    the launcher defaults); validation is advisory only and the tab never runs anything;
+    `gui/tests/smoke.py` now runs 35 checks (seven tabs).
+  - **Linux launcher:** with `M2TW_HEADLESS_TESTS=1` the Auto Builder runs the headless tests after
+    a successful build that installed the build into a game folder (global auto-install or a
+    per-branch target), for the selected games/tests. A failing test only prints a warning; the
+    build/publish result is unaffected. New settings:
+    `M2TW_HEADLESS_TEST_GAMES|CASES|CAMPAIGN|BATTLE|MOD|TIMEOUT|OUT_ROOT|DISPLAY` plus the helper
+    path override `M2TW_GAME_LOAD_TEST_SH`; `--dry-run` reports the configured tests.
+  - **Game-load helper (Linux):** per-game Proton prefixes — REX keeps the proton-autogen
+    `~/Documents/Proton/env/main` prefix, M2EX gets its own `~/Documents/Proton/env/m2ex` prefix
+    (created on first use; its Steam API state differs from Rome's); `M2TW_PROTON_DATA_PATH`
+    overrides both and the per-game variables win over it. Prefix wineserver sessions are
+    terminated after each case (a wineserver that outlived its private Xvfb could hang the next
+    launch) and engine processes that escaped the wrapper process group are swept by pid diff.
+    The M2EX battle default is `custom/agincourt` (the battle worlds live under `battle/custom/`).
+  - Tests: launcher suite **406 pass** (new after-build headless assertions), game-load helper
+    suite **101 pass** (new prefix/override checks), GUI smoke **35 pass**. Windows files are
+    unchanged from v0.0021 (its 377/142 checks were recorded there).
+  - Live Linux validation on this host (Steam running): REX `--test-all --test-mod mods/R2` —
+    menu 12.1 s, campaign 7.6 s, battle 8.1 s, all PASS; M2EX `--test-all` — menu 12.1 s,
+    campaign 5.6 s, battle 8.6 s, all PASS; no leftover game/wineserver processes. Note: the REX
+    campaign/battle bypass needed the R2 mod folder on the authoring machine's test install;
+    `--test-mod` / the GUI "mod" field cover that.
+- `v0.0023` (2026-12-01): REX headless tests load the install's own data folder as a mod by default.
+  - The REX `-strat:`/`-battle:` bypass needs an explicit setup-path override; without `-mod:` the
+    command-line bypass fell back to the front end on an unmodded install.  The game-load helper now
+    passes `-mod:data` for REX when no mod is configured; a real mod still overrides it (for example
+    `--test-mod mods/R2`).  M2EX starts unmodded by default (`--features.mod=data` also works when
+    requested).  The GUI mod field placeholder/README and the launcher env template explain the
+    default.
+  - Verification: helper suite **102 pass** (new default `-mod:data` assertion), launcher suite
+    **406 pass**, GUI smoke **35 pass**; Windows files unchanged.  Live Linux check (Steam running):
+    REX with the new default passed menu 12.1 s / campaign 6.1 s / battle 6.6 s; REX with
+    `--test-mod mods/R2` also all pass; M2EX passed all three unmodded and with `--test-mod data`;
+    no leftover processes.
+- `v0.0024` (2026-12-01): the default headless-test mod folder is `data`.
+  - The REX default — and the launcher / M2TW Build Manager setting
+    `M2TW_HEADLESS_TEST_MOD` — is now `data`: the tests load the install's own data folder as a
+    mod (`-mod:data` for REX, `--features.mod=data` for M2EX) instead of starting unmodded.  Set
+    a real mod (for example `mods/R2`) to test a modded install, or empty to start M2EX
+    unmodded.  GUI placeholder/tooltip, env template and README explain the default.
+  - Verification: launcher suite **406 pass** (default `--test-mod data` passed through the
+    after-build hook), helper suite **102 pass**, GUI smoke **35 pass**; Windows files
+    unchanged.  Live Linux check (Steam running): M2EX with `--test-mod data` passed menu
+    12.1 s / campaign 6.1 s / battle 9.1 s; REX with the data folder passed 12.1 / 6.1 / 6.6 s.
+  - Repository note: this version and the v0.0021-v0.0023 history were pushed to the GitHub
+    build-tool repository (`unlimited-fun-ship-it/m2tw-build-tool`) at the user's request.
+- v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
+  REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
+  by the real Release/all build listed above (run `20261111T234813Z-245544`).
+- Keep the repo local; do not add a remote or push unless the user asks.
+
+Inspect versions:
+
+```bash
+cd $HOME/m2tw-build-tool
+git log --oneline --decorate
+git tag -n
+git show v0.0001 --stat
+git diff v0.0001..v0.0002  # once a second version exists
+```
+
+Restore a version:
+
+```bash
+cd $HOME/m2tw-build-tool
+
+# the whole tool
+git checkout v0.0005     # or: git switch --detach v0.0005
+launcher/install.sh      # refresh live shortcuts if launcher files changed
+
+# a single file
+git checkout v0.0005 -- pipeline/rex-build.sh
+```
+
+After restoring an older tool version for a build and making a new working
+version, commit it and tag it (`v0.0006`, `v0.0007`, ...).
+
+## Adding a change / a new version
+
+```bash
+cd $HOME/m2tw-build-tool
+# ... edit the tool ...
+git add -A
+git commit -m "Short one-line description of the change"
+launcher/install.sh --check        # if launcher/ changed
+
+# once the new version is confirmed working:
+git tag -a v0.0006 -m "v0.0006: one-line description of what works in this version"
+```

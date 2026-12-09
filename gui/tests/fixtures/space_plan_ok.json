@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "ok": true,
+  "branches": ["2022", "feature/space"],
+  "items": [
+    {
+      "name": "dependencies",
+      "kind": "host",
+      "path": "/var/cache/apt/archives",
+      "required_bytes": 0,
+      "available_bytes": 53687091200,
+      "free_after_bytes": 53687091200,
+      "ok": true
+    },
+    {
+      "name": "source mirrors",
+      "kind": "host",
+      "path": "/home/somebody/m2tw-build-tool/clones",
+      "required_bytes": 10590617600,
+      "available_bytes": 53687091200,
+      "free_after_bytes": 43096473600,
+      "ok": true
+    },
+    {
+      "name": "artifacts",
+      "kind": "host",
+      "path": "/home/somebody/.local/share/m2tw-builds",
+      "required_bytes": 3221225472,
+      "available_bytes": 107374182400,
+      "free_after_bytes": 104152956928,
+      "ok": true
+    }
+  ],
+  "required_host_bytes": 13811828736,
+  "guest": {
+    "estimated_required_bytes": 21474836480,
+    "available_bytes": null,
+    "ok": null,
+    "note": "the pipeline enforces 20 GiB free on F: when the VM starts"
+  },
+  "notes": ["test fixture: a sufficient space plan"]
+}

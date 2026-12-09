@@ -1,0 +1,38 @@
+{
+  "schema": 2,
+  "stage": 4,
+  "run_id": "20261103T081617Z-b86a78",
+  "published_utc": "2026-11-03T08:29:49Z",
+  "request": {
+    "config": "Release",
+    "target": "all",
+    "source_commit": "cb3481129e14a7863e302eacb903768f7729ab5a"
+  },
+  "source": {
+    "branch": "2022",
+    "commit": "cb3481129e14a7863e302eacb903768f7729ab5a",
+    "commit_short": "cb3481129e14",
+    "ref": "2022"
+  },
+  "build": {
+    "config": "Release",
+    "target": "all",
+    "exit_code": 0
+  },
+  "artifacts": [
+    {
+      "format": "7z",
+      "game": "REX",
+      "name": "REX-Release.7z",
+      "sha256": "a232bf3bcfe8b3224a3e7c42b94e29ebe4397f55af9d52820eb79ed169719dae",
+      "size": 162141165
+    },
+    {
+      "format": "7z",
+      "game": "M2EX",
+      "name": "M2EX-Release.7z",
+      "sha256": "5895c390b73206cf15b0c97e7685445ba313b5fddd8e8309e25722de88a36f01",
+      "size": 98473984
+    }
+  ]
+}

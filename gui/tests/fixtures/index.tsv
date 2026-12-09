@@ -1,0 +1,4 @@
+run_id	published_utc	config	target	format	source_commit	status	branch
+20261103T081617Z-b86a78	2026-11-03T08:29:49Z	Release	all	7z	cb3481129e14a7863e302eacb903768f7729ab5a	success	2022
+20261102T085316Z-843d9c	2026-11-02T09:12:47Z	Release	all	7z	79dac394033cf2c0e96dfb293fe4cdc6f4b8f028	success	family-tree-kin-marriage
+20261105T020922Z-88cf9e	2026-11-05T02:20:32Z	Retail	rex	7z	4c4d1782eeab8662a2a16f1151e81abff173fc4d	success	verify-4c4d1782

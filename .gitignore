@@ -1,0 +1,70 @@
+# ---------------------------------------------------------------------------
+# REX/M2EX build tool repository - local only.
+#
+# Only the tool itself is tracked. Everything below is a build input, build
+# output, log, runtime state, or VM/ISO artifact and must never be committed.
+# ---------------------------------------------------------------------------
+
+# Build inputs: game source, source mirrors, imported source archives
+/clones/
+/src/
+/incoming/
+
+# Generated source bundles and tools-only share kits
+/bundles/
+/dist/
+
+# Local machine overrides (never tracked)
+/pipeline/config.local.env
+
+# Run logs, runtime state and locks
+/logs/
+/state/
+/.import.lock
+*.lock
+
+# VM / ISO / bootstrap artifacts
+/bootstrap/
+*.iso
+*.vdi
+*.vmdk
+*.vhd
+*.vbox
+*.vbox-prev
+*.ova
+*.ovf
+*.mf
+*.vmsd
+*.vmsn
+*.nvram
+
+# Built packages, build outputs and other archives
+*.7z
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.exe
+*.dll
+*.pdb
+*.xdb
+*.obj
+*.lib
+*.ilk
+*.exp
+
+# Transient files, editor/OS backups, caches
+*.log
+*.tmp
+*.temp
+*.pid
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[co]

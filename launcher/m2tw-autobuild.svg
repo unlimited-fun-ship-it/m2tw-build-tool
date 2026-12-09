@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- M2TW Auto-Build: circular "fetch/update" arrows around a keep -->
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="#1c2331" stroke="#e8c25f" stroke-width="9"/>
+
+  <!-- fetch / update arrows circling the keep -->
+  <g fill="none" stroke="#63d69a" stroke-width="12" stroke-linecap="round">
+    <path d="M126 54 a74 74 0 0 1 69 49"/>
+    <path d="M130 202 a74 74 0 0 1 -69 -49"/>
+  </g>
+  <g fill="#63d69a">
+    <path d="M204 112 l-31 3 18 25 z"/>
+    <path d="M52 144 l31 -3 -18 -25 z"/>
+  </g>
+
+  <!-- keep / castle tower -->
+  <g fill="#d9a63e">
+    <rect x="92" y="120" width="72" height="58" rx="4"/>
+    <rect x="92" y="100" width="16" height="26" rx="2"/>
+    <rect x="120" y="100" width="16" height="26" rx="2"/>
+    <rect x="148" y="100" width="16" height="26" rx="2"/>
+    <rect x="84" y="176" width="88" height="9" rx="3"/>
+  </g>
+  <path d="M116 178 v-30 a12 12 0 0 1 24 0 v30 z" fill="#111722"/>
+
+  <!-- small green "fetch into the keep" arrow -->
+  <path d="M128 141 v17" stroke="#63d69a" stroke-width="8" stroke-linecap="round" fill="none"/>
+</svg>

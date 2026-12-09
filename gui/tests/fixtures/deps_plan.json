@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "profile": "host",
+  "ok": false,
+  "present": ["git", "bash", "python3", "rsync", "curl"],
+  "missing": [
+    {
+      "command": "VBoxManage",
+      "packages": ["virtualbox"],
+      "required": true,
+      "reason": "needed to start the Windows build VM"
+    },
+    {
+      "command": "7z",
+      "packages": ["p7zip-full"],
+      "required": true,
+      "reason": "needed to pack/unpack build artifacts"
+    }
+  ],
+  "missing_optional": [
+    {
+      "command": "notify-send",
+      "packages": ["libnotify-bin"],
+      "required": false,
+      "reason": "desktop notifications"
+    }
+  ],
+  "packages": ["virtualbox", "p7zip-full", "libnotify-bin"],
+  "download_bytes": 106954752,
+  "install_bytes": 383254528,
+  "source": "apt-get --print-uris",
+  "details": [
+    {
+      "command": "VBoxManage",
+      "packages": ["virtualbox"],
+      "download_bytes": 104857600,
+      "install_bytes": 377487360
+    },
+    {
+      "command": "7z",
+      "packages": ["p7zip-full"],
+      "download_bytes": 1,
+      "install_bytes": 2097152
+    },
+    {
+      "command": "notify-send",
+      "packages": ["libnotify-bin"],
+      "download_bytes": 2097152,
+      "install_bytes": 5767168
+    }
+  ],
+  "notes": [
+    "Sizes are estimates from apt-get --print-uris.",
+    "VirtualBox may require a kernel module rebuild after installation."
+  ]
+}

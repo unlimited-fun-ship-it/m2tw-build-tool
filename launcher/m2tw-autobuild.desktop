@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=M2TW Auto-Build (2022)
+GenericName=REX + M2EX builder
+Comment=Fetch the latest <owner>/<game-repo> branch commit and build REX + M2EX
+Exec=@HOME@/.local/bin/m2tw-latest-build
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/m2tw-autobuild.svg
+Terminal=true
+Categories=Development;
+Keywords=m2tw;rex;m2ex;build;2022;github;fetch;update;
+StartupNotify=false
