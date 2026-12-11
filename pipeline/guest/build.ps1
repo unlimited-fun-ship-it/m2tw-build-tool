@@ -648,6 +648,25 @@ function Invoke-Build {
         Write-Log 'vcpkg dependency cache present (luajit header found)'
     }
 
+    # TEMPORARY host-side diagnostic: force a full object rebuild for the
+    # corrected destroy_unit + conditions build.
+    foreach ($cleanName in @('romans','medieval2')) {
+        $cleanObj = Join-Path $RepoPath (Join-Path 'obj' $cleanName)
+        if (Test-Path -LiteralPath $cleanObj) {
+            Remove-Item -LiteralPath $cleanObj -Recurse -Force
+            Write-Log "forced clean: removed $cleanObj"
+        }
+    }
+
+    # XDB/PDB cleanup: force symbol files to be regenerated for this exact build.
+    foreach ($symGame in @(@('romans','REX'), @('medieval2','M2EX'))) {
+        $symDir = Join-Path $RepoPath (Join-Path 'bin' (Join-Path $symGame[0] 'Retail'))
+        foreach ($symFile in @($symGame[1] + '.exe', $symGame[1] + '.xdb', $symGame[1] + '.pdb')) {
+            $symPath = Join-Path $symDir $symFile
+            if (Test-Path -LiteralPath $symPath) { Remove-Item -LiteralPath $symPath -Force; Write-Log "removed stale symbol file: $symPath" }
+        }
+    }
+
     $solutions = @()
     if ($buildTarget -eq 'all') { $solutions = @('romans', 'medieval2') }
     elseif ($buildTarget -eq 'romans') { $solutions = @('romans') }
