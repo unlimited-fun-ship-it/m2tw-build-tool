@@ -137,5 +137,7 @@ implementation material.
   home-directory paths, e-mail addresses, credentials, keys or logs. Desktop entries are
   rendered for the current user at install time, so the package can be handed on as-is.
 - **Free to share, non-commercial:** this is free fan content for Total War modding. Copy it and
-  pass it on, but don't sell it or charge money for it (or paid access to it). Keep `LICENSE.md`
-  with any copy you share — see it for the full terms.
+  pass it on at no charge, but don't sell it or charge money for it (or paid access to it). Anyone
+  who uses it in their own work must keep the same license (CC BY-NC-SA 4.0 plus the
+  source-availability requirement), and software that includes it must stay open source. Keep
+  `LICENSE.md` with any copy you share — see it for the full terms.

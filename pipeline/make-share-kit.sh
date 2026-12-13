@@ -220,7 +220,7 @@ the package-aware reading order); this file is the package's quick start.
 | \`SETUP-AND-START.sh\` | one double-click setup: installs shortcuts, checks/offers requirements (with sizes), offers the Windows build VM setup (with sizes and space requirements), opens the Build Manager |
 | \`M2TW Auto Builder Setup and Start - Shortcut.desktop\` | portable double-click launcher for the setup (works wherever the package is unpacked) |
 | \`README.md\`, \`PLAN.md\`, \`VERSIONING.md\` | pipeline overview, plan, tool versioning |
-| \`LICENSE.md\` | license and distribution terms (free, non-commercial sharing; keep it with copies) |
+| \`LICENSE.md\` | license and distribution terms (CC BY-NC-SA 4.0 + source availability: share-alike, open source, no charge; keep it with copies) |
 | \`VERSION\` | the tool version this kit contains (single source of truth) |
 
 ## Quick start
@@ -393,12 +393,14 @@ shortcuts installed by the setup cover the normal workflows.
 
 ## License and distribution
 
-This is free, **non-commercial** fan content for Rome: Total War / Medieval II:
-Total War modding. Use it, copy it and pass it on — but do not sell it and do
-not charge money for it or for access to it. It is unofficial and not
-affiliated with Creative Assembly/SEGA; no game source, game data or game
-assets are included. Keep \`LICENSE.md\` with any copy you share — see it for the
-full terms.
+This is free fan content for Rome: Total War / Medieval II: Total War modding,
+licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International license (CC BY-NC-SA 4.0) plus a source-availability requirement
+(see \`LICENSE.md\` for the full terms): anyone who uses the tool in their own
+work must keep the same license, software that includes it must stay open
+source, and nobody may sell it or charge money (or paid access) for it. It is
+unofficial and not affiliated with Creative Assembly/SEGA; no game source, game
+data or game assets are included. Keep \`LICENSE.md\` with any copy you share.
 
 ## Checksums
 
@@ -440,7 +442,7 @@ the package-aware reading order); this file is the package's quick start.
 | \`build-guide/\` | manual Windows/VM build recipe (fallback): prerequisites, configuration matrix, command line, build times, troubleshooting |
 | \`docs/windows-auto-build-guide-es.md\` | Spanish handout for building on a standalone Windows machine |
 | \`TLDR.md\`, \`START-HERE.md\` | 30-second and one-page newcomer guides (reading order) |
-| \`LICENSE.md\` | license and distribution terms (free, non-commercial sharing; keep it with copies) |
+| \`LICENSE.md\` | license and distribution terms (CC BY-NC-SA 4.0 + source availability: share-alike, open source, no charge; keep it with copies) |
 | \`VERSION\` | the tool version this kit contains (single source of truth) |
 
 ## Quick start
@@ -539,12 +541,14 @@ directory into a copy of this kit.
 
 ## License and distribution
 
-This is free, **non-commercial** fan content for Rome: Total War / Medieval II:
-Total War modding. Use it, copy it and pass it on — but do not sell it and do
-not charge money for it or for access to it. It is unofficial and not
-affiliated with Creative Assembly/SEGA; no game source, game data or game
-assets are included. Keep \`LICENSE.md\` with any copy you share — see it for the
-full terms.
+This is free fan content for Rome: Total War / Medieval II: Total War modding,
+licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International license (CC BY-NC-SA 4.0) plus a source-availability requirement
+(see \`LICENSE.md\` for the full terms): anyone who uses the tool in their own
+work must keep the same license, software that includes it must stay open
+source, and nobody may sell it or charge money (or paid access) for it. It is
+unofficial and not affiliated with Creative Assembly/SEGA; no game source, game
+data or game assets are included. Keep \`LICENSE.md\` with any copy you share.
 
 ## Checksums
 

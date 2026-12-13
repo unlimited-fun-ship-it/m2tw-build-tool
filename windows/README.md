@@ -594,12 +594,15 @@ end-to-end validation step for these tests.
 
 ## License and distribution
 
-This is free, **non-commercial** fan content for Rome: Total War / Medieval II:
-Total War modding. Use it, copy it and pass it on — but do not sell it and do
-not charge money for it or for access to it. It is unofficial and not
-affiliated with Creative Assembly/SEGA; no game source, game data or game
-assets are included. Keep `LICENSE.md` (in the package root) with any copy you
-share — see it for the full terms. The package contains no personal data.
+This is free fan content for Rome: Total War / Medieval II: Total War modding,
+licensed under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International license (CC BY-NC-SA 4.0) plus a source-availability requirement:
+anyone who uses the tool in their own work must keep the same license, software
+that includes it must stay open source, and nobody may sell it or charge money
+for it or for access to it. See `LICENSE.md` (in the package root) for the full
+terms. It is unofficial and not affiliated with Creative Assembly/SEGA; no game
+source, game data or game assets are included. The package contains no personal
+data.
 
 ## Troubleshooting
 

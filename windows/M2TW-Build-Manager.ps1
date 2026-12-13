@@ -3139,7 +3139,7 @@ function Update-AboutText {
     elseif ($script:Engine) { $engineLine = 'not found (expected pipeline\guest\provision-and-build.ps1)' }
     $lines = @(
         ('{0} version {1} - Windows-only, no VM/SSH.' -f $script:ManagerName, $script:ManagerVersion),
-        'License: free non-commercial sharing - do not sell it or charge for access; see LICENSE.md in the tool folder.',
+        'License: CC BY-NC-SA 4.0 + source availability (share-alike, open source, no charge; do not sell it or charge for access); see LICENSE.md in the tool folder.',
         'Privacy: the tool ships no game data and no personal data; it is safe to pass on.',
         ('PowerShell: ' + $PSVersionTable.PSVersion.ToString() + '   OS: ' + [Environment]::OSVersion.VersionString + '   elevated: ' + $elevated),
         ('Build engine: ' + $engineLine),

@@ -33,7 +33,7 @@ Repo root: `$HOME/m2tw-build-tool`
 | `windows/` | Windows-only, no-VM WinForms build manager, libraries, validation tests and README |
 | `pipeline/rex-install-build.sh` | Read-only Steam/game-dir detection and safe managed-copy installation of published REX/M2EX packages |
 | `README.md`, `PLAN.md` | Pipeline overview and implementation plan |
-| `LICENSE.md` | License and distribution terms (free, non-commercial sharing; privacy-clean) |
+| `LICENSE.md` | License and distribution terms (CC BY-NC-SA 4.0 + source availability: share-alike, open source, no charge; privacy-clean) |
 | `build-guide/BUILD-GUIDE.md`, `build-guide/build-rex-m2ex.cmd` | Manual Windows VM build reference and its helper script |
 | `docs/windows-auto-build-guide-es.md` | Spanish handout for building on a standalone Windows machine |
 | `VERSIONING.md` | This file |

@@ -639,11 +639,22 @@ and [windows/README.md](windows/README.md#headless-game-load-tests-opt-in).
 
 ## License and distribution
 
-This build tool is free, **non-commercial fan content** for Rome: Total War and Medieval II:
-Total War modding. It may be used, copied, shared and redistributed at no charge, provided that
-nobody sells it or charges money (or paid access) for it, the game-rights / no-warranty notice
-in [LICENSE.md](LICENSE.md) is kept, and no personal data is added when it is passed on. Game
-source, game data and game assets are not part of the tool and remain the property of their
+This build tool is free fan content for Rome: Total War and Medieval II: Total War modding,
+licensed under the [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+license (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/) plus a
+source-availability requirement — see [LICENSE.md](LICENSE.md) for the full terms:
+
+- **Same license:** anyone who uses or includes the tool in their own work must keep these same
+  license terms — no re-licensing under more permissive, proprietary or closed-source terms.
+- **Open source:** software that includes the tool must make its complete source code available
+  under these same terms, at no charge.
+- **No price:** nobody may sell the tool, charge money for it, charge for access to it (paywalls,
+  paid memberships, ad-gated downloads) or otherwise attach a price to it. Optional donations are
+  fine as long as the tool itself stays free.
+- **Keep the notice** and mark modified versions. No personal data may be added when the tool is
+  passed on.
+
+Game source, game data and game assets are not part of the tool and remain the property of their
 rightsholders; this project is unofficial and not affiliated with Creative Assembly / SEGA. The
 share kits contain only the tool: no source, builds, VM images, SSH keys, logs or personal data
 — which is why they are safe to hand to other people.

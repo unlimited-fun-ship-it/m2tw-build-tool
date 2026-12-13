@@ -3072,9 +3072,10 @@ class AboutTab(QWidget):
             'dependency manager, the game-dir installer and the cleanup tool; '
             'it does not build or install anything itself.' % __version__))
         layout.addWidget(_muted(
-            'License: free non-commercial sharing — do not sell it or charge '
-            'for access; see LICENSE.md in the tool folder.  The tool ships no '
-            'game data and no personal data.'))
+            'License: CC BY-NC-SA 4.0 + source availability — share-alike, open '
+            'source, no charge (do not sell it or charge for access); see '
+            'LICENSE.md in the tool folder.  The tool ships no game data and no '
+            'personal data.'))
 
         # v0.0015: first-class tool version line, resolved VERSION-first; the
         # git-describe refresh below remains as a labelled fallback source.

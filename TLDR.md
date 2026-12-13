@@ -101,6 +101,8 @@ Read next: `gui/README.md`, `launcher/VM-SETUP.md`, then `pipeline/RUNBOOK.md`.
 - Nothing private ships with the tool (no source, builds, VM images, SSH keys or logs) — supply
   your own licensed source and machine.
 - **Free to share:** the tool has no personal data in it and may be copied and passed on for
-  non-commercial use. Don't sell it or charge money for it; keep `LICENSE.md` with any copy.
+  free. Anyone who uses it must keep these same terms (CC BY-NC-SA 4.0 plus the source-availability
+  requirement), software that includes it must stay open source, and nobody may sell it or charge
+  money for it; keep `LICENSE.md` with any copy.
 
 More detail: `START-HERE.md` → `README.md` → your platform's README.
