@@ -14,14 +14,14 @@ builds, installs or deletes anything by itself.
   unknown keys and user lines are preserved byte-for-byte.
 - Versions: the **tool version** comes from the repository's `VERSION` file.
   The **GUI program version** is the separate `__version__` in
-  `gui/m2tw_build_manager/__init__.py` (currently `1.3`); both are shown
+  `gui/m2tw_build_manager/__init__.py` (currently `1.4`); both are shown
   distinctly.
 
 ## Version display (v0.0015)
 
 | Surface | What it shows |
 | --- | --- |
-| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.3)` |
+| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.4)` |
 | Initial status bar | the same tool version + GUI version + settings file |
 | About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, and the `git describe --tags` refresh as a fallback |
 | GitHub tab | header with the tool version plus a `Tool version` row |
@@ -47,7 +47,8 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 
 | Tab | What it does |
 | --- | --- |
-| Build | **source repository URL** (`M2TW_REPO_URL`, editable; Default resets it to the upstream default), branch checkboxes (`M2TW_BRANCHES`, "Refresh from remote" via `git ls-remote --heads` against that URL), config Fast/Debug/Release/Bench/Retail, target REX-only/M2EX-only/Both, force, Build / Dry run / Stop, streaming log; a one-line note explains that **Fast/Bench** use the tool's native zip packager (`<GAME>-<Config>.zip`) because upstream `build.py` cannot select them; **space budget panel** from `launcher/m2tw-latest-build --space-plan --json` (host need vs free, guest estimate, auto-refresh) and a blocking "Build anyway" confirmation when the plan says the build may not fit |
+| Build | **source repository URL** (`M2TW_REPO_URL`, editable; Default resets it to the upstream default), branch checkboxes (`M2TW_BRANCHES`, "Refresh from remote" via `launcher/m2tw-latest-build --branch-list --json` with a `git ls-remote --heads` fallback — local branches are included and marked via tooltip), config Fast/Debug/Release/Bench/Retail, target REX-only/M2EX-only/Both, force, Build / Dry run / Stop, streaming log; a one-line note explains that **Fast/Bench** use the tool's native zip packager (`<GAME>-<Config>.zip`) because upstream `build.py` cannot select them; **space budget panel** from `launcher/m2tw-latest-build --space-plan --json` (host need vs free, guest estimate, auto-refresh) and a blocking "Build anyway" confirmation when the plan says the build may not fit |
+| Branches | **v0.0027** local branch repository: read-only info (source repository URL, branch repo path, "Local only — nothing is pushed."), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE`) and **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`, auto-merge only, atomic) with a streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
 | Storage | copies per branch (`M2TW_RETENTION_PER_BRANCH`) and newest runs overall (`M2TW_RETENTION_RUNS`), published-build table from `${ARTIFACTS_ROOT}/index.tsv`, cleanup via `pipeline/rex-cleanup.sh --dry-run --json` -> confirm -> run |
 | Games | "Detect game folders" via `pipeline/rex-install-build.sh detect --json`, per-game target + base-copy-source choosers, install-after-build toggle, "Install latest now" with dry-run preview + confirm. **v0.0017: "Per-branch install folders (auto-install)" table** (Branch \| REX folder \| M2EX folder, each a line edit + "Browse...") mapping to `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS` — see [Per-branch install folders](#per-branch-install-folders-v0017). The dry-run `required_bytes`/`target_free_bytes`/`space_ok` fields are checked against the target filesystem before the real install (explicit "Install anyway" when it may not fit). Steam entries are shown read-only and refused as install targets |
 | Headless Tests | **v0.0022** opt-in headless REX/M2EX game-load tests after a successful build + install: master switch, games (REX/M2EX), tests (main menu/campaign/battle) and the optional campaign/battle/mod/timeout/output-root/display settings (`M2TW_HEADLESS_TESTS` + eight `M2TW_HEADLESS_TEST_*` keys) — see [Headless Tests tab](#headless-tests-tab-v0022). The tab only holds read-only information and settings; it never launches a test itself |
@@ -59,10 +60,158 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 
 The Build tab's **Source repository** field edits `M2TW_REPO_URL` - the game
 source repository the launcher fetches. It is saved through the normal managed
-settings block, used by **Refresh from remote**, and passed to the launcher for
-the next build. **Default** restores the upstream default URL. The repository
-must have the dual-game layout (`romans.sln` + `medieval2.sln`, `data_rtw` +
-`data_m2tw`, `runtime`) on the selected branches.
+settings block, used by **Refresh from remote** (which saves the settings
+before calling the launcher's `--branch-list --json`, so the edited URL is
+what the launcher reads from the settings file), and passed to the launcher
+for the next build. **Default** restores the upstream default URL. The
+repository must have the dual-game layout (`romans.sln` + `medieval2.sln`,
+`data_rtw` + `data_m2tw`, `runtime`) on the selected branches.
+
+## Branches tab (v0.0027 — local branch create + auto-merge)
+
+The **Branches** tab (second tab, right after Build) works on the tool-managed
+**local branch repository** — a bare git repository on this machine at
+`M2TW_BRANCH_REPO`, default `$M2TW_CLONES_DIR/branch-repo`.  The GUI is a thin
+front-end: every action runs `launcher/m2tw-latest-build` with an argv list
+(never a shell), and the GUI issues no git branch command of its own.  The
+launcher owns the branch repository; the GUI only edits `M2TW_BRANCH_REPO`,
+passes it to child launchers through `launch_env()` and displays what
+`--branch-list --json` reports.
+
+**Local only — nothing is pushed.**  Creating or merging a branch never writes
+to the remote: no push, no PR, no release.  The remote source repository is
+read only (listed, and fetched as a base/source).  Local branches are built
+like any other branch: a local branch that has the same name as a remote branch
+**wins** (the launcher builds the local tip), and the Build tab's "Refresh from
+remote" lists local branches too (exact branch name as the item text, local
+ones marked by tooltip).  Use the checked local branch with Build / Dry run as
+usual.
+
+### Info and `M2TW_BRANCH_REPO`
+
+The top box shows, read-only:
+
+- **Source repository** — the Build tab's `M2TW_REPO_URL` (the remote repo that
+  bases/sources are fetched from);
+- **Branch repository** — the path of the local branch repo: the field value
+  when set, otherwise the launcher default as reported by `--branch-list
+  --json` (`$M2TW_CLONES_DIR/branch-repo` before the first refresh);
+- the note **"Local only — nothing is pushed."**
+
+The **`M2TW_BRANCH_REPO`** field edits the branch repository location.  Leave it
+empty to use the launcher default.  The value is stored in the managed block of
+`~/.config/m2tw-latest-build.env` (like every other GUI setting), passed to
+every child launcher through `MainWindow._gather_state()` / `launch_env()`
+(an empty value means "launcher default"), and validated by the launcher.
+`M2TW_BRANCH_REPO` is a `gui/m2tw_build_manager/config.py` managed key with
+default `''`.
+
+### Refresh branches
+
+**Refresh branches** first saves the current GUI settings to the managed block
+(then the tab is no longer dirty) and runs
+`launcher/m2tw-latest-build --branch-list --json` with the launcher env from
+`launch_env()`.  Saving first matters because `launcher/m2tw-latest-build`
+sources the settings file (`M2TW_CONFIG_FILE`) after its own environment: the
+edited `M2TW_BRANCH_REPO` (and `M2TW_REPO_URL`) must be in the settings file
+for the launcher to see the same values the GUI passes.  The same rule applies
+to the Build tab's **Refresh from remote** when it uses the launcher.  The JSON
+payload fills:
+
+- the **Local branches** table (`Name | Commit | Subject`; the Commit column
+  shows the 8-character short SHA with the full SHA as tooltip; sorted by name);
+- the **Remote branches** list (`name  (short-sha)`; read-only, sorted by name);
+- the **Create** base combo and the **Merge** target/source lists (see below).
+
+If the remote cannot be read the launcher still exits 0 and sets
+`remote_error`: the local branches stay listed, the remote list is empty and the
+warning is shown in the remote status, the tab status and the log.  When the
+local branch repo does not exist yet, the local table is empty with a hint that
+creating a branch initialises it.  A failed refresh (non-zero exit or no usable
+JSON) is shown in the status and log; no branch data is changed.
+
+No process is started when the window is constructed or when the tab is
+selected — only the explicit buttons run the launcher (self-test/smoke stay
+inert and offscreen).
+
+### Create local branch
+
+The form has a **New branch name** field and a **Base branch** combo populated
+from local + remote branches:
+
+| Combo entry | Sent as `--from` | Meaning |
+| --- | --- | --- |
+| `NAME  (local)` | `NAME` | a local branch (local wins by name) |
+| `origin/NAME  (remote)` | `origin/NAME` | force the remote branch, even when a local branch with that name exists |
+
+The default base is `2022` when it exists locally or remotely; otherwise the
+first checked branch on the Build tab (remote-only selections become
+`origin/NAME`); otherwise the first local branch, else the first remote branch.
+**Create local branch** runs:
+
+```
+launcher/m2tw-latest-build --create-branch NAME --from BASE
+```
+
+with the launcher env from `launch_env()`.  On exit 0 the launcher output is
+shown in the monospace **Branches log**, the branch list is refreshed, and the
+new branch is **added (checked) to the Build tab branch list** so it can be
+built immediately (the exact name is the item text, with the local tooltip; the
+Games tab per-branch rows follow).  The follow-up refresh saves the settings
+first, so the new branch selection is also persisted in the managed block.  On
+failure the log and status show the
+launcher error and that no branch was created; nothing is added to the Build
+tab.  An empty name is refused in the GUI (no process is started).  Note: the
+launcher refuses names that already exist locally or remotely (exit 2) and
+missing/invalid bases (exit 2/4); it creates the branch with
+`git branch --no-track` so it has no upstream tracking.
+
+### Merge into local branch (auto-merge only)
+
+- **Target local branch** — combo of local branches only (a merge target must
+  already exist locally; create one first if the list is empty, and the Merge
+  button stays disabled until then).
+- **Sources** — checkable list of local + remote branches.  The GUI
+  intentionally hides any entry whose plain branch name equals the target:
+  both the local target and its remote `origin/TARGET` counterpart.  This is a
+  GUI-only restriction — the launcher refuses only a plain `--merge TARGET`;
+  merging the remote branch of the same name is allowed from the terminal
+  (`m2tw-latest-build --merge-into TARGET --merge origin/TARGET` updates the
+  local `TARGET` from the remote branch of the same name).  Local sources are
+  sent as `NAME`; remote sources as `origin/NAME`.  At least one source must
+  be ticked; otherwise the GUI refuses without starting the launcher.
+
+**Merge into target** runs:
+
+```
+launcher/m2tw-latest-build --merge-into TARGET --merge SRC [--merge SRC ...]
+```
+
+Sources are passed in the order shown in the list (local entries first, then
+remote entries; each group sorted by name).  The explanatory text in the tab
+states: **auto-merge only — a conflict (or any other merge failure) cancels the
+whole merge and leaves the target unchanged**; all ticked sources are merged
+together or none are.  On exit 0 the output is logged, the target status names
+the merged sources and the branch list is refreshed.  On failure (e.g. exit 4
+for a conflict, exit 75 when another branch operation holds the lock) the log
+shows the launcher output and the status names the failed target as
+**unchanged**; no refresh is done, so the displayed branch tips stay as they
+were.  Fast-forward merges and "Already up to date" count as success in the
+launcher.  Nothing is ever pushed.
+
+### Log and busy state
+
+The right-hand **Branches log** is a read-only monospace pane that receives the
+launcher output of create/merge (streamed through `MainWindow.start_stream()`)
+and the commands/status lines written by the tab (the `--branch-list` refresh
+uses `MainWindow.start_capture()` because its JSON is parsed).  Every launcher
+argv is shown as a shell-quoted line; no shell is used to run it.  While a
+command runs (refresh, create or merge) the **Refresh branches**, **Create
+local branch** and **Merge into target** buttons are disabled; a failure to
+start the launcher (or no launcher at all) is reported in the status and log
+instead of crashing.  Run the launcher with `--branch-list`, `--create-branch`
+or `--merge-into` in a terminal for the same operations; the GUI writes the
+same env values the launcher reads.
 
 ## Per-branch install folders (v0.0017)
 
@@ -273,7 +422,9 @@ requested = yes`).
 ## Path overrides (tests/packaging)
 
 `M2TW_REPO_DIR`, `M2TW_DEPS_SH`, `M2TW_INSTALL_SH`, `M2TW_LAUNCHER_SH`,
-`M2TW_CLEANUP_SH`, `M2TW_CONFIG_FILE`.  The GitHub tab additionally honours
+`M2TW_CLEANUP_SH`, `M2TW_CONFIG_FILE`.  `M2TW_BRANCH_REPO` is a normal
+GUI-managed setting (Branches tab / managed env block), not a path override.
+The GitHub tab additionally honours
 `M2TW_REPO_URL`, `M2TW_BRANCH` (or `M2TW_BRANCHES`), `M2TW_GITHUB_CLIENT_ID`
 (browser sign-in) and `M2TW_GH_CMD` (gh executable override, used by tests).
 Missing workstream tools are reported as "not available yet" instead of
@@ -293,11 +444,11 @@ python3 -m py_compile gui/m2tw_build_manager/*.py
 bash -n gui/m2tw-build-manager
 ```
 
-The smoke test (35 checks) covers the launcher-env round-trip, JSON fixtures,
+The smoke test (40 checks) covers the launcher-env round-trip, JSON fixtures,
 the **installed-symlink and desktop-`Exec=`** launch paths, the space-budget
 fixtures and both insufficient-space guards (with fake CLI scripts), the
 **version surfaces** (window title, status bar, About, GitHub header,
-`--version`), the seven-tab contract, the `github.py` pure helpers
+`--version`), the eight-tab contract, the `github.py` pure helpers
 (auth-status/version/credential-helper parsing, `git ls-remote` error
 classification, no token material), and the v0.0016 GUI-only sign-in:
 `github_auth.py` token validation against a loopback mock GitHub server
@@ -306,7 +457,23 @@ classification, no token material), and the v0.0016 GUI-only sign-in:
 fake `gh` (token only on stdin; never in argv/logs; `gh auth setup-git` when
 needed; gh-missing state), the sign-in dialog token + browser state machines,
 the `--github`/`--github-signin` flags and a source scan proving **no
-terminal-emulator launch path remains**.  It also covers the v0.0017
+terminal-emulator launch path remains**.  The v0.0027 **Branches tab** is
+covered with fake launchers only (no git branch command, no network): 8-tab
+placement, read-only info and the "Local only — nothing is pushed." note, the
+`M2TW_BRANCH_REPO` managed-block round-trip and `launch_env()` pass-through,
+`--branch-list --json` parsing (local table with full-SHA tooltip, remote list,
+base/target/source combos including the target exclusion, remote-error and
+empty-repo states, default base 2022 / first checked build branch), the create
+argv (`--create-branch NAME --from BASE`, including `origin/NAME`), create
+success adding the branch to the Build tab selection + refresh, create failure
+leaving the selection unchanged, merge argv order (`--merge-into TARGET
+--merge SRC ...`), no-source/no-target refusals, post-merge refresh, atomic
+merge failure ("unchanged", no refresh), and the button busy-state.  The Build
+tab refresh is checked both for `--branch-list --json` (local branches with
+exact names + local tooltips, `M2TW_BRANCH_REPO` pass-through) and for the
+`git ls-remote --heads` fallback (older launcher rejects the option, or the
+launcher is missing) through a fake capture, so no real git/remote call runs.
+The smoke test also covers the v0.0017
 per-branch install folders: the parse/format helpers (first-`=` split,
 empty/malformed entries, stable order), the managed-block round-trip of
 `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS` preserving user lines, the
@@ -328,6 +495,35 @@ network is the 127.0.0.1 mock server.
 
 ## Known limitations
 
+- The Branches tab (v0.0027) is a front-end for
+  `launcher/m2tw-latest-build`: local branches only exist in the local branch
+  repository, and nothing is pushed.  **Merge is auto-merge only** (no manual
+  conflict resolution in the GUI): a conflict or any other merge failure
+  cancels the entire merge and the launcher restores the target to its
+  original tip; the GUI shows the log and that the target is unchanged.  The
+  GUI itself never runs git for branch operations; the only git command it may
+  run is the read-only `git ls-remote --heads` fallback of the Build tab
+  refresh when the launcher is missing or does not support `--branch-list`.
+- Merge sources in the GUI intentionally exclude any entry whose plain name
+  equals the target — both the local target branch and the remote
+  `origin/TARGET` entry.  This is a GUI-side choice only: the terminal command
+  `m2tw-latest-build --merge-into TARGET --merge origin/TARGET` works and
+  updates the local branch from the remote branch of the same name (the
+  launcher refuses only a plain `--merge TARGET`).  The GUI's source list does
+  not offer `origin/TARGET` when `TARGET` is selected, so use that terminal
+  command to update a local branch from its remote counterpart.
+- The Build tab's `git ls-remote --heads` fallback cannot discover local
+  branches; local branches already known from the last `--branch-list` refresh
+  (and checked build branches) are kept in the list/tooltips.  Use the Branches
+  tab's refresh to see the full local inventory.
+- Changing `M2TW_BRANCH_REPO` in the Branches tab affects the next refresh /
+  create / merge (the field value is passed through `launch_env()`); press
+  **Refresh branches** after editing to show the branches of the new repository.
+  The tab does not auto-refresh on construction or tab selection.
+- The Branches tab keeps the branch data from the last refresh; a **Reload**
+  of the settings file clears the tables (press **Refresh branches** again).
+  The launcher reports lock contention (`--merge-into` exit 75) as a failure;
+  the GUI shows the target as unchanged.
 - Per-branch install folders (v0.0017) are validated only on save and the
   warnings go to the Games tab status label; a branch name containing `;`/`=`
   or a folder containing `;` cannot be represented in the env format, so that

@@ -72,6 +72,15 @@ platform; everything is in the repository root.
    **Build**: tick branches, pick the build config (`Fast`, `Debug`, `Release`, `Bench`,
    `Retail`) and target, press **Dry run** first, then **Build**.
    The space panel tells you before a build whether it will fit.
+   Want to work on a **local branch**? The **Branches** tab (new in v0.0027) creates a
+   local branch from a base and auto-merges branches into an existing local branch.
+   It is local only — nothing is pushed — and a merge with a conflict is cancelled
+   with the target left unchanged. Local branches then appear on the Build tab.
+   Terminal equivalents: `m2tw-latest-build --branch-list`,
+   `--create-branch NAME [--from BASE]`,
+   `--merge-into TARGET --merge SOURCE ...`. Details:
+   `README.md` §"Local branches: create and auto-merge". (Windows package: branch
+   creation/merge is not part of the Windows Build Manager.)
 7. **Games** tab: detect game folders and (optionally) install finished builds automatically.
    **"Per-branch install folders (auto-install)"** lets each built branch go to its own REX/M2EX
    game folder after every build (settings keys `M2TW_BRANCH_REX_DIRS` /

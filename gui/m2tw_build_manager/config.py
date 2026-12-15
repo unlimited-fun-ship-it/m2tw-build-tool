@@ -31,6 +31,8 @@ from pathlib import Path
 #: Keys the GUI writes.  Everything else in the env file is user-owned.
 MANAGED_KEYS = (
     'M2TW_REPO_URL',
+    # v0.0027: local branch repository (empty = launcher default).
+    'M2TW_BRANCH_REPO',
     'M2TW_BRANCHES',
     'M2TW_CONFIG',
     'M2TW_TARGET',
@@ -62,6 +64,8 @@ MANAGED_KEYS = (
 #: Defaults for the GUI-managed keys (they mirror the launcher env template).
 DEFAULTS = {
     'M2TW_REPO_URL': '',
+    # v0.0027: empty = launcher default ($M2TW_CLONES_DIR/branch-repo).
+    'M2TW_BRANCH_REPO': '',
     'M2TW_BRANCHES': '2022',
     'M2TW_CONFIG': 'Release',
     'M2TW_TARGET': 'all',

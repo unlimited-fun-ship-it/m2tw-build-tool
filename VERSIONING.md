@@ -558,6 +558,102 @@ drift without changing anything.
     12.1 s / campaign 6.1 s / battle 9.1 s; REX with the data folder passed 12.1 / 6.1 / 6.6 s.
   - Repository note: this version and the v0.0021-v0.0023 history were pushed to the GitHub
     build-tool repository (`unlimited-fun-ship-it/m2tw-build-tool`) at the user's request.
+- `v0.0027` (2026-12-15): local branch create + auto-merge for the Linux tool.
+  - Question answered: branch creation/merging was **not** in the tool before. The existing
+    capability was building branches that already existed on the source repository
+    (`--branch`/`--branches`, including non-`2022` remote branches), keeping one published
+    build per branch, per-branch install folders and choosing the source repository
+    (`--repo-url` / `M2TW_REPO_URL`). v0.0027 adds local branch creation and auto-merge;
+    the Windows-only Build Manager is unchanged.
+  - **Local branch repository:** a tool-managed **bare** git repo at `M2TW_BRANCH_REPO`
+    (default `$M2TW_CLONES_DIR/branch-repo`; `M2TW_CLONES_DIR` defaults to
+    `<tool folder>/clones`). Local branches are `refs/heads/<name>`; remote branches are
+    fetched on demand into `refs/remotes/origin/<name>`. The tool never pushes, opens a
+    pull request, creates a release or writes to `origin`; creating and merging are local
+    only. A local branch **wins** over a same-named remote branch when building. The new
+    env key is documented in the launcher help header and the env template. An existing
+    empty directory at `M2TW_BRANCH_REPO` is initialised as the bare repo by the first
+    create/merge; `--branch-list` reports it absent (`branch_repo_exists=false`,
+    `local=[]`). A non-empty non-bare path is refused with a hint (exit `4`), an unreadable
+    path reports permission denied (exit `4`), and during a build/`--status` run a
+    non-bare or unreadable `M2TW_BRANCH_REPO` is ignored with a warning (local branches are
+    not used).
+  - **CLI** (`launcher/m2tw-latest-build`; standalone, before the build preflights, no VM,
+    no build):
+    - `--branch-list [--json]` — read-only list of local branches (branch repo) and remote
+      branches (`git ls-remote --heads`), sorted by name, no lock and nothing written. JSON:
+      `repo_url`, `branch_repo`, `branch_repo_exists`, `local` (`name`, `commit`, `short`,
+      `subject`), `remote` (`name`, `commit`), `remote_error`; `local` is `[]` when the
+      branch repo does not exist. An unreadable remote prints a warning, returns an empty
+      remote list and exits `0`. `--json` is accepted only with `--space-plan`,
+      `--vm-check` and `--branch-list`.
+    - `--create-branch NAME [--from BASE]` — create a **local** branch. Base defaults to
+      `M2TW_BRANCH`; resolution: `origin/<name>` forces the remote branch, otherwise local
+      if present, else remote (fetched from `M2TW_REPO_URL`, which may be a local path).
+      Created with `git branch --no-track`, so there is **no upstream tracking** and a later
+      `git push` cannot target a remote branch by accident. Refuses an invalid name, an
+      existing local name, an existing remote name, and a name that collides with the
+      local branch **hierarchy** (exit `2`; for example local `foo/bar` blocks creating
+      `foo` or `foo/bar/baz` — "branch names form a hierarchy"; a failed remote lookup
+      only warns and continues); an invalid base name exits `2` and a missing base
+      exits `4`.
+    - `--merge-into TARGET --merge SOURCE [--merge SOURCE ...]` — merge one or more branches
+      into an existing **local** `TARGET` (missing or remote-only target: exit `2` with a
+      `--create-branch` hint; at least one `--merge` required; a source equal to the target
+      by plain name refused: exit `2`, while `origin/TARGET` is a different ref and is
+      allowed — it merges the remote branch of that name into the local `TARGET`; a
+      `TARGET` checked out in another worktree refused: exit `2`, `TARGET` unchanged).
+      Sources resolve like the base; duplicates are merged once.
+      Fast-forward merges are allowed and "Already up to date" is success. **Auto-merge
+      only:** the merge runs in a temporary worktree next to the branch repository (a
+      uniquely named `.m2tw-merge.*` directory) with `git merge --no-edit`; on any
+      failure (conflict, missing git identity, …) the
+      in-progress merge is aborted, `TARGET` is restored to its original tip, the worktree
+      is removed, the command prints which source failed and that the target is unchanged,
+      and it exits `4`. No conflict markers or partial merge are left behind. Mutation lock
+      (`flock` on `${M2TW_BRANCH_REPO}.lock`); exit `75` when busy.
+    - **Build integration:** `--branch`/`--branches` accept local branch names (local wins
+      over a same-named remote). The per-branch mirror comes from the local branch repo,
+      `HEAD_SHA` is the local tip (committed changes only — uncommitted edits in a worktree
+      are not built), and the GitHub branch probe is skipped for local branches.
+      `--status` reports "status for local branch …" with no GitHub wording, `--dry-run`
+      works, `--check-github` reports the branch as local and verifies the remote
+      repository is reachable, and builds and per-branch installs work.
+      The launcher now passes `--ref <branch>` to `pipeline/rex-build.sh` for **every**
+      branch; this also fixes non-`2022` remote branch builds (the mirror is checked out on
+      the branch, and before this `rex-build.sh` imported ref `2022`). `--dry-run` prints
+      the same command including `--ref <branch>`.
+  - **GUI** (Linux M2TW Build Manager, GUI version `1.4`): new 8th tab **Branches**, after
+    Build — tabs are now Build, Branches, Storage, Games, Headless Tests, Dependencies,
+    About, GitHub. The tab shows the source repository URL, the local branch repository
+    path (`M2TW_BRANCH_REPO`, editable; empty = launcher default; saved in the managed env
+    block and passed to child launchers) and the note "Local only — nothing is pushed.";
+    **Refresh branches** calls `--branch-list --json` and lists local (Name | Commit |
+    Subject) and remote branches; **Create local branch** calls
+    `--create-branch NAME --from BASE` and adds (checks) the branch in the Build tab;
+    **Merge into target** calls `--merge-into TARGET --merge SRC ...` with the
+    auto-merge-only explanation and a log panel, and the target stays unchanged on
+    failure; it hides both `TARGET` and `origin/TARGET` from the source list (the
+    terminal can still merge `origin/TARGET`). The Build tab's
+    **Refresh from remote** also discovers local branches via `--branch-list --json`
+    (fallback `git ls-remote --heads`) and marks them as local. Branch operations only call
+    the launcher; the GUI runs no git commands for them. `gui/README.md` documents the tab.
+  - **Safety:** create/merge never touch the remote (the tests verify origin refs are
+    unchanged); a conflicting merge rolls the target back atomically, leaves no conflict
+    markers and no leftover worktree; created/merged branches are local only and nothing is
+    pushed. A `TARGET` already checked out in another worktree is refused before any fetch
+    or worktree mutation (exit `2`, target unchanged), so the tool never moves a
+    checked-out branch; the temporary merge worktree is added without `--force`. Because
+    the branch repository is bare and merges use a temporary worktree there are no
+    dirty-tree/autostash cases. A worktree can be used to edit a local branch; remove it
+    (or switch it away) before merging into that branch. Windows-only manager unchanged.
+  - **Files:** `launcher/m2tw-latest-build`, `launcher/m2tw-latest-build.env`, `VERSION`
+    (`v0.0027`), `gui/**` (Branches tab, smoke tests, `gui/README.md`), new
+    `launcher/tests/branch-tests.sh`, and the docs `README.md`, `START-HERE.md`, `TLDR.md`,
+    `VERSIONING.md`.
+  - **Verification:** new self-contained offline branch suite (`launcher/tests/branch-tests.sh`;
+    temp dirs and local git repos only, no network/VM/real build) **683 pass** (0 fail);
+    existing launcher suite **406 pass** (0 fail); GUI smoke **40 pass** (was 35; 8 tabs).
 - v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
   REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
   by the real Release/all build listed above (run `20261111T234813Z-245544`).

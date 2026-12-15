@@ -1,0 +1,1788 @@
+#!/usr/bin/env bash
+# branch-tests.sh - tests for the v0.0027 local-branch create + auto-merge feature.
+#
+# Covers, without any real build, VM start, network access or real install:
+#   * --branch-list: plain text + JSON (empty state, local+remote lists, sorted,
+#     schema/JSON validation, read-only: no branch repo/lock/state written,
+#     remote-failure handling, --json validation);
+#   * --create-branch: remote base, default base (M2TW_BRANCH), local base,
+#     explicit origin/NAME (forces the remote branch), local-wins-over-remote
+#     base resolution, branch tip, NO upstream tracking, duplicate local/remote
+#     refusals, invalid names, missing base, best-effort remote duplicate check
+#     when the remote is unreachable, origin refs unchanged, M2TW_BRANCH_REPO
+#     custom/default paths;
+#   * --merge-into/--merge: clean multi-source content, fast-forward allowed,
+#     already-up-to-date, duplicate sources, remote sources (local first /
+#     origin/NAME forces remote), conflict rollback after an earlier clean
+#     source (target tip/tree unchanged, no leftover worktree, no conflict
+#     markers, clean branch repo, target still mergeable), missing/remote-only
+#     target refused, source == target refused, no sources refused, missing
+#     source, missing git identity, lock busy (exit 75), merge needs no remote,
+#     and a merged local branch can be merged further / used as a source;
+#   * build integration with a fake pipeline: local branch build passes
+#     --source <mirror> --branch <local> --ref <local>, mirror comes from
+#     M2TW_BRANCH_REPO with HEAD == local tip, works when origin has no such
+#     branch and when the remote is unreachable, local branch wins over a
+#     same-named remote branch, non-2022 remote branch also gets --ref,
+#     --dry-run prints --ref, local --status, local --check-github (reachable
+#     origin OK, unreachable origin exit 4);
+#   * branch-repository edge cases: an existing EMPTY M2TW_BRANCH_REPO dir
+#     (read-only list reports branch_repo_exists=false; create initializes the
+#     bare repo in place), an unreadable branch repo (list/create/merge exit 4
+#     with "not readable" + "permission denied", never "not a bare git
+#     repository"), ref-namespace collisions (exit 2, "branch names form a
+#     hierarchy", nothing created), a non-bare M2TW_BRANCH_REPO warning during
+#     build/status ("local branches are ignored in this run"), and the local
+#     --status header (no GitHub lookup);
+#   * bash -n on the launcher, help mentions every new option/env setting, and
+#     no leftover .merge-worktree after success or failure.
+#
+# Nothing outside the mktemp directory is written.  Only local git repositories
+# are used as M2TW_REPO_URL.  Run:
+#   launcher/tests/branch-tests.sh
+
+set -uo pipefail
+
+TEST_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)
+LAUNCHER_DIR=$(cd -- "$TEST_DIR/.." >/dev/null 2>&1 && pwd -P)
+L="$LAUNCHER_DIR/m2tw-latest-build"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/m2tw-branch-tests.XXXXXX") || {
+    printf 'error: cannot create a temporary directory\n' >&2
+    exit 3
+}
+# UNREADABLE_DIR is set while a test has chmod 000 on a branch repository; the
+# EXIT trap restores access before removing the temp tree (so cleanup can never
+# leave an unreadable directory behind).
+UNREADABLE_DIR=""
+trap 'if [ -n "${UNREADABLE_DIR:-}" ] && [ -e "$UNREADABLE_DIR" ]; then chmod -R u+rwx -- "$UNREADABLE_DIR" 2>/dev/null || true; fi; rm -rf -- "$TMP"' EXIT
+
+# The tests must not inherit build settings from the user's shell/config.
+while IFS= read -r _v; do
+    case "$_v" in
+        M2TW_*) unset "$_v" ;;
+    esac
+done < <(compgen -e)
+unset _v
+
+# Never launch a real Build Manager window and never consult the real gh CLI.
+export M2TW_GUI_CMD="$TMP/no-such-gui"
+GH_FAKE="$TMP/no-such-gh"
+
+PASS=0
+FAIL=0
+OUT="$TMP/out"
+: >"$OUT"
+
+pass() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+fail() {
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %s\n' "$1"
+    if [ -s "$OUT" ]; then
+        tail -n 12 "$OUT" | sed 's/^/     /'
+    fi
+}
+
+# --- generic assertions -----------------------------------------------------
+expect_eq() { # DESCRIPTION WANTED GOT
+    if [ "$2" = "$3" ]; then
+        pass "$1"
+    else
+        fail "$1 (want '$2', got '$3')"
+    fi
+}
+
+expect_rc() { # DESCRIPTION WANTED_RC COMMAND...
+    local desc=$1 want=$2 got
+    shift 2
+    "$@" >"$OUT" 2>&1
+    got=$?
+    if [ "$got" -eq "$want" ]; then
+        pass "$desc"
+    else
+        fail "$desc (want exit $want, got $got)"
+    fi
+}
+
+expect_ok() { # DESCRIPTION COMMAND...
+    local desc=$1
+    shift
+    expect_rc "$desc" 0 "$@"
+}
+
+expect_rc_log() { # DESCRIPTION WANTED_RC LOG COMMAND...
+    local desc=$1 want=$2 log=$3 got
+    shift 3
+    "$@" >"$log" 2>&1
+    got=$?
+    OUT=$log
+    if [ "$got" -eq "$want" ]; then
+        pass "$desc"
+    else
+        fail "$desc (want exit $want, got $got)"
+    fi
+}
+
+expect_grep() { # DESCRIPTION ERE_PATTERN FILE
+    if grep -qE -- "$2" "$3" 2>/dev/null; then
+        pass "$1"
+    else
+        fail "$1 (pattern '$2' not found in ${3##*/})"
+    fi
+}
+
+expect_grep_i() { # DESCRIPTION ERE_PATTERN FILE
+    if grep -qiE -- "$2" "$3" 2>/dev/null; then
+        pass "$1"
+    else
+        fail "$1 (pattern '$2' not found in ${3##*/}, case-insensitive)"
+    fi
+}
+
+expect_grep_fixed() { # DESCRIPTION FIXED_STRING FILE
+    if grep -qF -- "$2" "$3" 2>/dev/null; then
+        pass "$1"
+    else
+        fail "$1 (text '$2' not found in ${3##*/})"
+    fi
+}
+
+expect_no_grep() { # DESCRIPTION PATTERN FILE
+    if grep -q -- "$2" "$3" 2>/dev/null; then
+        fail "$1 (pattern '$2' found in ${3##*/})"
+    else
+        pass "$1"
+    fi
+}
+
+expect_no_grep_i() { # DESCRIPTION PATTERN FILE
+    if grep -qi -- "$2" "$3" 2>/dev/null; then
+        fail "$1 (pattern '$2' found in ${3##*/}, case-insensitive)"
+    else
+        pass "$1"
+    fi
+}
+
+expect_file() { # DESCRIPTION FILE
+    if [ -f "$2" ]; then pass "$1"; else fail "$1 (missing file $2)"; fi
+}
+
+expect_no_file() { # DESCRIPTION FILE
+    if [ -e "$2" ] || [ -L "$2" ]; then fail "$1 ($2 exists)"; else pass "$1"; fi
+}
+
+expect_dir() { # DESCRIPTION DIR
+    if [ -d "$2" ]; then pass "$1"; else fail "$1 (missing directory $2)"; fi
+}
+
+# --- git helpers ------------------------------------------------------------
+upstream_refs() { # all refs in $UP, sorted (detects any write to the "remote")
+    git -C "$UP" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null | LC_ALL=C sort
+}
+
+branch_refs() { # all refs in the local branch repo, sorted
+    git -C "$BR" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null | LC_ALL=C sort
+}
+
+branch_tip() { # BRANCH -> local branch commit (empty when absent)
+    git -C "$BR" rev-parse --verify --quiet "refs/heads/$1^{commit}" 2>/dev/null || true
+}
+
+upstream_tip() { # BRANCH -> commit in $UP (empty when absent)
+    git -C "$UP" rev-parse --verify --quiet "refs/heads/$1^{commit}" 2>/dev/null || true
+}
+
+branch_tree() { # BRANCH -> tree object id
+    git -C "$BR" rev-parse --verify --quiet "refs/heads/$1^{tree}" 2>/dev/null || true
+}
+
+# local_commit BRANCH FILE CONTENT [MESSAGE] - advance a local branch in the
+# branch repo with one commit (fixture setup only; uses a throwaway clone and a
+# push to the local branch repo, never to the remote fixture).
+local_commit() { # BRANCH FILE CONTENT [MESSAGE]
+    local branch=$1 file=$2 content=$3 work rc
+    local msg=${4:-"local work on $branch"}
+    work=$(mktemp -d "$TMP/lwork.XXXXXX") || return 1
+    {
+        git clone -q -b "$branch" "$BR" "$work" &&
+            git -C "$work" config user.email tests@example.invalid &&
+            git -C "$work" config user.name tests &&
+            printf '%s\n' "$content" >"$work/$file" &&
+            git -C "$work" add -A &&
+            git -C "$work" commit -qm "$msg" &&
+            git -C "$work" push -q origin "$branch"
+    } >"$OUT" 2>&1
+    rc=$?
+    rm -rf -- "$work"
+    return "$rc"
+}
+
+add_local_commit() { # BRANCH FILE CONTENT [MESSAGE] (fixture failure is a test failure)
+    if ! local_commit "$@"; then
+        fail "fixture: could not add a local commit to '$1'"
+    fi
+}
+
+# upstream_add_branch NAME BASE FILE CONTENT [MESSAGE] - add a new branch to the
+# cloned upstream fixture (simulates the remote branch appearing later).
+upstream_add_branch() { # NAME BASE FILE CONTENT [MESSAGE]
+    local name=$1 base=$2 file=$3 content=$4 work rc
+    local msg=${5:-"remote work on $name"}
+    work=$(mktemp -d "$TMP/upwork.XXXXXX") || return 1
+    {
+        git clone -q "$UP" "$work" &&
+            git -C "$work" config user.email tests@example.invalid &&
+            git -C "$work" config user.name tests &&
+            git -C "$work" checkout -q -b "$name" "origin/$base" &&
+            printf '%s\n' "$content" >"$work/$file" &&
+            git -C "$work" add -A &&
+            git -C "$work" commit -qm "$msg" &&
+            git -C "$work" push -q origin "$name"
+    } >"$OUT" 2>&1
+    rc=$?
+    rm -rf -- "$work"
+    return "$rc"
+}
+
+add_upstream_branch() {
+    if ! upstream_add_branch "$@"; then
+        fail "fixture: could not add remote branch '$1'"
+    fi
+}
+
+# expect_ancestor DESC TIP BRANCH - TIP must be reachable from BRANCH.
+expect_ancestor() { # DESCRIPTION TIP BRANCH
+    if git -C "$BR" merge-base --is-ancestor "$2" "refs/heads/$3" 2>/dev/null; then
+        pass "$1"
+    else
+        fail "$1 (${2:0:12} is not an ancestor of $3)"
+    fi
+}
+
+# expect_no_conflict_markers DESC - no local branch in the branch repo contains
+# conflict markers.
+expect_no_conflict_markers() { # DESCRIPTION
+    local -a refs=()
+    local rc=0
+    mapfile -t refs < <(git -C "$BR" for-each-ref --format='%(refname)' refs/heads 2>/dev/null)
+    if [ "${#refs[@]}" -eq 0 ]; then
+        pass "$1 (no local branches)"
+        return 0
+    fi
+    git -C "$BR" grep -n -E '^(<<<<<<<|=======$|>>>>>>>)' "${refs[@]}" >"$OUT" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        fail "$1 (conflict markers found in ${refs[*]})"
+    else
+        pass "$1"
+    fi
+}
+
+# expect_no_merge_temp DESC - the tool's unique temporary merge worktree dirs
+# (".m2tw-merge.XXXXXX" next to the bare branch repo) must be gone.
+expect_no_merge_temp() { # DESCRIPTION
+    local found
+    found=$(find "$(dirname -- "$BR")" -maxdepth 1 -name '.m2tw-merge.*' -print 2>/dev/null)
+    if [ -n "$found" ]; then
+        fail "$1 (leftover temp merge worktree: $found)"
+    else
+        pass "$1"
+    fi
+}
+
+# expect_merge_clean DESC - no leftover worktree / merge state after a merge.
+expect_merge_clean() { # DESCRIPTION
+    local n
+    OUT="$TMP/out"
+    : >"$OUT"
+    if [ -e "${BR}.merge-worktree" ]; then
+        fail "$1: no leftover legacy .merge-worktree (found ${BR}.merge-worktree)"
+    else
+        pass "$1: no leftover legacy .merge-worktree"
+    fi
+    expect_no_merge_temp "$1: no leftover .m2tw-merge.* temporary worktree dirs"
+    n=$(git -C "$BR" worktree list --porcelain 2>/dev/null | grep -c '^worktree ' || true)
+    expect_eq "$1: branch repo lists only its own worktree" 1 "$n"
+    if [ -d "$BR/worktrees" ] && [ -n "$(ls -A "$BR/worktrees" 2>/dev/null)" ]; then
+        fail "$1: no leftover entries under <branch-repo>/worktrees"
+    else
+        pass "$1: no leftover entries under <branch-repo>/worktrees"
+    fi
+    expect_no_conflict_markers "$1: no conflict markers in any local branch"
+}
+
+# --- fake pipeline ----------------------------------------------------------
+# Records the exact argv of every rex-build.sh call as BEGIN / arg... / END.
+PIPE="$TMP/pipeline"
+PIPE_RECORD="$TMP/pipeline-record.log"
+mkdir -p "$PIPE/pipeline"
+: >"$PIPE_RECORD"
+cat >"$PIPE/pipeline/rex-build.sh" <<EOF
+#!/usr/bin/env bash
+{
+    printf 'BEGIN\n'
+    printf '%s\n' "\$@"
+    printf 'END\n'
+} >>"$PIPE_RECORD"
+exit 0
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' >"$PIPE/pipeline/rex-import-source.sh"
+cat >"$PIPE/pipeline/rex-install-build.sh" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = detect ]; then
+    echo '{"schema":1,"steam_libraries":[],"games":{"rex":{"candidates":[]},"m2ex":{"candidates":[]}}}'
+fi
+exit 0
+EOF
+chmod +x "$PIPE/pipeline/"*.sh
+
+pipe_calls() { # number of rex-build.sh invocations recorded
+    grep -c '^BEGIN$' "$PIPE_RECORD" 2>/dev/null || true
+}
+
+pipe_args() { # CALL_INDEX (1-based) -> one argument per line
+    awk -v want="$1" '
+        /^BEGIN$/ { n++; next }
+        /^END$/ { next }
+        n == want { print }
+    ' "$PIPE_RECORD"
+}
+
+pipe_has_pair() { # CALL_INDEX FLAG VALUE
+    pipe_args "$1" | awk -v f="$2" -v v="$3" '
+        prev == f && $0 == v { found = 1 }
+        { prev = $0 }
+        END { exit !found }
+    '
+}
+
+expect_pipe_pair() { # DESCRIPTION CALL FLAG VALUE
+    if pipe_has_pair "$2" "$3" "$4"; then
+        pass "$1"
+    else
+        fail "$1 (call $2 has no '$3 $4'; args: $(pipe_args "$2" | tr '\n' ' '))"
+    fi
+}
+
+expect_pipe_count() { # DESCRIPTION WANTED
+    expect_eq "$1" "$2" "$(pipe_calls)"
+}
+
+# --- branch-list JSON validator / accessors ---------------------------------
+cat >"$TMP/bl.py" <<'PY'
+import json
+import re
+import sys
+
+
+def load(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def check(path):
+    data = load(path)
+    if not isinstance(data, dict):
+        raise AssertionError("top-level JSON must be an object")
+    for key in ("repo_url", "branch_repo", "branch_repo_exists", "local", "remote", "remote_error"):
+        if key not in data:
+            raise AssertionError("missing key: " + key)
+    for key in ("repo_url", "branch_repo", "remote_error"):
+        if not isinstance(data[key], str):
+            raise AssertionError(key + " must be a string")
+    if not isinstance(data["branch_repo_exists"], bool):
+        raise AssertionError("branch_repo_exists must be a boolean")
+    for key in ("local", "remote"):
+        if not isinstance(data[key], list):
+            raise AssertionError(key + " must be a list")
+    for item in data["local"]:
+        if not isinstance(item, dict):
+            raise AssertionError("local entry must be an object")
+        for key in ("name", "commit", "short", "subject"):
+            if key not in item or not isinstance(item[key], str):
+                raise AssertionError("local entry needs string " + key + ": " + repr(item))
+        if not re.fullmatch(r"[0-9a-f]{40}", item["commit"]):
+            raise AssertionError("local commit is not 40 hex chars: " + repr(item))
+        if item["short"] != item["commit"][:8]:
+            raise AssertionError("local short is not the first 8 chars of commit: " + repr(item))
+        if not item["name"] or not item["subject"]:
+            raise AssertionError("local name/subject is empty: " + repr(item))
+    for item in data["remote"]:
+        if not isinstance(item, dict):
+            raise AssertionError("remote entry must be an object")
+        for key in ("name", "commit"):
+            if key not in item or not isinstance(item[key], str):
+                raise AssertionError("remote entry needs string " + key + ": " + repr(item))
+        if not re.fullmatch(r"[0-9a-f]{40}", item["commit"]):
+            raise AssertionError("remote commit is not 40 hex chars: " + repr(item))
+        if not item["name"]:
+            raise AssertionError("remote name is empty: " + repr(item))
+    for key in ("local", "remote"):
+        names = [item["name"] for item in data[key]]
+        if names != sorted(names):
+            raise AssertionError(key + " is not sorted by name: " + repr(names))
+    print("OK")
+
+
+def field(path, key):
+    data = load(path)
+    if key not in data:
+        raise SystemExit("missing key: " + key)
+    value = data[key]
+    if isinstance(value, bool):
+        print("true" if value else "false")
+    else:
+        print(value)
+
+
+def rows(path, which):
+    data = load(path)
+    for item in data[which]:
+        if which == "local":
+            print("\t".join([item["name"], item["commit"], item["short"], item["subject"]]))
+        else:
+            print("\t".join([item["name"], item["commit"]]))
+
+
+if __name__ == "__main__":
+    try:
+        command = sys.argv[1]
+        if command == "check":
+            check(sys.argv[2])
+        elif command == "field":
+            field(sys.argv[2], sys.argv[3])
+        elif command in ("local", "remote"):
+            rows(sys.argv[2], command)
+        else:
+            raise SystemExit("unknown command: " + command)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report any parse/schema error
+        print("JSON check failed: %s" % exc, file=sys.stderr)
+        raise SystemExit(1)
+PY
+
+bl_get() { python3 "$TMP/bl.py" "$@"; }
+bl_local() { bl_get local "$1"; }
+bl_remote() { bl_get remote "$1"; }
+bl_local_names() { bl_local "$1" | cut -f1; }
+bl_remote_names() { bl_remote "$1" | cut -f1; }
+bl_local_commit() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2 }'; }
+bl_local_short() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $3 }'; }
+bl_local_subject() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $4 }'; }
+bl_remote_commit() { bl_remote "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2 }'; }
+
+expect_bl_valid() { # DESCRIPTION JSON_FILE
+    local desc=$1 file=$2 msg
+    if msg=$(python3 "$TMP/bl.py" check "$file" 2>&1); then
+        pass "$desc"
+    else
+        fail "$desc ($msg)"
+    fi
+}
+
+# --- case + launcher environment --------------------------------------------
+# Globals set by new_case: CASE BR CL ST ART UP REPO_URL BRANCH_REPO_SET
+# BRANCH_REPO_VAL BASE_BRANCH L_BRANCHES EXTRA_ENV.
+new_case() { # NAME [clone-upstream]
+    CASE="$TMP/$1"
+    rm -rf -- "$CASE"
+    mkdir -p "$CASE"
+    BR="$CASE/branch-repo"
+    CL="$CASE/clones"
+    ST="$CASE/state"
+    ART="$CASE/artifacts"
+    mkdir -p "$CL" "$ST" "$ART"
+    if [ "${2:-}" = clone-upstream ]; then
+        UP="$CASE/upstream"
+        if ! git clone -q "$BASE_UP" "$UP" >"$OUT" 2>&1; then
+            fail "fixture: could not clone the upstream base for case $1"
+        fi
+    else
+        UP="$BASE_UP"
+    fi
+    REPO_URL=""
+    BRANCH_REPO_SET=1
+    BRANCH_REPO_VAL=""
+    BASE_BRANCH=""
+    L_BRANCHES=""
+    EXTRA_ENV=()
+    OUT="$TMP/out"
+    : >"$OUT"
+}
+
+run_l() { # launcher with the isolated test environment; extra env in EXTRA_ENV
+    local -a e=(
+        HOME="$FAKE_HOME"
+        M2TW_CONFIG_FILE=/dev/null
+        M2TW_GUI_CMD="$TMP/no-such-gui"
+        M2TW_GH_CMD="$GH_FAKE"
+        M2TW_GH_LOGIN=no
+        M2TW_INSTALL_MISSING=no
+        M2TW_NOTIFY=0
+        M2TW_VM_SETUP=0
+        M2TW_SPACE_CHECK=0
+        M2TW_MIN_FREE_GIB=0
+        M2TW_STOP_VM=0
+        M2TW_ARTIFACTS_ROOT="$ART"
+        M2TW_PIPELINE_DIR="$PIPE"
+        M2TW_CLONES_DIR="$CL"
+        M2TW_STATE_DIR="$ST"
+        M2TW_REPO_URL="${REPO_URL:-$UP}"
+        GIT_AUTHOR_NAME=tests
+        GIT_AUTHOR_EMAIL=tests@example.invalid
+        GIT_COMMITTER_NAME=tests
+        GIT_COMMITTER_EMAIL=tests@example.invalid
+    )
+    [ "${BRANCH_REPO_SET:-1}" = 1 ] && e+=(M2TW_BRANCH_REPO="${BRANCH_REPO_VAL:-$BR}")
+    [ -n "${BASE_BRANCH:-}" ] && e+=(M2TW_BRANCH="$BASE_BRANCH")
+    [ -n "${L_BRANCHES:-}" ] && e+=(M2TW_BRANCHES="$L_BRANCHES")
+    env "${e[@]}" "${EXTRA_ENV[@]}" bash "$L" "$@"
+}
+
+# --- fixtures ---------------------------------------------------------------
+FAKE_HOME="$TMP/home"
+mkdir -p "$FAKE_HOME"
+
+BASE_UP="$TMP/upstream"
+mkdir -p "$BASE_UP"
+(
+    set -e
+    cd "$BASE_UP" || exit 1
+    git init -q -b 2022
+    git config user.email tests@example.invalid
+    git config user.name tests
+    printf 'base content\n' >base.txt
+    git add -A && git commit -qm 'base commit on 2022'
+    git checkout -q -b beta
+    printf 'beta content\n' >beta.txt
+    git add -A && git commit -qm 'beta work'
+    git checkout -q -b feature 2022
+    printf 'feature content\n' >feature.txt
+    git add -A && git commit -qm 'feature work'
+    git checkout -q -b gamma 2022
+    printf 'gamma content\n' >gamma.txt
+    git add -A && git commit -qm 'gamma work'
+    git checkout -q 2022
+) >"$OUT" 2>&1
+if [ -d "$BASE_UP/.git" ] && [ "$(printf 'base content\n' | git -C "$BASE_UP" show 2022:base.txt 2>/dev/null)" = "base content" ]; then
+    pass 'fixture: local upstream git repo with branches 2022, beta, feature, gamma'
+else
+    fail 'fixture: local upstream git repo with branches 2022, beta, feature, gamma'
+fi
+
+# ===========================================================================
+# 1. bash -n + --help
+# ===========================================================================
+printf '\n--- syntax + help ---\n'
+new_case syntax-help
+
+if bash -n "$L" >"$OUT" 2>&1; then
+    pass 'bash -n launcher/m2tw-latest-build'
+else
+    fail 'bash -n launcher/m2tw-latest-build'
+fi
+
+expect_ok '--help exits 0' run_l --help
+for token in --branch-list --create-branch --from --merge-into --merge M2TW_BRANCH_REPO --json; do
+    expect_grep_fixed "--help mentions $token" "$token" "$OUT"
+done
+expect_grep '--help documents the create/merge local-only behaviour' 'nothing is pushed' "$OUT"
+expect_grep '--help documents the atomic auto-merge behaviour' 'auto-merge only' "$OUT"
+expect_grep '--help documents --ref being passed to the pipeline' '--ref' "$OUT"
+
+# ===========================================================================
+# 2. --branch-list
+# ===========================================================================
+printf '\n--- --branch-list ---\n'
+
+# --- empty state, JSON + text, read-only -----------------------------------
+new_case list-empty
+JSON="$CASE/list.json"
+ERR="$CASE/list.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq '--branch-list --json exits 0 in the empty state' 0 "$?"
+expect_bl_valid '--branch-list --json output is valid JSON with the documented schema' "$JSON"
+expect_eq 'list JSON repo_url echoes M2TW_REPO_URL' "$UP" "$(bl_get field "$JSON" repo_url)"
+expect_eq 'list JSON branch_repo is the default branch-repo path' "$BR" "$(bl_get field "$JSON" branch_repo)"
+expect_eq 'list JSON branch_repo_exists is false before any branch command' false "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'list JSON local is [] when the branch repo does not exist' "" "$(bl_local "$JSON")"
+expect_eq 'list JSON remote_error is empty when the remote is readable' "" "$(bl_get field "$JSON" remote_error)"
+expect_eq 'list JSON remote names are sorted' "$(printf '2022\nbeta\nfeature\ngamma')" "$(bl_remote_names "$JSON")"
+for rb in 2022 beta feature gamma; do
+    expect_eq "list JSON remote commit for $rb matches the upstream ref" "$(upstream_tip "$rb")" "$(bl_remote_commit "$JSON" "$rb")"
+done
+expect_no_file '--branch-list creates no branch repository' "$BR"
+expect_no_file '--branch-list takes no branch-repository lock' "${BR}.lock"
+
+expect_ok 'plain --branch-list exits 0 in the empty state' run_l --branch-list
+for rb in 2022 beta feature gamma; do
+    expect_grep "plain --branch-list lists remote branch $rb" "$rb" "$OUT"
+done
+expect_grep_fixed 'plain --branch-list names the branch repository path' "$BR" "$OUT"
+expect_grep_fixed 'plain --branch-list names the source repository URL' "$UP" "$OUT"
+expect_grep 'plain --branch-list shows the empty local state' '(none)' "$OUT"
+expect_no_file '--branch-list (plain) creates no branch repository' "$BR"
+expect_no_file '--branch-list (plain) takes no branch-repository lock' "${BR}.lock"
+
+# --- local + remote sorted, JSON + text, read-only -------------------------
+new_case list-mixed
+expect_ok 'fixture: create local zeta' run_l --create-branch zeta --from 2022
+expect_ok 'fixture: create local alpha from remote beta' run_l --create-branch alpha --from beta
+expect_ok 'fixture: create local feat/x' run_l --create-branch feat/x --from 2022
+add_local_commit zeta zeta.txt 'zeta content' 'zeta local commit'
+zeta_tip=$(branch_tip zeta)
+alpha_tip=$(branch_tip alpha)
+featx_tip=$(branch_tip feat/x)
+refs_before=$(branch_refs)
+LOCK_BEFORE=0
+[ -e "${BR}.lock" ] && LOCK_BEFORE=1
+
+JSON="$CASE/list.json"
+ERR="$CASE/list.err"
+run_l --json --branch-list >"$JSON" 2>"$ERR"
+expect_eq '--json --branch-list (either order) exits 0' 0 "$?"
+expect_bl_valid 'mixed list JSON is valid and matches the schema' "$JSON"
+expect_eq 'mixed list JSON repo_url' "$UP" "$(bl_get field "$JSON" repo_url)"
+expect_eq 'mixed list JSON branch_repo' "$BR" "$(bl_get field "$JSON" branch_repo)"
+expect_eq 'mixed list JSON branch_repo_exists is true' true "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'mixed list JSON local names are sorted' "$(printf 'alpha\nfeat/x\nzeta')" "$(bl_local_names "$JSON")"
+expect_eq 'mixed list JSON remote names are sorted' "$(printf '2022\nbeta\nfeature\ngamma')" "$(bl_remote_names "$JSON")"
+expect_eq 'mixed list JSON local zeta commit' "$zeta_tip" "$(bl_local_commit "$JSON" zeta)"
+expect_eq 'mixed list JSON local alpha commit' "$alpha_tip" "$(bl_local_commit "$JSON" alpha)"
+expect_eq 'mixed list JSON local feat/x commit' "$featx_tip" "$(bl_local_commit "$JSON" feat/x)"
+expect_eq 'mixed list JSON local short is the first 8 commit chars' "${zeta_tip:0:8}" "$(bl_local_short "$JSON" zeta)"
+expect_eq 'mixed list JSON local subject is the branch tip subject' 'zeta local commit' "$(bl_local_subject "$JSON" zeta)"
+expect_eq 'mixed list JSON local alpha is based on beta work' 'beta work' "$(bl_local_subject "$JSON" alpha)"
+expect_eq 'mixed list JSON local feat/x subject' 'base commit on 2022' "$(bl_local_subject "$JSON" feat/x)"
+expect_eq 'mixed list JSON remote_error is empty' "" "$(bl_get field "$JSON" remote_error)"
+for rb in 2022 beta feature gamma; do
+    expect_eq "mixed list JSON remote commit for $rb matches the upstream ref" "$(upstream_tip "$rb")" "$(bl_remote_commit "$JSON" "$rb")"
+done
+expect_eq '--branch-list --json does not modify branch-repo refs' "$refs_before" "$(branch_refs)"
+LOCK_AFTER=0
+[ -e "${BR}.lock" ] && LOCK_AFTER=1
+expect_eq '--branch-list --json creates no branch-repository lock' "$LOCK_BEFORE" "$LOCK_AFTER"
+expect_eq '--branch-list --json leaves the state dir untouched' "" "$(ls -A "$ST" 2>/dev/null)"
+expect_eq '--branch-list --json leaves the clones dir untouched' "" "$(ls -A "$CL" 2>/dev/null)"
+
+expect_ok 'plain --branch-list exits 0 with local + remote branches' run_l --branch-list
+for name in alpha feat/x zeta 2022 beta feature gamma; do
+    expect_grep "plain --branch-list includes $name" "$name" "$OUT"
+done
+expect_grep_fixed 'plain --branch-list includes the local branch repo path' "$BR" "$OUT"
+if grep -qF -e 'alpha' -e 'zeta' "$OUT" && grep -qF 'zeta local commit' "$OUT"; then
+    pass 'plain --branch-list shows local branch subjects'
+else
+    fail 'plain --branch-list shows local branch subjects'
+fi
+expect_eq 'plain --branch-list does not modify branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'plain --branch-list leaves the state dir untouched' "" "$(ls -A "$ST" 2>/dev/null)"
+expect_eq 'plain --branch-list leaves the clones dir untouched' "" "$(ls -A "$CL" 2>/dev/null)"
+
+# --- remote error handling --------------------------------------------------
+new_case list-remote-error
+MISSING_REMOTE="$CASE/does-not-exist"
+REPO_URL="$MISSING_REMOTE"
+JSON="$CASE/remote-error.json"
+ERR="$CASE/remote-error.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq '--branch-list --json exits 0 when the remote is unreachable' 0 "$?"
+expect_bl_valid 'remote-error list JSON is valid and matches the schema' "$JSON"
+expect_eq 'remote-error list JSON repo_url is the requested URL' "$MISSING_REMOTE" "$(bl_get field "$JSON" repo_url)"
+expect_eq 'remote-error list JSON branch_repo_exists is false' false "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'remote-error list JSON local is []' "" "$(bl_local "$JSON")"
+expect_eq 'remote-error list JSON remote is []' "" "$(bl_remote "$JSON")"
+if [ -n "$(bl_get field "$JSON" remote_error)" ]; then
+    pass 'remote-error list JSON has a non-empty remote_error'
+else
+    fail 'remote-error list JSON has a non-empty remote_error'
+fi
+expect_no_file 'remote-error --branch-list creates no branch repository' "$BR"
+expect_eq 'remote-error --branch-list leaves the state dir untouched' "" "$(ls -A "$ST" 2>/dev/null)"
+
+# plain text mode warns on stderr and marks the remote list unavailable
+run_l --branch-list >"$OUT" 2>"$CASE/remote-error-text.err"
+expect_eq 'plain --branch-list exits 0 when the remote is unreachable' 0 "$?"
+expect_grep_i 'plain remote-error list prints a warning on stderr' 'warning' "$CASE/remote-error-text.err"
+expect_grep 'plain remote-error list marks the remote unavailable' 'unavailable' "$OUT"
+expect_grep 'plain remote-error list shows the empty local state' '(none)' "$OUT"
+expect_no_file 'plain remote-error --branch-list creates no branch repository' "$BR"
+
+# A non-git path as the repo URL is also an unreadable remote.
+printf 'this is not a git repository\n' >"$CASE/not-a-repo"
+REPO_URL="$CASE/not-a-repo"
+JSON="$CASE/invalid-url.json"
+ERR="$CASE/invalid-url.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq '--branch-list --json exits 0 for a non-git repo URL' 0 "$?"
+expect_bl_valid 'non-git-URL list JSON is valid and matches the schema' "$JSON"
+expect_eq 'non-git-URL list JSON remote is []' "" "$(bl_remote "$JSON")"
+if [ -n "$(bl_get field "$JSON" remote_error)" ]; then
+    pass 'non-git-URL list JSON has a non-empty remote_error'
+else
+    fail 'non-git-URL list JSON has a non-empty remote_error'
+fi
+
+# Local branches are still listed when the remote is unreachable.
+REPO_URL=""
+expect_ok 'fixture: create local loc before the remote goes away' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'local content' 'loc local commit'
+loc_tip=$(branch_tip loc)
+refs_before=$(branch_refs)
+REPO_URL="$MISSING_REMOTE"
+JSON="$CASE/with-local.json"
+ERR="$CASE/with-local.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq '--branch-list --json exits 0 with local branches + unreachable remote' 0 "$?"
+expect_bl_valid 'local + remote-error list JSON is valid and matches the schema' "$JSON"
+expect_eq 'remote-error list JSON branch_repo_exists is true with local branches' true "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'remote-error list still lists local branches' 'loc' "$(bl_local_names "$JSON")"
+expect_eq 'remote-error list local commit' "$loc_tip" "$(bl_local_commit "$JSON" loc)"
+expect_eq 'remote-error list JSON remote is []' "" "$(bl_remote "$JSON")"
+if [ -n "$(bl_get field "$JSON" remote_error)" ]; then
+    pass 'remote-error list JSON remote_error is non-empty with local branches'
+else
+    fail 'remote-error list JSON remote_error is non-empty with local branches'
+fi
+expect_eq 'remote-error list does not modify branch-repo refs' "$refs_before" "$(branch_refs)"
+
+REPO_URL="$MISSING_REMOTE"
+run_l --branch-list >"$OUT" 2>"$CASE/with-local-text.err"
+expect_eq 'plain --branch-list exits 0 with local branches + unreachable remote' 0 "$?"
+expect_grep 'plain --branch-list still lists local loc with unreachable remote' 'loc' "$OUT"
+expect_grep 'plain --branch-list marks the remote unavailable' 'unavailable' "$OUT"
+expect_grep_i 'plain --branch-list warns about the remote failure' 'warning' "$CASE/with-local-text.err"
+
+# --- --json validation ------------------------------------------------------
+new_case json-validation
+expect_rc '--json without a JSON-capable mode is rejected' 2 run_l --json
+expect_grep_fixed '--json rejection names --branch-list' '--branch-list' "$OUT"
+expect_grep '--json rejection names the other allowed modes' 'space-plan' "$OUT"
+expect_no_file 'rejected --json creates no branch repository' "$BR"
+
+expect_rc '--json with --create-branch is rejected' 2 run_l --json --create-branch jv --from 2022
+expect_no_file 'rejected --json --create-branch creates no branch repository' "$BR"
+
+expect_rc '--json with --merge-into is rejected' 2 run_l --json --merge-into t --merge 2022
+expect_no_file 'rejected --json --merge-into creates no branch repository' "$BR"
+
+# ===========================================================================
+# 3. --create-branch
+# ===========================================================================
+printf '\n--- --create-branch ---\n'
+
+new_case create-basic
+up_before=$(upstream_refs)
+
+# default base = M2TW_BRANCH (launcher default 2022)
+run_l --create-branch def2022 >"$OUT" 2>&1
+expect_eq '--create-branch with the default base exits 0' 0 "$?"
+def2022_tip=$(branch_tip def2022)
+expect_eq 'default base (2022) creates the branch at the remote 2022 tip' "$(upstream_tip 2022)" "$def2022_tip"
+expect_grep 'create output names the new branch' 'def2022' "$OUT"
+expect_grep 'create output names the base branch' '2022' "$OUT"
+expect_grep 'create output shows the base kind (remote)' 'base: remote' "$OUT"
+expect_grep 'create output shows the tip commit' "${def2022_tip:0:8}" "$OUT"
+expect_grep 'create output says the branch is local-only' 'local' "$OUT"
+expect_eq 'create made the branch repo a bare repository' true "$(git -C "$BR" rev-parse --is-bare-repository 2>/dev/null)"
+expect_eq 'branch repo origin points at M2TW_REPO_URL' "$UP" "$(git -C "$BR" remote get-url origin 2>/dev/null)"
+expect_eq 'create fetched the remote base into refs/remotes/origin/2022' "$(upstream_tip 2022)" "$(git -C "$BR" rev-parse --verify --quiet 'refs/remotes/origin/2022^{commit}' 2>/dev/null || true)"
+
+# no upstream tracking, so a later git push cannot target a remote branch
+expect_eq 'created branch has no branch.<name>.remote tracking config' "" "$(git -C "$BR" config --get branch.def2022.remote 2>/dev/null || true)"
+expect_eq 'created branch has no branch.<name>.merge tracking config' "" "$(git -C "$BR" config --get branch.def2022.merge 2>/dev/null || true)"
+if git -C "$BR" rev-parse --abbrev-ref 'def2022@{upstream}' >/dev/null 2>&1; then
+    fail 'created branch has no upstream (def2022@{upstream} resolved)'
+else
+    pass 'created branch has no upstream (def2022@{upstream} does not resolve)'
+fi
+expect_eq 'origin refs are unchanged by --create-branch' "$up_before" "$(upstream_refs)"
+
+# explicit remote base
+expect_ok '--create-branch --from gamma (remote base) exits 0' run_l --create-branch from-gamma --from gamma
+expect_eq '--from gamma creates the branch at the remote gamma tip' "$(upstream_tip gamma)" "$(branch_tip from-gamma)"
+expect_grep 'remote base output names gamma as the base' 'base: remote gamma' "$OUT"
+expect_eq 'explicit remote base fetched refs/remotes/origin/gamma' "$(upstream_tip gamma)" "$(git -C "$BR" rev-parse --verify --quiet 'refs/remotes/origin/gamma^{commit}' 2>/dev/null || true)"
+expect_eq 'explicit origin/NAME base has no tracking config' "" "$(git -C "$BR" config --get branch.from-gamma.remote 2>/dev/null || true)"
+
+# explicit origin/beta (forces remote; no local beta exists here)
+expect_ok '--create-branch --from origin/beta exits 0' run_l --create-branch from-origin-beta --from origin/beta
+expect_eq '--from origin/beta creates the branch at the remote beta tip' "$(upstream_tip beta)" "$(branch_tip from-origin-beta)"
+expect_grep 'origin/beta base output names remote beta' 'base: remote beta' "$OUT"
+
+# default base honours M2TW_BRANCH (a non-2022 remote branch)
+BASE_BRANCH=beta
+run_l --create-branch from-envbase >"$OUT" 2>&1
+expect_eq '--create-branch with M2TW_BRANCH=beta exits 0' 0 "$?"
+expect_eq 'default base follows M2TW_BRANCH (beta)' "$(upstream_tip beta)" "$(branch_tip from-envbase)"
+expect_grep 'M2TW_BRANCH base output names beta' 'base: remote beta' "$OUT"
+BASE_BRANCH=""
+
+# local base
+expect_ok 'fixture: create localbase from remote 2022' run_l --create-branch localbase --from 2022
+add_local_commit localbase local.txt 'local base content' 'local base commit'
+localbase_tip=$(branch_tip localbase)
+expect_ok '--create-branch --from <local branch> exits 0' run_l --create-branch child --from localbase
+expect_eq 'local base creates the branch at the local (not remote) tip' "$localbase_tip" "$(branch_tip child)"
+expect_grep 'local base output names localbase as the base' 'base: local localbase' "$OUT"
+expect_grep 'local base output shows the local tip' "${localbase_tip:0:8}" "$OUT"
+expect_eq 'local-based child inherits the local content' 'local base content' "$(git -C "$BR" show child:local.txt 2>/dev/null)"
+expect_eq 'local-based child has no tracking config' "" "$(git -C "$BR" config --get branch.child.remote 2>/dev/null || true)"
+
+# default base that resolves to a local branch (M2TW_BRANCH=localbase)
+BASE_BRANCH=localbase
+run_l --create-branch child-default-local >"$OUT" 2>&1
+expect_eq '--create-branch with M2TW_BRANCH=<local> exits 0' 0 "$?"
+expect_eq 'default base resolves a local branch first' "$localbase_tip" "$(branch_tip child-default-local)"
+expect_grep 'default local base output says local' 'base: local localbase' "$OUT"
+BASE_BRANCH=""
+
+# origin/NAME forces the remote branch even when a local branch has that name
+expect_rc '--from origin/localbase fails when the remote has no localbase' 4 run_l --create-branch from-origin-local --from origin/localbase
+if git -C "$BR" show-ref --verify refs/heads/from-origin-local >/dev/null 2>&1; then
+    fail 'missing remote base (origin/localbase) created no branch'
+else
+    pass 'missing remote base (origin/localbase) created no branch'
+fi
+
+# duplicate local name
+refs_before=$(branch_refs)
+expect_rc 'duplicate local branch name is refused' 2 run_l --create-branch def2022 --from 2022
+expect_grep 'duplicate local refusal explains that it already exists' 'already exists' "$OUT"
+expect_eq 'duplicate local refusal leaves the existing tip unchanged' "$def2022_tip" "$(branch_tip def2022)"
+expect_eq 'duplicate local refusal changes no refs' "$refs_before" "$(branch_refs)"
+
+# duplicate remote name (no local branch of that name)
+expect_rc 'duplicate remote branch name is refused' 2 run_l --create-branch beta --from 2022
+expect_grep 'duplicate remote refusal explains that it exists remotely' 'remote' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/beta >/dev/null 2>&1; then
+    fail 'duplicate remote refusal created no local beta branch'
+else
+    pass 'duplicate remote refusal created no local beta branch'
+fi
+
+# invalid names (all rejected by `git check-ref-format --branch`)
+for bad in 'bad..name' 'bad name' '-bad' 'bad~name' 'bad.lock' '.bad' 'bad/'; do
+    expect_rc "invalid branch name '$bad' is refused" 2 run_l --create-branch "$bad" --from 2022
+done
+expect_rc 'invalid base branch name is refused' 2 run_l --create-branch invalid-base --from 'bad..base'
+expect_rc '--create-branch without a name is refused' 2 run_l --create-branch
+expect_rc '--create-branch without --from value is refused' 2 run_l --create-branch missing-from --from
+
+# missing base (remote reachable)
+refs_before=$(branch_refs)
+expect_rc 'missing base branch is refused with exit 4' 4 run_l --create-branch nobase --from no-such-base
+expect_grep 'missing base reports that the branch was not found' 'not found' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/nobase >/dev/null 2>&1; then
+    fail 'missing base created no branch'
+else
+    pass 'missing base created no branch'
+fi
+expect_rc 'missing explicit origin/ base is refused with exit 4' 4 run_l --create-branch nobase2 --from origin/no-such-remote
+if git -C "$BR" show-ref --verify refs/heads/nobase2 >/dev/null 2>&1; then
+    fail 'missing origin/ base created no branch'
+else
+    pass 'missing origin/ base created no branch'
+fi
+expect_eq 'failed create attempts do not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'origin refs are still unchanged after all create tests' "$up_before" "$(upstream_refs)"
+
+# --- local-vs-remote precedence for --from (clone of upstream) --------------
+new_case create-precedence clone-upstream
+expect_ok 'fixture: create local topic from remote 2022' run_l --create-branch topic --from 2022
+add_local_commit topic topic-local.txt 'local topic content' 'local topic commit'
+local_topic=$(branch_tip topic)
+add_upstream_branch topic 2022 topic-remote.txt 'remote topic content' 'remote topic commit'
+remote_topic=$(upstream_tip topic)
+if [ "$local_topic" != "$remote_topic" ] && [ -n "$local_topic" ] && [ -n "$remote_topic" ]; then
+    pass 'fixture: local topic and remote topic have different tips'
+else
+    fail 'fixture: local topic and remote topic have different tips'
+fi
+up_after_add=$(upstream_refs)
+
+expect_ok '--from topic resolves the local branch first' run_l --create-branch child-local --from topic
+expect_eq 'local base wins over the same-named remote branch' "$local_topic" "$(branch_tip child-local)"
+expect_grep 'local-wins base output says local' 'base: local topic' "$OUT"
+expect_eq 'local-wins child gets the local content' 'local topic content' "$(git -C "$BR" show child-local:topic-local.txt 2>/dev/null)"
+
+expect_ok '--from origin/topic resolves the remote branch' run_l --create-branch child-origin --from origin/topic
+expect_eq 'origin/topic base forces the remote tip' "$remote_topic" "$(branch_tip child-origin)"
+expect_grep 'origin/ base output says remote' 'base: remote topic' "$OUT"
+expect_eq 'origin/ child gets the remote content' 'remote topic content' "$(git -C "$BR" show child-origin:topic-remote.txt 2>/dev/null)"
+expect_eq 'create from a local/remote base never writes to origin' "$up_after_add" "$(upstream_refs)"
+
+# --- remote unreachable during create (best-effort duplicate check) ---------
+new_case create-offline
+expect_ok 'fixture: create base for the offline create test' run_l --create-branch base --from 2022
+add_local_commit base base-local.txt 'base local content' 'base local commit'
+base_tip=$(branch_tip base)
+up_before=$(upstream_refs)
+MISSING_REMOTE="$CASE/no-such-remote"
+REPO_URL="$MISSING_REMOTE"
+
+run_l --create-branch offline --from base >"$OUT" 2>&1
+expect_eq 'create from a local base succeeds when the remote is unreachable' 0 "$?"
+expect_grep_i 'unreachable remote duplicate check only warns' 'warning' "$OUT"
+expect_grep_i 'offline create output mentions the remote check' 'remote' "$OUT"
+expect_eq 'offline-created branch has the local base tip' "$base_tip" "$(branch_tip offline)"
+expect_eq 'offline create does not write to origin' "$up_before" "$(upstream_refs)"
+
+expect_rc 'create from an unavailable remote base still fails with exit 4' 4 run_l --create-branch offremote --from 2022
+if git -C "$BR" show-ref --verify refs/heads/offremote >/dev/null 2>&1; then
+    fail 'unavailable remote base created no branch'
+else
+    pass 'unavailable remote base created no branch'
+fi
+expect_rc 'create from origin/NAME with an unreachable remote fails with exit 4' 4 run_l --create-branch offremote2 --from origin/2022
+expect_eq 'offline create failures do not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- M2TW_BRANCH_REPO default + custom paths --------------------------------
+new_case default-repo
+BRANCH_REPO_SET=0
+DEFAULT_BR="$CL/branch-repo"
+JSON="$CASE/default-list.json"
+ERR="$CASE/default-list.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'default branch-repo list exits 0' 0 "$?"
+expect_bl_valid 'default branch-repo list JSON is valid' "$JSON"
+expect_eq 'default branch_repo is $M2TW_CLONES_DIR/branch-repo' "$DEFAULT_BR" "$(bl_get field "$JSON" branch_repo)"
+expect_eq 'default branch_repo_exists is false before creation' false "$(bl_get field "$JSON" branch_repo_exists)"
+expect_no_file 'default --branch-list creates no branch repository' "$DEFAULT_BR"
+expect_eq 'default --branch-list leaves the clones dir untouched' "" "$(ls -A "$CL" 2>/dev/null)"
+
+expect_ok '--create-branch with the default branch-repo path exits 0' run_l --create-branch def --from 2022
+expect_dir 'default branch repository is created under M2TW_CLONES_DIR' "$DEFAULT_BR"
+expect_eq 'default branch repository is bare' true "$(git -C "$DEFAULT_BR" rev-parse --is-bare-repository 2>/dev/null)"
+expect_eq 'default branch repository holds the new branch at the remote tip' "$(upstream_tip 2022)" "$(git -C "$DEFAULT_BR" rev-parse --verify --quiet 'refs/heads/def^{commit}' 2>/dev/null || true)"
+expect_no_file 'default branch repo does not use the case branch-repo override path' "$BR"
+
+JSON="$CASE/default-list2.json"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'default branch-repo list (after create) exits 0' 0 "$?"
+expect_bl_valid 'default branch-repo list JSON (after create) is valid' "$JSON"
+expect_eq 'default branch_repo_exists is true after creation' true "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'default list includes the created local branch' 'def' "$(bl_local_names "$JSON")"
+
+new_case custom-repo
+BR="$CASE/custom/deeper/br-repo"
+JSON="$CASE/custom-list.json"
+ERR="$CASE/custom-list.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'custom branch-repo list exits 0 before creation' 0 "$?"
+expect_bl_valid 'custom branch-repo list JSON is valid' "$JSON"
+expect_eq 'custom branch_repo is reported verbatim' "$BR" "$(bl_get field "$JSON" branch_repo)"
+expect_eq 'custom branch_repo_exists is false before creation' false "$(bl_get field "$JSON" branch_repo_exists)"
+expect_no_file 'custom --branch-list creates no branch repository' "$BR"
+
+expect_ok '--create-branch writes to the custom M2TW_BRANCH_REPO' run_l --create-branch cust --from 2022
+expect_dir 'custom branch repository is created at M2TW_BRANCH_REPO' "$BR"
+expect_eq 'custom branch repository is bare' true "$(git -C "$BR" rev-parse --is-bare-repository 2>/dev/null)"
+expect_eq 'custom branch repo holds cust at the remote 2022 tip' "$(upstream_tip 2022)" "$(branch_tip cust)"
+expect_no_file 'custom M2TW_BRANCH_REPO does not create the default branch-repo path' "$CL/branch-repo"
+
+# create + merge work in the custom repo, still with no temp worktree leftover
+expect_ok 'fixture: custom create s1' run_l --create-branch s1 --from 2022
+expect_ok 'fixture: custom create target' run_l --create-branch target --from 2022
+add_local_commit s1 s1.txt 'custom s1 content'
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'merge in the custom branch repository exits 0' 0 "$?"
+expect_eq 'custom merge brings in the source content' 'custom s1 content' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+expect_no_file 'custom merge leaves no legacy .merge-worktree beside the custom repo' "${BR}.merge-worktree"
+expect_no_merge_temp 'custom merge leaves no .m2tw-merge.* temp worktree dirs beside the custom repo'
+expect_no_file 'custom merge still does not create the default branch-repo path' "$CL/branch-repo"
+
+JSON="$CASE/custom-list2.json"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'custom branch-repo list (after create + merge) exits 0' 0 "$?"
+expect_bl_valid 'custom branch-repo list JSON (after create + merge) is valid' "$JSON"
+expect_eq 'custom branch_repo_exists is true after creation' true "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'custom list local names are sorted' "$(printf 'cust\ns1\ntarget')" "$(bl_local_names "$JSON")"
+
+# ===========================================================================
+# 4. --merge-into / --merge
+# ===========================================================================
+printf '\n--- --merge-into / --merge ---\n'
+
+# --- clean multi-source merge, then further merges --------------------------
+new_case merge-multi
+expect_ok 'fixture: create target' run_l --create-branch target --from 2022
+expect_ok 'fixture: create s1' run_l --create-branch s1 --from 2022
+expect_ok 'fixture: create s2' run_l --create-branch s2 --from 2022
+expect_ok 'fixture: create other' run_l --create-branch other --from 2022
+# give the target its own commit so both source merges are real merge commits
+add_local_commit target target.txt 'target content' 'target commit'
+add_local_commit s1 s1.txt 'from s1'
+add_local_commit s2 s2.txt 'from s2'
+add_local_commit other other.txt 'from other'
+s1_tip=$(branch_tip s1)
+s2_tip=$(branch_tip s2)
+orig_tip=$(branch_tip target)
+up_before=$(upstream_refs)
+
+run_l --merge-into target --merge s1 --merge s2 >"$OUT" 2>&1
+expect_eq 'clean multi-source merge exits 0' 0 "$?"
+new_tip=$(branch_tip target)
+if [ "$new_tip" != "$orig_tip" ] && [ -n "$new_tip" ]; then
+    pass 'clean multi-source merge advanced the target tip'
+else
+    fail 'clean multi-source merge advanced the target tip'
+fi
+expect_eq 'target contains content from s1' 'from s1' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+expect_eq 'target contains content from s2' 'from s2' "$(git -C "$BR" show target:s2.txt 2>/dev/null)"
+expect_eq 'target still contains the base content' 'base content' "$(git -C "$BR" show target:base.txt 2>/dev/null)"
+expect_eq 'target keeps its own content' 'target content' "$(git -C "$BR" show target:target.txt 2>/dev/null)"
+expect_ancestor 's1 tip is an ancestor of target' "$s1_tip" target
+expect_ancestor 's2 tip is an ancestor of target' "$s2_tip" target
+git -C "$BR" log --format='%s' target >"$CASE/target-log.txt" 2>/dev/null
+expect_grep "merge commit message names s1 and the target" "Merge branch 's1' into target" "$CASE/target-log.txt"
+expect_grep "merge commit message names s2 and the target" "Merge branch 's2' into target" "$CASE/target-log.txt"
+expect_grep 'merge output lists the merged sources' 'merged: s1 s2' "$OUT"
+expect_grep 'merge output reports the new target tip' "new tip: ${new_tip:0:12}" "$OUT"
+expect_grep 'merge output says the branch is local-only' 'local only' "$OUT"
+expect_merge_clean 'clean multi-source merge'
+expect_eq 'multi-source merge does not write to origin' "$up_before" "$(upstream_refs)"
+expect_eq 'multi-source merge leaves other local branches unchanged' "$(branch_tip other)" "$(git -C "$BR" rev-parse --verify --quiet 'refs/heads/other^{commit}' 2>/dev/null || true)"
+
+# merging the same source again is an "already up to date" success
+before_tip=$(branch_tip target)
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'already-up-to-date merge exits 0' 0 "$?"
+expect_eq 'already-up-to-date merge leaves the target tip unchanged' "$before_tip" "$(branch_tip target)"
+expect_grep 'already-up-to-date output says so' 'already up to date' "$OUT"
+expect_merge_clean 'already-up-to-date merge'
+expect_eq 'already-up-to-date merge does not write to origin' "$up_before" "$(upstream_refs)"
+
+# a merged branch can be merged further (and can itself be a merge source)
+expect_ok 'fixture: create s3' run_l --create-branch s3 --from 2022
+add_local_commit s3 s3.txt 'from s3'
+before_tip=$(branch_tip target)
+run_l --merge-into target --merge s3 >"$OUT" 2>&1
+expect_eq 'merging another source into an already-merged target exits 0' 0 "$?"
+if [ "$(branch_tip target)" != "$before_tip" ]; then
+    pass 'further merge advanced the target tip again'
+else
+    fail 'further merge advanced the target tip again'
+fi
+expect_eq 'further merge brings in the s3 content' 'from s3' "$(git -C "$BR" show target:s3.txt 2>/dev/null)"
+expect_eq 'further merge keeps the earlier merge content' 'from s1' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+
+run_l --merge-into other --merge target >"$OUT" 2>&1
+expect_eq 'a merged local branch can be used as a merge source' 0 "$?"
+expect_eq 'the second target gets s1 content through the merged branch' 'from s1' "$(git -C "$BR" show other:s1.txt 2>/dev/null)"
+expect_eq 'the second target gets s2 content through the merged branch' 'from s2' "$(git -C "$BR" show other:s2.txt 2>/dev/null)"
+expect_eq 'the second target gets s3 content through the merged branch' 'from s3' "$(git -C "$BR" show other:s3.txt 2>/dev/null)"
+expect_eq 'the second target keeps its own content' 'from other' "$(git -C "$BR" show other:other.txt 2>/dev/null)"
+expect_merge_clean 'merge of a merged branch as source'
+expect_eq 'chained merges do not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- fast-forward allowed ----------------------------------------------------
+new_case merge-ff
+expect_ok 'fixture: create ff target' run_l --create-branch target --from 2022
+expect_ok 'fixture: create ff source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'ff content'
+s1_tip=$(branch_tip s1)
+orig_tip=$(branch_tip target)
+up_before=$(upstream_refs)
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'fast-forward merge exits 0' 0 "$?"
+expect_eq 'fast-forward merge moves the target to the source tip' "$s1_tip" "$(branch_tip target)"
+expect_eq 'fast-forward merge records no merge commit' 0 "$(git -C "$BR" rev-list --merges --count target 2>/dev/null || echo 0)"
+expect_eq 'fast-forward merge brings in the source content' 'ff content' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+if [ "$(branch_tip target)" != "$orig_tip" ]; then
+    pass 'fast-forward merge advanced the target tip'
+else
+    fail 'fast-forward merge advanced the target tip'
+fi
+expect_merge_clean 'fast-forward merge'
+expect_eq 'fast-forward merge does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- remote sources (local first, origin/ forces remote, fetched on demand) --
+new_case merge-remote
+expect_ok 'fixture: create remote-merge target' run_l --create-branch target --from 2022
+up_before=$(upstream_refs)
+run_l --merge-into target --merge gamma >"$OUT" 2>&1
+expect_eq 'merging a remote-only source by name exits 0' 0 "$?"
+expect_eq 'remote source merge fast-forwards the target to the remote gamma tip' "$(upstream_tip gamma)" "$(branch_tip target)"
+expect_eq 'remote source merge brings in gamma content' 'gamma content' "$(git -C "$BR" show target:gamma.txt 2>/dev/null)"
+expect_eq 'remote source merge fetched refs/remotes/origin/gamma' "$(upstream_tip gamma)" "$(git -C "$BR" rev-parse --verify --quiet 'refs/remotes/origin/gamma^{commit}' 2>/dev/null || true)"
+expect_merge_clean 'remote source merge'
+expect_eq 'remote source merge does not write to origin' "$up_before" "$(upstream_refs)"
+
+expect_ok 'fixture: create origin/ target' run_l --create-branch target2 --from 2022
+run_l --merge-into target2 --merge origin/beta >"$OUT" 2>&1
+expect_eq 'merging an explicit origin/NAME source exits 0' 0 "$?"
+expect_eq 'origin/beta merge fast-forwards the target to the remote beta tip' "$(upstream_tip beta)" "$(branch_tip target2)"
+expect_eq 'origin/beta merge brings in beta content' 'beta content' "$(git -C "$BR" show target2:beta.txt 2>/dev/null)"
+expect_merge_clean 'explicit origin/NAME source merge'
+expect_eq 'explicit origin/NAME merge does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- --merge origin/TARGET is allowed: merges remote TARGET into local TARGET -
+new_case merge-origin-target clone-upstream
+expect_ok 'fixture: create local foo' run_l --create-branch foo --from 2022
+add_local_commit foo local-foo.txt 'local foo content' 'local foo commit'
+local_foo_tip=$(branch_tip foo)
+add_upstream_branch foo 2022 remote-foo.txt 'remote foo content' 'remote foo commit'
+remote_foo_tip=$(upstream_tip foo)
+up_before=$(upstream_refs)
+if [ -n "$local_foo_tip" ] && [ -n "$remote_foo_tip" ] && [ "$local_foo_tip" != "$remote_foo_tip" ]; then
+    pass 'fixture: local foo and remote foo have diverged'
+else
+    fail 'fixture: local foo and remote foo have diverged'
+fi
+
+run_l --merge-into foo --merge origin/foo >"$OUT" 2>&1
+expect_eq 'merging origin/TARGET into local TARGET is allowed (exit 0)' 0 "$?"
+expect_eq 'origin/TARGET merge keeps the local target content' 'local foo content' "$(git -C "$BR" show foo:local-foo.txt 2>/dev/null)"
+expect_eq 'origin/TARGET merge brings in the remote target content' 'remote foo content' "$(git -C "$BR" show foo:remote-foo.txt 2>/dev/null)"
+expect_ancestor 'local pre-merge target tip is an ancestor of the merged target' "$local_foo_tip" foo
+expect_ancestor 'remote target tip is an ancestor of the merged target' "$remote_foo_tip" foo
+if [ "$(branch_tip foo)" != "$remote_foo_tip" ] && [ "$(branch_tip foo)" != "$local_foo_tip" ]; then
+    pass 'origin/TARGET merge creates a merge commit when local and remote TARGET diverged'
+else
+    fail 'origin/TARGET merge creates a merge commit when local and remote TARGET diverged'
+fi
+expect_grep_fixed 'origin/TARGET merge output reports the merge' "source 'foo': merged" "$OUT"
+expect_merge_clean 'origin/TARGET merge'
+expect_eq 'origin/TARGET merge does not write to origin' "$up_before" "$(upstream_refs)"
+expect_eq 'origin/TARGET merge leaves the remote target at its own tip' "$remote_foo_tip" "$(upstream_tip foo)"
+
+# plain --merge TARGET (the local branch into itself) is still refused
+foo_tip_before=$(branch_tip foo)
+expect_rc 'plain --merge TARGET (local self-merge) is still refused' 2 run_l --merge-into foo --merge foo
+expect_grep 'plain self-merge refusal says it is a self merge' 'itself' "$OUT"
+expect_eq 'plain self-merge refusal leaves the target tip unchanged' "$foo_tip_before" "$(branch_tip foo)"
+expect_merge_clean 'plain self-merge refusal'
+expect_eq 'plain self-merge refusal does not write to origin' "$up_before" "$(upstream_refs)"
+
+# fast-forward of origin/TARGET is allowed too
+expect_ok 'fixture: create local baz' run_l --create-branch baz --from 2022
+add_upstream_branch baz 2022 remote-baz.txt 'remote baz content' 'remote baz commit'
+remote_baz_tip=$(upstream_tip baz)
+up_before2=$(upstream_refs)
+run_l --merge-into baz --merge origin/baz >"$OUT" 2>&1
+expect_eq 'origin/TARGET merge fast-forwards when local TARGET has no local commits' 0 "$?"
+expect_eq 'origin/TARGET fast-forward moves the local target to the remote tip' "$remote_baz_tip" "$(branch_tip baz)"
+expect_eq 'origin/TARGET fast-forward brings in the remote content' 'remote baz content' "$(git -C "$BR" show baz:remote-baz.txt 2>/dev/null)"
+expect_merge_clean 'origin/TARGET fast-forward merge'
+expect_eq 'origin/TARGET fast-forward merge does not write to origin' "$up_before2" "$(upstream_refs)"
+expect_eq 'origin/TARGET fast-forward leaves the remote target at its own tip' "$remote_baz_tip" "$(upstream_tip baz)"
+
+# --- local-vs-remote precedence and origin/ forcing for merge sources -------
+new_case merge-precedence clone-upstream
+expect_ok 'fixture: create local topic for the merge precedence test' run_l --create-branch topic --from 2022
+add_local_commit topic topic-local.txt 'local topic content' 'local topic commit'
+local_topic=$(branch_tip topic)
+add_upstream_branch topic 2022 topic-remote.txt 'remote topic content' 'remote topic commit'
+remote_topic=$(upstream_tip topic)
+up_before=$(upstream_refs)
+expect_ok 'fixture: create merge-precedence target' run_l --create-branch target --from 2022
+expect_ok 'fixture: create merge-precedence target2' run_l --create-branch target2 --from 2022
+
+run_l --merge-into target --merge topic >"$OUT" 2>&1
+expect_eq 'merge --merge topic resolves the local branch first' 0 "$?"
+expect_eq 'local-first merge source uses the local tip' "$local_topic" "$(branch_tip target)"
+expect_eq 'local-first merge source brings in local content' 'local topic content' "$(git -C "$BR" show target:topic-local.txt 2>/dev/null)"
+if git -C "$BR" cat-file -e target:topic-remote.txt 2>/dev/null; then
+    fail 'local-first merge source did not merge the remote topic content'
+else
+    pass 'local-first merge source did not merge the remote topic content'
+fi
+
+run_l --merge-into target2 --merge origin/topic >"$OUT" 2>&1
+expect_eq 'merge --merge origin/topic forces the remote source' 0 "$?"
+expect_eq 'origin/ merge source uses the remote tip' "$remote_topic" "$(branch_tip target2)"
+expect_eq 'origin/ merge source brings in remote content' 'remote topic content' "$(git -C "$BR" show target2:topic-remote.txt 2>/dev/null)"
+if git -C "$BR" cat-file -e target2:topic-local.txt 2>/dev/null; then
+    fail 'origin/ merge source did not merge the local topic content'
+else
+    pass 'origin/ merge source did not merge the local topic content'
+fi
+expect_merge_clean 'merge source precedence'
+expect_eq 'merge source precedence does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- duplicate sources are merged once --------------------------------------
+new_case merge-duplicate
+expect_ok 'fixture: duplicate target' run_l --create-branch target --from 2022
+expect_ok 'fixture: duplicate source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'dup content'
+s1_tip=$(branch_tip s1)
+run_l --merge-into target --merge s1 --merge s1 >"$OUT" 2>&1
+expect_eq 'merge with a duplicate source exits 0' 0 "$?"
+expect_eq 'duplicate source is applied once (fast-forward to its tip)' "$s1_tip" "$(branch_tip target)"
+expect_eq 'duplicate-source merge brings in the content' 'dup content' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+expect_eq 'duplicate source produces a single merge entry' 0 "$(git -C "$BR" rev-list --merges --count target 2>/dev/null || echo 0)"
+expect_grep 'duplicate-source output reports one merged source' 'merged 1 source' "$OUT"
+expect_merge_clean 'duplicate-source merge'
+
+# --- conflict after an earlier clean source: atomic rollback ---------------
+new_case merge-conflict
+expect_ok 'fixture: conflict target' run_l --create-branch target --from 2022
+expect_ok 'fixture: conflict clean source' run_l --create-branch s_clean --from 2022
+expect_ok 'fixture: conflict conflicting source' run_l --create-branch s_conflict --from 2022
+expect_ok 'fixture: conflict single-target' run_l --create-branch target2 --from 2022
+# The targets touch base.txt, so a source that changes base.txt differently
+# conflicts, while s_clean (a new file) still merges cleanly before it.
+add_local_commit target base.txt 'target base change' 'target base commit'
+add_local_commit target2 base.txt 'target2 base change' 'target2 base commit'
+add_local_commit s_clean clean.txt 'clean content'
+add_local_commit s_conflict base.txt 'conflicting change'
+orig_tip=$(branch_tip target)
+orig_tree=$(branch_tree target)
+target2_tip=$(branch_tip target2)
+clean_tip=$(branch_tip s_clean)
+conflict_tip=$(branch_tip s_conflict)
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+
+run_l --merge-into target --merge s_clean --merge s_conflict >"$OUT" 2>&1
+expect_eq 'merge with a conflict exits 4' 4 "$?"
+expect_eq 'conflict leaves the target tip unchanged' "$orig_tip" "$(branch_tip target)"
+expect_eq 'conflict leaves the target tree unchanged' "$orig_tree" "$(branch_tree target)"
+if git -C "$BR" cat-file -e target:clean.txt 2>/dev/null; then
+    fail 'conflict rolls back the earlier clean source (clean.txt not in target)'
+else
+    pass 'conflict rolls back the earlier clean source (clean.txt not in target)'
+fi
+expect_eq 'conflict leaves the clean source tip unchanged' "$clean_tip" "$(branch_tip s_clean)"
+expect_eq 'conflict leaves the conflicting source tip unchanged' "$conflict_tip" "$(branch_tip s_conflict)"
+expect_eq 'conflict changes no refs in the branch repository' "$refs_before" "$(branch_refs)"
+expect_grep 'conflict output names the failed source' 's_conflict' "$OUT"
+expect_grep 'conflict output names the target' 'target' "$OUT"
+expect_grep_i 'conflict output says the target is unchanged' 'unchanged|nothing was changed|restored to' "$OUT"
+expect_grep 'conflict output shows the original target tip' "${orig_tip:0:12}" "$OUT"
+expect_merge_clean 'conflict rollback'
+expect_eq 'conflict does not write to origin' "$up_before" "$(upstream_refs)"
+
+# after the rollback the target is still usable for a clean merge
+run_l --merge-into target --merge s_clean >"$OUT" 2>&1
+expect_eq 'target can be merged cleanly after a rolled-back conflict' 0 "$?"
+expect_eq 'clean merge after rollback brings in the content' 'clean content' "$(git -C "$BR" show target:clean.txt 2>/dev/null)"
+expect_merge_clean 'clean merge after rollback'
+
+# a conflict on the first (and only) source is also atomic
+run_l --merge-into target2 --merge s_conflict >"$OUT" 2>&1
+expect_eq 'single conflicting source exits 4' 4 "$?"
+expect_eq 'single conflict leaves the target tip unchanged' "$target2_tip" "$(branch_tip target2)"
+expect_grep 'single conflict output names the failed source' 's_conflict' "$OUT"
+expect_merge_clean 'single conflict rollback'
+expect_eq 'single conflict does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- refusals ----------------------------------------------------------------
+new_case merge-refusals
+expect_ok 'fixture: refusal local t' run_l --create-branch t --from 2022
+expect_ok 'fixture: refusal source s1' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 's1 content'
+t_tip=$(branch_tip t)
+s1_tip=$(branch_tip s1)
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+
+expect_rc 'merge into a missing local target is refused' 2 run_l --merge-into nope --merge s1
+expect_grep_fixed 'missing-target refusal hints at --create-branch' '--create-branch' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/nope >/dev/null 2>&1; then
+    fail 'missing-target refusal creates no target branch'
+else
+    pass 'missing-target refusal creates no target branch'
+fi
+expect_merge_clean 'missing-target refusal'
+expect_eq 'missing-target refusal changes no refs' "$refs_before" "$(branch_refs)"
+
+expect_rc 'merge into a remote-only target is refused' 2 run_l --merge-into beta --merge s1
+expect_grep_fixed 'remote-only-target refusal hints at --create-branch' '--create-branch' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/beta >/dev/null 2>&1; then
+    fail 'remote-only-target refusal creates no local beta branch'
+else
+    pass 'remote-only-target refusal creates no local beta branch'
+fi
+expect_eq 'remote-only-target refusal leaves local branches unchanged' "$t_tip" "$(branch_tip t)"
+
+expect_rc 'merge with source == target is refused' 2 run_l --merge-into t --merge t
+expect_eq 'source == target refusal leaves the target tip unchanged' "$t_tip" "$(branch_tip t)"
+expect_eq 'source == target refusal leaves the source tip unchanged' "$s1_tip" "$(branch_tip s1)"
+expect_grep_i 'source == target output says it is a self merge' 'itself|same' "$OUT"
+expect_merge_clean 'source == target refusal'
+
+expect_rc '--merge-into without any --merge is refused' 2 run_l --merge-into t
+expect_rc '--merge without --merge-into is refused' 2 run_l --merge s1
+expect_rc '--merge without a value is refused' 2 run_l --merge-into t --merge
+expect_eq 'no-source refusals change no refs' "$refs_before" "$(branch_refs)"
+expect_eq 'no-source refusals leave the target tip unchanged' "$t_tip" "$(branch_tip t)"
+expect_merge_clean 'no-source refusals'
+
+expect_rc 'merge from a missing source is refused with exit 4' 4 run_l --merge-into t --merge no-such-source
+expect_grep 'missing-source failure says the branch was not found' 'not found' "$OUT"
+expect_eq 'missing-source failure leaves the target tip unchanged' "$t_tip" "$(branch_tip t)"
+expect_eq 'missing-source failure changes no refs' "$refs_before" "$(branch_refs)"
+expect_merge_clean 'missing-source failure'
+
+expect_rc 'merge from origin/NAME with a missing remote source fails with exit 4' 4 run_l --merge-into t --merge origin/no-such-remote
+expect_eq 'missing origin/ source leaves the target tip unchanged' "$t_tip" "$(branch_tip t)"
+expect_eq 'missing origin/ source changes no refs' "$refs_before" "$(branch_refs)"
+expect_eq 'refusals and failed sources do not write to origin' "$up_before" "$(upstream_refs)"
+
+# missing target / remote-only target in a completely fresh workspace
+new_case merge-missing-target
+up_before=$(upstream_refs)
+run_l --merge-into nope --merge 2022 >"$OUT" 2>&1
+expect_eq 'merge into a missing target in a fresh workspace exits 2' 2 "$?"
+expect_grep_fixed 'fresh missing-target refusal hints at --create-branch' '--create-branch' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/nope >/dev/null 2>&1; then
+    fail 'fresh missing-target refusal creates no target branch'
+else
+    pass 'fresh missing-target refusal creates no target branch'
+fi
+expect_eq 'fresh missing-target refusal does not write to origin' "$up_before" "$(upstream_refs)"
+run_l --merge-into beta --merge 2022 >"$OUT" 2>&1
+expect_eq 'merge into a remote-only target in a fresh workspace exits 2' 2 "$?"
+expect_grep_fixed 'fresh remote-only-target refusal hints at --create-branch' '--create-branch' "$OUT"
+if git -C "$BR" show-ref --verify refs/heads/beta >/dev/null 2>&1; then
+    fail 'fresh remote-only-target refusal creates no local target branch'
+else
+    pass 'fresh remote-only-target refusal creates no local target branch'
+fi
+expect_merge_clean 'fresh target refusals'
+expect_eq 'fresh target refusals do not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- a merge needs no remote -------------------------------------------------
+new_case merge-offline
+expect_ok 'fixture: offline target' run_l --create-branch target --from 2022
+expect_ok 'fixture: offline source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'offline merge content'
+s1_tip=$(branch_tip s1)
+up_before=$(upstream_refs)
+REPO_URL="$CASE/no-such-remote"
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'local-source merge succeeds with an unreachable remote' 0 "$?"
+expect_eq 'offline merge fast-forwards to the local source tip' "$s1_tip" "$(branch_tip target)"
+expect_eq 'offline merge brings in the content' 'offline merge content' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+expect_merge_clean 'offline merge'
+expect_eq 'offline merge does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- missing git identity is a clean failure ---------------------------------
+new_case merge-identity
+expect_ok 'fixture: identity target' run_l --create-branch target --from 2022
+expect_ok 'fixture: identity source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'identity content'
+orig_tip=$(branch_tip target)
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+EXTRA_ENV=(
+    GIT_AUTHOR_NAME=
+    GIT_AUTHOR_EMAIL=
+    GIT_COMMITTER_NAME=
+    GIT_COMMITTER_EMAIL=
+    GIT_CONFIG_NOSYSTEM=1
+    GIT_CONFIG_GLOBAL=/dev/null
+)
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'merge without a git identity exits 4' 4 "$?"
+EXTRA_ENV=()
+expect_eq 'missing-identity failure leaves the target tip unchanged' "$orig_tip" "$(branch_tip target)"
+expect_eq 'missing-identity failure changes no refs' "$refs_before" "$(branch_refs)"
+expect_grep_i 'missing-identity failure explains the missing identity' 'identity|user\.name|user\.email' "$OUT"
+expect_merge_clean 'missing-identity failure'
+expect_eq 'missing-identity failure does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- mutation lock: exit 75 when busy ---------------------------------------
+new_case merge-lock
+expect_ok 'fixture: lock target' run_l --create-branch target --from 2022
+expect_ok 'fixture: lock source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'lock content'
+orig_tip=$(branch_tip target)
+exec 8>"${BR}.lock"
+if flock -n 8; then
+    run_l --merge-into target --merge s1 >"$OUT" 2>&1
+    expect_eq 'merge exits 75 while the branch-repository lock is held' 75 "$?"
+    expect_grep_i 'busy-lock output explains the lock' 'lock|another local branch operation' "$OUT"
+    expect_eq 'busy-lock refusal leaves the target tip unchanged' "$orig_tip" "$(branch_tip target)"
+    expect_merge_clean 'busy-lock refusal'
+else
+    fail 'fixture: could not hold the branch-repository lock'
+fi
+exec 8>&-
+
+# --- create-branch also takes the mutation lock -----------------------------
+new_case create-lock
+expect_ok 'fixture: lock-test base branch' run_l --create-branch base --from 2022
+refs_before=$(branch_refs)
+exec 8>"${BR}.lock"
+if flock -n 8; then
+    run_l --create-branch locked-new --from base >"$OUT" 2>&1
+    expect_eq 'create-branch exits 75 while the branch-repository lock is held' 75 "$?"
+    expect_grep_i 'create-branch busy-lock output explains the lock' 'lock|another local branch operation' "$OUT"
+    if git -C "$BR" show-ref --verify refs/heads/locked-new >/dev/null 2>&1; then
+        fail 'busy-lock create-branch creates no new branch'
+    else
+        pass 'busy-lock create-branch creates no new branch'
+    fi
+    expect_eq 'busy-lock create-branch changes no refs' "$refs_before" "$(branch_refs)"
+else
+    fail 'fixture: could not hold the branch-repository lock for create-branch'
+fi
+exec 8>&-
+
+# --- merge refuses a target that is checked out in a user worktree ----------
+new_case merge-user-worktree
+expect_ok 'fixture: user-worktree target' run_l --create-branch target --from 2022
+expect_ok 'fixture: user-worktree source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'user worktree merge content'
+orig_tip=$(branch_tip target)
+s1_tip=$(branch_tip s1)
+up_before=$(upstream_refs)
+USER_WT="$CASE/user-worktree"
+if git -C "$BR" worktree add --quiet "$USER_WT" target >"$OUT" 2>&1 \
+        && [ "$(git -C "$USER_WT" rev-parse --abbrev-ref HEAD 2>/dev/null)" = target ]; then
+    pass 'fixture: user worktree on target created'
+else
+    fail 'fixture: user worktree on target created'
+fi
+
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'merge into a branch checked out in a user worktree is refused' 2 "$?"
+expect_grep 'user-worktree refusal explains the target is checked out elsewhere' 'checked out in another worktree' "$OUT"
+expect_grep_fixed 'user-worktree refusal names the user worktree path' "$USER_WT" "$OUT"
+expect_grep_fixed 'user-worktree refusal says the target was not changed' 'TARGET was not changed' "$OUT"
+expect_eq 'user-worktree refusal leaves the target tip unchanged' "$orig_tip" "$(branch_tip target)"
+expect_eq 'user-worktree refusal leaves the user worktree at the original commit' "$orig_tip" "$(git -C "$USER_WT" rev-parse HEAD 2>/dev/null)"
+expect_eq 'user-worktree refusal leaves the user worktree on the target branch' 'target' "$(git -C "$USER_WT" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+expect_eq 'user-worktree refusal leaves the user worktree clean' "" "$(git -C "$USER_WT" status --porcelain 2>/dev/null)"
+expect_eq 'user-worktree refusal leaves the source tip unchanged' "$s1_tip" "$(branch_tip s1)"
+git -C "$BR" worktree list --porcelain >"$CASE/worktrees.txt" 2>/dev/null
+expect_grep_fixed 'user-worktree refusal keeps the user worktree listed' "worktree $USER_WT" "$CASE/worktrees.txt"
+expect_eq 'user-worktree refusal does not add the tool merge worktree' 2 "$(grep -c '^worktree ' "$CASE/worktrees.txt" 2>/dev/null || true)"
+expect_no_file 'user-worktree refusal leaves no legacy .merge-worktree' "${BR}.merge-worktree"
+expect_no_merge_temp 'user-worktree refusal leaves no .m2tw-merge.* temp worktree dirs'
+expect_eq 'user-worktree refusal does not write to origin' "$up_before" "$(upstream_refs)"
+
+# after removing the user worktree the same merge succeeds
+if git -C "$BR" worktree remove "$USER_WT" >"$OUT" 2>&1 && [ ! -e "$USER_WT" ]; then
+    pass 'fixture: user worktree removed'
+else
+    fail 'fixture: user worktree removed'
+fi
+run_l --merge-into target --merge s1 >"$OUT" 2>&1
+expect_eq 'merge succeeds after the user worktree is removed' 0 "$?"
+expect_eq 'merge after user-worktree removal fast-forwards to the source tip' "$s1_tip" "$(branch_tip target)"
+expect_eq 'merge after user-worktree removal brings in the content' 'user worktree merge content' "$(git -C "$BR" show target:s1.txt 2>/dev/null)"
+expect_merge_clean 'merge after user-worktree removal'
+expect_eq 'merge after user-worktree removal does not write to origin' "$up_before" "$(upstream_refs)"
+
+# ===========================================================================
+# 4b. branch-repository edge cases
+# ===========================================================================
+printf '\n--- branch-repository edge cases ---\n'
+
+# --- an existing EMPTY M2TW_BRANCH_REPO dir: list is read-only, create inits --
+new_case empty-branch-repo-dir
+mkdir -p "$BR"
+JSON="$CASE/empty-list.json"
+ERR="$CASE/empty-list.err"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'existing empty branch-repo dir: --branch-list --json exits 0' 0 "$?"
+expect_bl_valid 'existing empty branch-repo dir: list JSON is valid' "$JSON"
+expect_eq 'existing empty branch-repo dir: branch_repo_exists is false' false "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'existing empty branch-repo dir: local is []' "" "$(bl_local "$JSON")"
+expect_eq 'existing empty branch-repo dir: branch_repo is the configured path' "$BR" "$(bl_get field "$JSON" branch_repo)"
+expect_eq 'existing empty branch-repo dir: remote list still works' "$(printf '2022\nbeta\nfeature\ngamma')" "$(bl_remote_names "$JSON")"
+expect_eq 'existing empty branch-repo dir: --branch-list leaves the dir empty' "" "$(ls -A "$BR" 2>/dev/null)"
+expect_ok 'existing empty branch-repo dir: --create-branch initializes the bare repo in place' run_l --create-branch x --from 2022
+expect_eq 'existing empty branch-repo dir: repo is now a valid bare repository' true "$(git -C "$BR" rev-parse --is-bare-repository 2>/dev/null)"
+expect_eq 'existing empty branch-repo dir: created branch is at the remote 2022 tip' "$(upstream_tip 2022)" "$(branch_tip x)"
+JSON="$CASE/init-list.json"
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+expect_eq 'existing empty branch-repo dir: list after init exits 0' 0 "$?"
+expect_bl_valid 'existing empty branch-repo dir: list after init JSON is valid' "$JSON"
+expect_eq 'existing empty branch-repo dir: branch_repo_exists is true after init' true "$(bl_get field "$JSON" branch_repo_exists)"
+expect_eq 'existing empty branch-repo dir: local list has the new branch' 'x' "$(bl_local_names "$JSON")"
+
+# --- an unreadable M2TW_BRANCH_REPO is a clear exit-4 error ------------------
+new_case unreadable-branch-repo
+expect_ok 'fixture: unreadable-branch-repo target' run_l --create-branch target --from 2022
+expect_ok 'fixture: unreadable-branch-repo source' run_l --create-branch s1 --from 2022
+add_local_commit s1 s1.txt 'unreadable merge content'
+refs_before=$(branch_refs)
+target_tip=$(branch_tip target)
+if [ "$(id -u)" -eq 0 ]; then
+    pass 'unreadable branch-repo checks skipped (running as root; chmod 000 is still readable)'
+else
+    ORIG_MODE=$(stat -c '%a' "$BR")
+    UNREADABLE_DIR="$BR"
+    chmod 000 "$BR"
+    expect_rc_log 'unreadable branch repo: --branch-list --json exits 4' 4 "$CASE/unreadable-list.log" run_l --branch-list --json
+    expect_grep 'unreadable branch repo: list error says not readable' 'not readable' "$CASE/unreadable-list.log"
+    expect_grep 'unreadable branch repo: list error says permission denied' 'permission denied' "$CASE/unreadable-list.log"
+    expect_no_grep 'unreadable branch repo: list error is not the non-bare message' 'not a bare git repository' "$CASE/unreadable-list.log"
+    expect_rc_log 'unreadable branch repo: --create-branch exits 4' 4 "$CASE/unreadable-create.log" run_l --create-branch newone --from 2022
+    expect_grep 'unreadable branch repo: create error says not readable' 'not readable' "$CASE/unreadable-create.log"
+    expect_grep 'unreadable branch repo: create error says permission denied' 'permission denied' "$CASE/unreadable-create.log"
+    expect_no_grep 'unreadable branch repo: create error is not the non-bare message' 'not a bare git repository' "$CASE/unreadable-create.log"
+    expect_rc_log 'unreadable branch repo: --merge-into exits 4' 4 "$CASE/unreadable-merge.log" run_l --merge-into target --merge s1
+    expect_grep 'unreadable branch repo: merge error says not readable' 'not readable' "$CASE/unreadable-merge.log"
+    expect_grep 'unreadable branch repo: merge error says permission denied' 'permission denied' "$CASE/unreadable-merge.log"
+    expect_no_grep 'unreadable branch repo: merge error is not the non-bare message' 'not a bare git repository' "$CASE/unreadable-merge.log"
+    chmod "$ORIG_MODE" "$BR"
+    UNREADABLE_DIR=""
+    if [ -r "$BR" ] && [ -x "$BR" ]; then
+        pass 'unreadable branch repo: permissions restored'
+    else
+        fail 'unreadable branch repo: permissions restored'
+    fi
+    expect_eq 'unreadable branch repo: refusals leave branch-repo refs unchanged' "$refs_before" "$(branch_refs)"
+    expect_eq 'unreadable branch repo: merge refusal leaves the target tip unchanged' "$target_tip" "$(branch_tip target)"
+    if git -C "$BR" show-ref --verify refs/heads/newone >/dev/null 2>&1; then
+        fail 'unreadable branch repo: create refusal creates no branch'
+    else
+        pass 'unreadable branch repo: create refusal creates no branch'
+    fi
+fi
+
+# --- ref-namespace collisions are name refusals (exit 2), not git failures --
+new_case create-hierarchy
+expect_ok 'fixture: hierarchy create foo/bar' run_l --create-branch foo/bar --from 2022
+expect_ok 'fixture: hierarchy create bb' run_l --create-branch bb --from 2022
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+for bad in foo foo/bar/baz bb/child; do
+    expect_rc "hierarchy collision '$bad' is refused with exit 2" 2 run_l --create-branch "$bad" --from 2022
+    expect_grep "hierarchy collision '$bad' explains the hierarchy" 'branch names form a hierarchy' "$OUT"
+    if git -C "$BR" show-ref --verify "refs/heads/$bad" >/dev/null 2>&1; then
+        fail "hierarchy collision '$bad' creates no new branch"
+    else
+        pass "hierarchy collision '$bad' creates no new branch"
+    fi
+done
+expect_eq 'hierarchy collisions change no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'hierarchy collisions do not write to origin' "$up_before" "$(upstream_refs)"
+
+# ===========================================================================
+# 5. Build integration (fake pipeline, no network / VM / real build)
+# ===========================================================================
+printf '\n--- local branch build integration ---\n'
+
+# --- local branch: build, mirror from the branch repo, --ref, origin-less --
+new_case build-local
+expect_ok 'fixture: create local loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'local branch content' 'local branch commit'
+loc_tip=$(branch_tip loc)
+up_before=$(upstream_refs)
+: >"$PIPE_RECORD"
+run_l --branch loc --no-wait >"$CASE/build.log" 2>&1
+rc=$?
+OUT="$CASE/build.log"
+expect_eq 'local branch build (fake pipeline) exits 0' 0 "$rc"
+expect_pipe_count 'local branch build runs the pipeline once' 1
+expect_pipe_pair 'local build passes --source <local mirror>' 1 --source "$CL/m2tw-loc"
+expect_pipe_pair 'local build passes --branch <local>' 1 --branch loc
+expect_pipe_pair 'local build passes --ref <local>' 1 --ref loc
+expect_eq 'local build mirror HEAD is the local branch tip' "$loc_tip" "$(git -C "$CL/m2tw-loc" rev-parse HEAD 2>/dev/null)"
+expect_eq 'local build mirror contains the local-only file' 'local branch content' "$(git -C "$CL/m2tw-loc" show HEAD:local.txt 2>/dev/null)"
+expect_eq 'local build mirror origin is M2TW_BRANCH_REPO' "$BR" "$(git -C "$CL/m2tw-loc" remote get-url origin 2>/dev/null)"
+expect_grep 'local build log names the local branch' 'loc' "$CASE/build.log"
+if git -C "$UP" show-ref --verify refs/heads/loc >/dev/null 2>&1; then
+    fail 'origin has no branch named loc (local-only build)'
+else
+    pass 'origin has no branch named loc (local-only build)'
+fi
+expect_eq 'local branch build does not write to origin' "$up_before" "$(upstream_refs)"
+expect_no_file 'local branch build leaves no .merge-worktree' "${BR}.merge-worktree"
+
+# --- local branch with a completely unreachable remote ----------------------
+new_case build-local-offline
+expect_ok 'fixture: create offline-built loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'offline local content'
+loc_tip=$(branch_tip loc)
+REPO_URL="$CASE/no-such-remote"
+: >"$PIPE_RECORD"
+run_l --branch loc --no-wait >"$CASE/build-offline.log" 2>&1
+rc=$?
+OUT="$CASE/build-offline.log"
+expect_eq 'local branch build succeeds with an unreachable remote' 0 "$rc"
+expect_pipe_count 'offline local build runs the pipeline once' 1
+expect_pipe_pair 'offline local build passes --source <local mirror>' 1 --source "$CL/m2tw-loc"
+expect_pipe_pair 'offline local build passes --ref <local>' 1 --ref loc
+expect_eq 'offline local build mirror HEAD is the local tip' "$loc_tip" "$(git -C "$CL/m2tw-loc" rev-parse HEAD 2>/dev/null)"
+expect_eq 'offline local build mirror brings the local content' 'offline local content' "$(git -C "$CL/m2tw-loc" show HEAD:local.txt 2>/dev/null)"
+
+# --- local --dry-run: prints --ref, does not run the pipeline ---------------
+new_case build-local-dryrun
+expect_ok 'fixture: create dry-run loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'dry-run local content'
+loc_tip=$(branch_tip loc)
+REPO_URL="$CASE/no-such-remote"
+: >"$PIPE_RECORD"
+run_l --branch loc --dry-run --no-wait >"$CASE/dryrun.log" 2>&1
+rc=$?
+OUT="$CASE/dryrun.log"
+expect_eq 'local branch --dry-run exits 0 with an unreachable remote' 0 "$rc"
+expect_grep_fixed 'local --dry-run prints the mirror source' "--source $CL/m2tw-loc" "$CASE/dryrun.log"
+expect_grep_fixed 'local --dry-run prints --branch loc' '--branch loc' "$CASE/dryrun.log"
+expect_grep_fixed 'local --dry-run prints --ref loc' '--ref loc' "$CASE/dryrun.log"
+expect_pipe_count 'local --dry-run does not run the pipeline' 0
+expect_eq 'local --dry-run mirror HEAD is the local tip' "$loc_tip" "$(git -C "$CL/m2tw-loc" rev-parse HEAD 2>/dev/null)"
+expect_no_file 'local --dry-run leaves no .merge-worktree' "${BR}.merge-worktree"
+
+# --- non-2022 remote branch also gets --ref --------------------------------
+new_case build-remote-ref
+: >"$PIPE_RECORD"
+run_l --branch feature --dry-run --no-wait >"$CASE/dryrun-remote.log" 2>&1
+rc=$?
+OUT="$CASE/dryrun-remote.log"
+expect_eq 'non-2022 remote branch --dry-run exits 0' 0 "$rc"
+expect_grep_fixed 'non-2022 remote --dry-run prints the feature mirror' "--source $CL/m2tw-feature" "$CASE/dryrun-remote.log"
+expect_grep_fixed 'non-2022 remote --dry-run prints --branch feature' '--branch feature' "$CASE/dryrun-remote.log"
+expect_grep_fixed 'non-2022 remote --dry-run prints --ref feature' '--ref feature' "$CASE/dryrun-remote.log"
+expect_pipe_count 'non-2022 remote --dry-run does not run the pipeline' 0
+
+: >"$PIPE_RECORD"
+up_before=$(upstream_refs)
+run_l --branch feature --no-wait >"$CASE/build-remote.log" 2>&1
+rc=$?
+OUT="$CASE/build-remote.log"
+expect_eq 'non-2022 remote branch build exits 0' 0 "$rc"
+expect_pipe_count 'non-2022 remote branch build runs the pipeline once' 1
+expect_pipe_pair 'non-2022 remote build passes --source <feature mirror>' 1 --source "$CL/m2tw-feature"
+expect_pipe_pair 'non-2022 remote build passes --branch feature' 1 --branch feature
+expect_pipe_pair 'non-2022 remote build passes --ref feature' 1 --ref feature
+expect_eq 'non-2022 remote build mirror HEAD is the remote feature tip' "$(upstream_tip feature)" "$(git -C "$CL/m2tw-feature" rev-parse HEAD 2>/dev/null)"
+expect_eq 'non-2022 remote branch build does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- local branch wins over a same-named remote branch when building --------
+new_case build-local-wins clone-upstream
+expect_ok 'fixture: create local topic to build' run_l --create-branch topic --from 2022
+add_local_commit topic local-topic.txt 'local topic build content' 'local topic commit'
+local_topic=$(branch_tip topic)
+add_upstream_branch topic 2022 remote-topic.txt 'remote topic build content' 'remote topic commit'
+remote_topic=$(upstream_tip topic)
+up_before=$(upstream_refs)
+: >"$PIPE_RECORD"
+run_l --branch topic --no-wait >"$CASE/build-wins.log" 2>&1
+rc=$?
+OUT="$CASE/build-wins.log"
+expect_eq 'local branch build with a same-named remote branch exits 0' 0 "$rc"
+expect_pipe_count 'local-wins build runs the pipeline once' 1
+expect_pipe_pair 'local-wins build passes the local mirror' 1 --source "$CL/m2tw-topic"
+expect_pipe_pair 'local-wins build passes --ref topic' 1 --ref topic
+expect_eq 'local-wins build mirror HEAD is the local tip, not the remote tip' "$local_topic" "$(git -C "$CL/m2tw-topic" rev-parse HEAD 2>/dev/null)"
+expect_eq 'local-wins build mirror contains the local content' 'local topic build content' "$(git -C "$CL/m2tw-topic" show HEAD:local-topic.txt 2>/dev/null)"
+if git -C "$CL/m2tw-topic" cat-file -e HEAD:remote-topic.txt 2>/dev/null; then
+    fail 'local-wins build mirror does not contain the remote-only content'
+else
+    pass 'local-wins build mirror does not contain the remote-only content'
+fi
+expect_eq 'local-wins build does not write to origin' "$up_before" "$(upstream_refs)"
+expect_eq 'local-wins build leaves the remote topic at its own tip' "$remote_topic" "$(upstream_tip topic)"
+
+# --- --branches accepts local branch names, mixed with remote branches ------
+new_case build-local-multi
+expect_ok 'fixture: create multi-build loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'multi local content'
+loc_tip=$(branch_tip loc)
+up_before=$(upstream_refs)
+: >"$PIPE_RECORD"
+run_l --branches "loc beta" --no-wait >"$CASE/build-multi.log" 2>&1
+rc=$?
+OUT="$CASE/build-multi.log"
+expect_eq '--branches with a local and a remote branch exits 0' 0 "$rc"
+expect_pipe_count '--branches builds both branches' 2
+expect_pipe_pair 'multi-build call 1 uses the local mirror for loc' 1 --source "$CL/m2tw-loc"
+expect_pipe_pair 'multi-build call 1 passes --branch loc' 1 --branch loc
+expect_pipe_pair 'multi-build call 1 passes --ref loc' 1 --ref loc
+expect_pipe_pair 'multi-build call 2 uses the remote mirror for beta' 2 --source "$CL/m2tw-beta"
+expect_pipe_pair 'multi-build call 2 passes --branch beta' 2 --branch beta
+expect_pipe_pair 'multi-build call 2 passes --ref beta' 2 --ref beta
+expect_eq 'multi-build local mirror HEAD is the local tip' "$loc_tip" "$(git -C "$CL/m2tw-loc" rev-parse HEAD 2>/dev/null)"
+expect_eq 'multi-build remote mirror HEAD is the remote beta tip' "$(upstream_tip beta)" "$(git -C "$CL/m2tw-beta" rev-parse HEAD 2>/dev/null)"
+expect_grep 'multi-build summary counts both branches built' 'built 2, up-to-date 0' "$CASE/build-multi.log"
+expect_eq 'multi-build does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- non-bare M2TW_BRANCH_REPO: local branches are ignored with a warning ----
+new_case non-bare-branch-repo
+git init -q "$BR" >"$OUT" 2>&1
+if [ -d "$BR/.git" ]; then
+    pass 'fixture: non-bare branch-repo directory'
+else
+    fail 'fixture: non-bare branch-repo directory'
+fi
+run_l --branch 2022 --status --no-wait >"$CASE/nonbare-status.log" 2>&1
+rc=$?
+OUT="$CASE/nonbare-status.log"
+expect_eq 'non-bare M2TW_BRANCH_REPO: remote --status still exits 0' 0 "$rc"
+expect_grep_fixed 'non-bare M2TW_BRANCH_REPO: --status warns local branches are ignored' 'local branches are ignored in this run' "$CASE/nonbare-status.log"
+expect_grep_fixed 'non-bare M2TW_BRANCH_REPO: --status warning names the setting' 'M2TW_BRANCH_REPO' "$CASE/nonbare-status.log"
+: >"$PIPE_RECORD"
+run_l --branch 2022 --no-wait >"$CASE/nonbare-build.log" 2>&1
+rc=$?
+OUT="$CASE/nonbare-build.log"
+expect_eq 'non-bare M2TW_BRANCH_REPO: remote build still exits 0' 0 "$rc"
+expect_grep_fixed 'non-bare M2TW_BRANCH_REPO: build warns local branches are ignored' 'local branches are ignored in this run' "$CASE/nonbare-build.log"
+expect_pipe_count 'non-bare M2TW_BRANCH_REPO: build still runs the pipeline once' 1
+expect_pipe_pair 'non-bare M2TW_BRANCH_REPO: build still passes --ref 2022' 1 --ref 2022
+
+# --- local --status needs no remote and no mirror ---------------------------
+new_case status-local
+expect_ok 'fixture: create status loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'status local content'
+loc_tip=$(branch_tip loc)
+REPO_URL="$CASE/no-such-remote"
+run_l --branch loc --status --no-wait >"$CASE/status.log" 2>&1
+rc=$?
+OUT="$CASE/status.log"
+expect_eq 'local branch --status exits 0 with an unreachable remote' 0 "$rc"
+expect_grep_fixed 'local --status prints the local-only status header' 'status for local branch loc (nothing was built; no GitHub lookup needed):' "$CASE/status.log"
+expect_no_grep 'local --status does not print the remote GitHub-check header' 'GitHub check for branch' "$CASE/status.log"
+expect_grep_fixed 'local --status reports the local tip' "${loc_tip:0:12}" "$CASE/status.log"
+expect_grep 'local --status names the branch' 'loc' "$CASE/status.log"
+expect_no_file 'local --status does not create a mirror' "$CL/m2tw-loc"
+expect_no_file 'local --status leaves no .merge-worktree' "${BR}.merge-worktree"
+
+# --- remote --status keeps the GitHub-check header ---------------------------
+new_case status-remote
+run_l --branch 2022 --status --no-wait >"$CASE/status-remote.log" 2>&1
+rc=$?
+OUT="$CASE/status-remote.log"
+expect_eq 'remote --status still exits 0' 0 "$rc"
+expect_grep_fixed 'remote --status keeps the GitHub check header' 'GitHub check for branch 2022' "$CASE/status-remote.log"
+expect_no_grep 'remote --status does not use the local-status header' 'status for local branch' "$CASE/status-remote.log"
+expect_no_file 'remote --status does not create a mirror' "$CL/m2tw-2022"
+
+# --- local --check-github: reachable origin OK, unreachable origin exit 4 ---
+new_case check-github-local
+expect_ok 'fixture: create check-github loc' run_l --create-branch loc --from 2022
+add_local_commit loc local.txt 'check local content'
+loc_tip=$(branch_tip loc)
+if git -C "$UP" show-ref --verify refs/heads/loc >/dev/null 2>&1; then
+    fail 'fixture: origin has no loc branch before --check-github'
+else
+    pass 'fixture: origin has no loc branch before --check-github'
+fi
+run_l --branch loc --check-github >"$CASE/check-ok.log" 2>&1
+rc=$?
+OUT="$CASE/check-ok.log"
+expect_eq 'local --check-github exits 0 when the origin is reachable' 0 "$rc"
+expect_grep_i 'local --check-github reports a local branch' 'local branch' "$CASE/check-ok.log"
+expect_grep_fixed 'local --check-github shows the local tip' "${loc_tip:0:8}" "$CASE/check-ok.log"
+expect_grep 'local --check-github reports success' 'GITHUB ACCESS OK' "$CASE/check-ok.log"
+expect_grep 'local --check-github confirms the remote is reachable' 'remote repository reachable' "$CASE/check-ok.log"
+expect_no_grep 'local --check-github does not look for a remote branch' 'NOT FOUND in ' "$CASE/check-ok.log"
+
+REPO_URL="$CASE/no-such-remote"
+run_l --branch loc --check-github >"$CASE/check-fail.log" 2>&1
+rc=$?
+OUT="$CASE/check-fail.log"
+expect_eq 'local --check-github exits 4 when the origin is unreachable' 4 "$rc"
+expect_grep 'local --check-github reports failure' 'GITHUB ACCESS FAILED' "$CASE/check-fail.log"
+expect_grep_i 'local --check-github still reports the local branch on failure' 'local branch' "$CASE/check-fail.log"
+expect_grep 'local --check-github reports the remote reachability failure' 'remote repository FAILED' "$CASE/check-fail.log"
+
+# ===========================================================================
+# 6. summary
+# ===========================================================================
+printf '\n--- summary ---\n'
+printf 'passed: %d, failed: %d\n' "$PASS" "$FAIL"
+if [ "$FAIL" -ne 0 ]; then
+    printf 'FAILED: %d check(s) failed\n' "$FAIL"
+    exit 1
+fi
+printf 'all branch tests passed\n'
+exit 0

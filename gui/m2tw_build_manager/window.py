@@ -1,21 +1,27 @@
-"""The M2TW Build Manager main window and its seven tabs.
+"""The M2TW Build Manager main window and its eight tabs.
 
 Tabs (fixed contract):
-  1. Build         branch checkboxes + remote refresh, config/target/force,
-                   Build / Dry run / Stop, streaming log
-  2. Storage       per-branch + overall retention, published-builds table,
+  1. Build         branch checkboxes + refresh (local branch repo via
+                   ``--branch-list --json``, ``git ls-remote`` fallback),
+                   config/target/force, Build / Dry run / Stop, streaming log
+  2. Branches      local branch repository info, editable ``M2TW_BRANCH_REPO``,
+                   "Refresh branches" (``--branch-list --json``), local/remote
+                   lists, create-local-branch form (``--create-branch``),
+                   auto-merge form (``--merge-into ... --merge ...``), log
+                   (v0.0027)
+  3. Storage       per-branch + overall retention, published-builds table,
                    cleanup (dry-run -> confirm -> run)
-  3. Games         detect game folders (Steam read-only), choose targets and
+  4. Games         detect game folders (Steam read-only), choose targets and
                    base-copy sources, install-after-build, install-now,
                    per-branch install folders (v0.0017)
-  4. Headless Tests  opt-in headless REX/M2EX game-load tests after a
+  5. Headless Tests  opt-in headless REX/M2EX game-load tests after a
                    successful build+install (games, tests and test options;
                    v0.0022)
-  5. Dependencies   present/missing/optional table with planned sizes,
+  6. Dependencies   present/missing/optional table with planned sizes,
                    install via the dependency manager (pkexec path)
-  6. About         tool version (VERSION-first, git describe fallback), paths,
+  7. About         tool version (VERSION-first, git describe fallback), paths,
                    runtime
-  7. GitHub        repository/branch, gh sign-in status, git credential helper,
+  8. GitHub        repository/branch, gh sign-in status, git credential helper,
                    repository access check and a purely in-window sign-in
                    (personal access token; optional browser device flow)
 
@@ -60,8 +66,8 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 from . import (__app_name__, __version__, config, deps, games, github,
                github_auth, paths, runner, space, storage, updates)
 
-TAB_TITLES = ('Build', 'Storage', 'Games', 'Headless Tests', 'Dependencies',
-              'About', 'GitHub')
+TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
+              'Dependencies', 'About', 'GitHub')
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
@@ -88,6 +94,16 @@ PROFILE_OPTIONS = (('host (what the build needs)', 'host'),
 MAX_RETENTION = 10
 #: Games tab: per-branch install folder table (v0.0017).
 BRANCH_TABLE_HEADERS = ('Branch', 'REX folder', 'M2EX folder')
+#: Branches tab: local branch table (v0.0027), mirrors ``--branch-list --json``.
+LOCAL_BRANCH_HEADERS = ('Name', 'Commit', 'Subject')
+#: Branches tab: read-only "local only" note text (v0.0027).
+LOCAL_ONLY_NOTE = 'Local only — nothing is pushed.'
+#: Build tab tooltip for a branch found in the local branch repository.
+LOCAL_BRANCH_TOOLTIP = (
+    'local branch (local branch repository) — built from its local tip; '
+    'wins over a same-named remote branch')
+#: Build tab tooltip for a branch that only exists on the remote.
+REMOTE_BRANCH_TOOLTIP = 'remote branch: fetched from the source repository'
 
 
 # ---------------------------------------------------------------------------
@@ -194,6 +210,39 @@ def _parse_json(text: str):
     return deps.extract_json(text)
 
 
+def _branch_entries(entries) -> list[dict]:
+    """Normalise a ``--branch-list --json`` ``local``/``remote`` list.
+
+    Accepts the documented object form (``name``/``commit``/``short``/
+    ``subject``) and bare name strings; entries without a name and duplicate
+    names are dropped and the result is sorted by branch name (v0.0027).
+    """
+    result: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries or ():
+        if isinstance(entry, dict):
+            name = str(entry.get('name') or '').strip()
+            commit = str(entry.get('commit') or '').strip()
+            short = str(entry.get('short') or '').strip()
+            subject = str(entry.get('subject') or '').strip()
+        elif isinstance(entry, str):
+            name, commit, short, subject = entry.strip(), '', '', ''
+        else:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        result.append({'name': name, 'commit': commit,
+                       'short': short or commit[:8], 'subject': subject})
+    result.sort(key=lambda item: item['name'])
+    return result
+
+
+def _branch_names(entries) -> list[str]:
+    """Sorted unique branch names from a ``--branch-list --json`` list."""
+    return [entry['name'] for entry in _branch_entries(entries)]
+
+
 def _pretty_json(payload) -> str:
     try:
         return json.dumps(payload, indent=2, sort_keys=True)
@@ -284,15 +333,16 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget(self)
         self.build_tab = BuildTab(self)
+        self.branches_tab = BranchesTab(self)
         self.storage_tab = StorageTab(self)
         self.games_tab = GamesTab(self)
         self.game_tests_tab = GameTestsTab(self)
         self.deps_tab = DependenciesTab(self)
         self.about_tab = AboutTab(self)
         self.github_tab = GitHubTab(self)
-        self.tab_widgets = (self.build_tab, self.storage_tab, self.games_tab,
-                            self.game_tests_tab, self.deps_tab, self.about_tab,
-                            self.github_tab)
+        self.tab_widgets = (self.build_tab, self.branches_tab, self.storage_tab,
+                            self.games_tab, self.game_tests_tab, self.deps_tab,
+                            self.about_tab, self.github_tab)
         for title, widget in zip(TAB_TITLES, self.tab_widgets):
             self.tabs.addTab(widget, title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
@@ -326,6 +376,7 @@ class MainWindow(QMainWindow):
         self._loading = True
         try:
             self.build_tab.load(self.cfg)
+            self.branches_tab.load(self.cfg)
             self.storage_tab.set_artifacts_root(self.artifacts_root)
             self.storage_tab.load(self.cfg)
             self.games_tab.load(self.cfg)
@@ -360,6 +411,9 @@ class MainWindow(QMainWindow):
             branches = config.split_branches(self.cfg.value('M2TW_BRANCHES'))
         state = {
             'M2TW_REPO_URL': self.build_tab.repo_value(),
+            # v0.0027: local branch repository; empty = launcher default
+            # ($M2TW_CLONES_DIR/branch-repo).  Passed to every child launcher.
+            'M2TW_BRANCH_REPO': self.branches_tab.branch_repo_value(),
             'M2TW_BRANCHES': ','.join(branches),
             'M2TW_CONFIG': self.build_tab.config_value(),
             'M2TW_TARGET': self.build_tab.target_value(),
@@ -794,6 +848,29 @@ class MainWindow(QMainWindow):
                     problems.append('Headless Tests timeout range is unexpected')
                 if 'installed' not in game_tests_tab.install_dirs_label.text().lower():
                     problems.append('Headless Tests install-target note is missing')
+        # v0.0027: the Branches tab must exist with its widgets and expose the
+        # local branch repository setting in the gathered state.
+        branches_tab = getattr(self, 'branches_tab', None)
+        if branches_tab is None:
+            problems.append('Branches tab is missing')
+        else:
+            if branches_tab not in self.tab_widgets:
+                problems.append('Branches tab is not in the tab list')
+            elif self.tab_widgets.index(branches_tab) != 1:
+                problems.append('Branches tab should immediately follow Build')
+            required_branch_widgets = (
+                'branch_repo_edit', 'refresh_button', 'local_table',
+                'remote_list', 'name_edit', 'base_combo', 'create_button',
+                'target_combo', 'source_list', 'merge_button', 'log',
+                'status_label', 'source_repo_label', 'branch_repo_label',
+                'note_label')
+            missing_branch_widgets = [name for name in required_branch_widgets
+                                      if not hasattr(branches_tab, name)]
+            if missing_branch_widgets:
+                problems.append('Branches tab widgets are missing: %s'
+                                % ', '.join(missing_branch_widgets))
+            if 'M2TW_BRANCH_REPO' not in state:
+                problems.append('M2TW_BRANCH_REPO is missing from managed state')
         # v0.0016: GitHub sign-in is in-window only (no terminal launch path).
         github_tab = getattr(self, 'github_tab', None)
         if github_tab is not None:
@@ -833,6 +910,10 @@ class BuildTab(QWidget):
         self._space_loaded_once = False
         self._space_dirty = False
         self._last_was_dry_run = False
+        # v0.0027: branch names known to exist in the local branch repository
+        # (from ``launcher --branch-list --json``); used for tooltips and to
+        # keep local branches visible when the git ls-remote fallback runs.
+        self._local_branches: set[str] = set()
         self._space_timer = QTimer(self)
         self._space_timer.setSingleShot(True)
         self._space_timer.setInterval(600)
@@ -984,6 +1065,7 @@ class BuildTab(QWidget):
             single = cfg.value('M2TW_BRANCH').strip()
             branches = [single] if single else ['2022']
         checked = set(branches)
+        self._local_branches = set()
         self._rebuild_branch_list(branches, checked)
         repo_url = cfg.value('M2TW_REPO_URL').strip() or paths.repo_url(cfg.values)
         self.repo_edit.blockSignals(True)
@@ -1033,7 +1115,14 @@ class BuildTab(QWidget):
     def _set_default_repo(self) -> None:
         self.repo_edit.setText(paths.repo_url({}))
 
-    def _rebuild_branch_list(self, names, checked) -> None:
+    def _rebuild_branch_list(self, names, checked, local_names=()) -> None:
+        """Rebuild the branch list; item text stays the exact branch name.
+
+        *local_names* (v0.0027) are branches found in the local branch
+        repository: they get :data:`LOCAL_BRANCH_TOOLTIP` so the user can tell
+        them apart from same-named remote branches.
+        """
+        local = set(local_names or ())
         previous = self._rebuilding
         self._rebuilding = True
         try:
@@ -1043,9 +1132,49 @@ class BuildTab(QWidget):
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked if name in checked else Qt.Unchecked)
                 item.setData(Qt.UserRole, name)
+                item.setToolTip(LOCAL_BRANCH_TOOLTIP if name in local
+                                else REMOTE_BRANCH_TOOLTIP)
                 self.branch_list.addItem(item)
         finally:
             self._rebuilding = previous
+
+    def add_branch_selection(self, name: str, checked: bool = True) -> bool:
+        """Add *name* to the branch list (v0.0027); return True when new.
+
+        Called by the Branches tab after a successful ``--create-branch`` so
+        the new local branch can be built immediately: the item is checked by
+        default and marked as a local branch.
+        """
+        name = str(name or '').strip()
+        if not name:
+            return False
+        self._local_branches.add(name)
+        previous = self._rebuilding
+        self._rebuilding = True
+        try:
+            for row in range(self.branch_list.count()):
+                item = self.branch_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) != name:
+                    continue
+                item.setToolTip(LOCAL_BRANCH_TOOLTIP)
+                if checked and item.checkState() != Qt.Checked:
+                    item.setCheckState(Qt.Checked)
+                    self.win.mark_dirty()
+                    self._schedule_space_refresh()
+                self.win.sync_games_branches()
+                return False
+            item = QListWidgetItem(name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+            item.setData(Qt.UserRole, name)
+            item.setToolTip(LOCAL_BRANCH_TOOLTIP)
+            self.branch_list.addItem(item)
+        finally:
+            self._rebuilding = previous
+        self.win.mark_dirty()
+        self._schedule_space_refresh()
+        self.win.sync_games_branches()
+        return True
 
     # -- slots ------------------------------------------------------------
     def _changed(self, *_args) -> None:
@@ -1184,12 +1313,105 @@ class BuildTab(QWidget):
         self.log.line(text)
 
     def refresh_remote(self) -> None:
+        """Refresh the buildable branches.
+
+        v0.0027: the launcher's ``--branch-list --json`` lists both the local
+        branch repository and the remote branches.  ``git ls-remote --heads``
+        is only a fallback (launcher missing or it does not support the
+        option), so an older launcher still works.
+        """
         url = self.repo_value() or paths.repo_url(self.win.cfg.values)
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is not None:
+            # The launcher sources M2TW_CONFIG_FILE after its own environment,
+            # so save the edited M2TW_REPO_URL / M2TW_BRANCH_REPO before the
+            # --branch-list call for it to see the same values we pass.
+            if not self.win.save_settings(quiet=True):
+                self.remote_status.setText(
+                    'refresh failed — could not save the settings file')
+                return
+        self.refresh_button.setEnabled(False)
+        if argv is not None:
+            args = list(argv) + ['--branch-list', '--json']
+            self.remote_status.setText('querying local + remote branches ...')
+            self.log_line('[gui] %s' % runner.describe_argv(args))
+            self.win.start_capture(args, self.win.launch_env(),
+                                   self._on_branch_list_result, timeout=90.0)
+            return
+        self.log_line('[gui] build launcher not available yet: %s; listing '
+                      'remote branches with git ls-remote only.' % launcher)
+        self._refresh_remote_via_git(url)
+
+    def _refresh_remote_via_git(self, url: str) -> None:
         self.refresh_button.setEnabled(False)
         self.remote_status.setText('querying remote ...')
         self.log_line('[gui] git ls-remote --heads %s' % url)
         self.win.start_capture(['git', 'ls-remote', '--heads', url],
                                {}, self._on_remote_result, timeout=90.0)
+
+    def _on_branch_list_result(self, result: runner.CommandResult) -> None:
+        """Handle ``launcher --branch-list --json`` for the Build tab."""
+        if result.ok:
+            payload, _error = _parse_json(result.stdout)
+            if isinstance(payload, dict) and ('local' in payload
+                                              or 'remote' in payload):
+                if result.stderr.strip():
+                    for line in result.stderr.strip().splitlines():
+                        self.log_line('[gui] launcher warning: ' + line)
+                self._apply_branch_list(payload)
+                return
+            self.log_line('[gui] launcher --branch-list --json returned no '
+                          'usable JSON; falling back to git ls-remote --heads.')
+        else:
+            self.log_line('[gui] launcher --branch-list failed (%s); falling '
+                          'back to git ls-remote --heads.' % result.describe())
+            tail = result.tail(lines=3)
+            if tail:
+                for line in tail.splitlines():
+                    self.log_line('  ' + line)
+        url = self.repo_value() or paths.repo_url(self.win.cfg.values)
+        self._refresh_remote_via_git(url)
+
+    def _apply_branch_list(self, payload: dict) -> None:
+        """Populate the Build tab from a ``--branch-list --json`` payload."""
+        local_names = _branch_names(payload.get('local'))
+        remote_names = _branch_names(payload.get('remote'))
+        remote_error = str(payload.get('remote_error') or '').strip()
+        # The launcher's local inventory is authoritative: replace it (known
+        # local names only survive the git ls-remote fallback).
+        self._local_branches = set(local_names)
+        checked = set(self.selected_branches())
+        merged = sorted(set(local_names) | set(remote_names))
+        for extra in sorted(self._local_branches | checked):
+            if extra not in merged:
+                merged.append(extra)
+        if not merged:
+            self.refresh_button.setEnabled(True)
+            self.remote_status.setText(
+                'remote unavailable — %s' % remote_error if remote_error
+                else 'no branches found (local or remote)')
+            self.log_line('[gui] no branches found in the local branch '
+                          'repository or on the remote%s'
+                          % ((' (remote error: %s)' % remote_error)
+                             if remote_error else ''))
+            return
+        default_checked = checked or set(local_names[:1] or remote_names[:1])
+        self._rebuild_branch_list(merged, default_checked,
+                                  local_names=self._local_branches)
+        self.win.sync_games_branches()
+        self.refresh_button.setEnabled(True)
+        status = ('%d local, %d remote; %d checked'
+                  % (len(local_names), len(remote_names),
+                     len(self.selected_branches())))
+        if remote_error:
+            status = 'remote unavailable (%s) — %s' % (remote_error, status)
+            self.log_line('[gui] remote branches unavailable: %s' % remote_error)
+        self.remote_status.setText(status)
+        self.remote_status.setToolTip(remote_error)
+        self.log_line('[gui] branches: local [%s]; remote [%s]'
+                      % (', '.join(sorted(local_names)) or 'none',
+                         ', '.join(sorted(remote_names)) or 'none'))
 
     def _on_remote_result(self, result: runner.CommandResult) -> None:
         self.refresh_button.setEnabled(True)
@@ -1211,20 +1433,22 @@ class BuildTab(QWidget):
                 name = ref[len('refs/heads/'):]
                 if name and name not in names:
                     names.append(name)
-        if not names:
+        checked = set(self.selected_branches())
+        merged = sorted(names)
+        for extra in sorted(self._local_branches | checked):
+            if extra not in merged:
+                merged.append(extra)
+        if not merged:
             self.remote_status.setText('remote returned no branches')
             self.log_line('[gui] no refs/heads/* found in git ls-remote output')
             return
-        checked = set(self.selected_branches())
-        merged = sorted(names)
-        for extra in checked:
-            if extra not in merged:
-                merged.append(extra)
-        self._rebuild_branch_list(merged, checked or set(names[:1]))
+        self._rebuild_branch_list(merged, checked or set(names[:1]),
+                                  local_names=self._local_branches)
         self.win.sync_games_branches()
         self.remote_status.setText('%d branch(es) on remote; %d checked'
                                    % (len(names), len(self.selected_branches())))
-        self.log_line('[gui] remote branches: %s' % ', '.join(names))
+        self.log_line('[gui] remote branches: %s'
+                      % (', '.join(names) or 'none'))
 
     def stop_build(self) -> None:
         if self._runner is not None and self._runner.is_running():
@@ -1382,7 +1606,720 @@ class BuildTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 2: Storage
+# Tab 2: Branches (v0.0027 — local branch create + auto-merge)
+# ---------------------------------------------------------------------------
+class BranchesTab(QWidget):
+    """Local branch repository info, create-local-branch and auto-merge forms.
+
+    Thin front-end only: every action runs ``launcher/m2tw-latest-build`` with
+    an argv list (never a shell), and no git branch operation is issued here.
+    The launcher owns the local branch repository; the GUI edits
+    ``M2TW_BRANCH_REPO`` and displays what ``--branch-list --json`` reports.
+    Construction is inert (no process is started until the user presses a
+    button), so the offscreen smoke/self-test can build the window safely.
+    """
+
+    def __init__(self, win: MainWindow):
+        super().__init__()
+        self.win = win
+        self._busy = False
+        self._busy_kind = ''
+        self._refresh_call = None
+        self._runner: runner.StreamingRunner | None = None
+        self._last_payload: dict | None = None
+        self._branch_repo_shown = ''
+        self._local: list[dict] = []
+        self._remote: list[dict] = []
+        self._remote_error = ''
+        self._syncing = False
+        self._pending_create = ''
+        self._pending_create_base = ''
+        self._pending_merge: dict | None = None
+        self._pending_refresh_note = ''
+        self._status_summary = ''
+
+        layout = QVBoxLayout(self)
+        splitter = QSplitter(Qt.Horizontal)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        left_content = QWidget()
+        content_layout = QVBoxLayout(left_content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+
+        info_box = QGroupBox('Local branch repository')
+        info_layout = QVBoxLayout(info_box)
+        self.source_repo_label = QLabel('Source repository: —')
+        self.source_repo_label.setWordWrap(True)
+        self.source_repo_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.branch_repo_label = QLabel('Branch repository: launcher default')
+        self.branch_repo_label.setWordWrap(True)
+        self.branch_repo_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.note_label = _label(LOCAL_ONLY_NOTE, wrap=True, bold=True)
+        self.note_label.setToolTip(
+            'Creating and merging local branches only touches the local branch '
+            'repository on this machine. Nothing is pushed, and no remote '
+            'branch, PR or release is modified.')
+        repo_row = QHBoxLayout()
+        repo_row.addWidget(_label('M2TW_BRANCH_REPO'))
+        self.branch_repo_edit = QLineEdit()
+        self.branch_repo_edit.setPlaceholderText(
+            'launcher default ($M2TW_CLONES_DIR/branch-repo)')
+        self.branch_repo_edit.setToolTip(
+            'M2TW_BRANCH_REPO: path of the tool-managed BARE git repository '
+            'that holds the local branches. Leave empty to use the launcher '
+            'default ($M2TW_CLONES_DIR/branch-repo).')
+        self.branch_repo_edit.textChanged.connect(self._branch_repo_changed)
+        repo_row.addWidget(self.branch_repo_edit, 1)
+        info_layout.addWidget(self.source_repo_label)
+        info_layout.addWidget(self.branch_repo_label)
+        info_layout.addWidget(self.note_label)
+        info_layout.addLayout(repo_row)
+        info_layout.addWidget(_muted(
+            'Leave M2TW_BRANCH_REPO empty to use the launcher default. The '
+            'remote source repository is only read (listed, fetched as a '
+            'base/source); local branches exist only on this machine.'))
+        content_layout.addWidget(info_box)
+
+        refresh_row = QHBoxLayout()
+        self.refresh_button = _button(
+            'Refresh branches', self.refresh_branches,
+            'launcher/m2tw-latest-build --branch-list --json')
+        self.refresh_button.setToolTip(
+            'List local branches (local branch repository) and remote branches: '
+            'launcher/m2tw-latest-build --branch-list --json')
+        refresh_row.addWidget(self.refresh_button)
+        refresh_row.addStretch(1)
+        content_layout.addLayout(refresh_row)
+        self.status_label = _muted(
+            'Branches not loaded yet — press "Refresh branches".')
+        self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status_label.setWordWrap(True)
+        content_layout.addWidget(self.status_label)
+
+        local_box = QGroupBox('Local branches (in the local branch repository)')
+        local_layout = QVBoxLayout(local_box)
+        self.local_table = _table(LOCAL_BRANCH_HEADERS, stretch_columns=(0, 2))
+        self.local_table.setMinimumHeight(110)
+        local_layout.addWidget(self.local_table, 1)
+        self.local_empty_label = _muted(
+            'No local branches yet — create one below (or press "Refresh branches").')
+        local_layout.addWidget(self.local_empty_label)
+        content_layout.addWidget(local_box, 1)
+
+        remote_box = QGroupBox('Remote branches (source repository, read-only)')
+        remote_layout = QVBoxLayout(remote_box)
+        self.remote_list = QListWidget()
+        self.remote_list.setMinimumHeight(90)
+        self.remote_list.setToolTip(
+            'Branches on the source repository (read-only). Remote branches '
+            'are only listed and fetched as a base/source; nothing is pushed.')
+        remote_layout.addWidget(self.remote_list, 1)
+        self.remote_status = _muted('')
+        self.remote_status.setWordWrap(True)
+        remote_layout.addWidget(self.remote_status)
+        content_layout.addWidget(remote_box, 1)
+
+        create_box = QGroupBox('Create local branch')
+        create_layout = QVBoxLayout(create_box)
+        create_form = QFormLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText('new-branch-name')
+        self.name_edit.setToolTip(
+            'Name of the new LOCAL branch (launcher --create-branch NAME)')
+        self.name_edit.returnPressed.connect(self.create_branch)
+        self.base_combo = _combo(
+            [], tooltip='Base commit for the new branch (launcher --from BASE)')
+        self.base_combo.setToolTip(
+            'Base branch (launcher --from BASE). Local entries are sent as '
+            'NAME; remote entries are sent as origin/NAME to force the remote '
+            'branch. Defaults to 2022, or the first checked build branch.')
+        create_form.addRow('New branch name', self.name_edit)
+        create_form.addRow('Base branch', self.base_combo)
+        create_layout.addLayout(create_form)
+        create_layout.addWidget(_muted(
+            'Creates a local branch only — nothing is pushed. The base '
+            'defaults to 2022, or the first checked branch on the Build tab '
+            'when 2022 is not available.'))
+        create_row = QHBoxLayout()
+        self.create_button = _button(
+            'Create local branch', self.create_branch,
+            'launcher/m2tw-latest-build --create-branch NAME --from BASE')
+        create_row.addWidget(self.create_button)
+        create_row.addStretch(1)
+        create_layout.addLayout(create_row)
+        content_layout.addWidget(create_box)
+
+        merge_box = QGroupBox('Merge into local branch (auto-merge only)')
+        merge_layout = QVBoxLayout(merge_box)
+        merge_form = QFormLayout()
+        self.target_combo = _combo(
+            [], tooltip='Target: an existing LOCAL branch (launcher --merge-into TARGET)')
+        self.target_combo.setToolTip(
+            'Target of the merge: only existing local branches are listed '
+            '(launcher --merge-into TARGET).')
+        self.target_combo.currentIndexChanged.connect(self._target_changed)
+        merge_form.addRow('Target local branch', self.target_combo)
+        merge_layout.addLayout(merge_form)
+        merge_layout.addWidget(_muted(
+            'Sources to merge into the target (local + remote branches; the '
+            'target itself is excluded):'))
+        self.source_list = QListWidget()
+        self.source_list.setMinimumHeight(95)
+        self.source_list.setToolTip(
+            'Source branches (launcher --merge SOURCE ...). Local entries are '
+            'merged by name; remote entries as origin/NAME. The target is '
+            'excluded.')
+        merge_layout.addWidget(self.source_list, 1)
+        self.merge_note = _muted(
+            'Auto-merge only: a conflict (or any other merge failure) cancels '
+            'the whole merge and leaves the target unchanged. All ticked '
+            'sources are merged together, or none are. Nothing is pushed.')
+        merge_layout.addWidget(self.merge_note)
+        merge_row = QHBoxLayout()
+        self.merge_button = _button(
+            'Merge into target', self.merge_branches,
+            'launcher/m2tw-latest-build --merge-into TARGET --merge SOURCE [...]')
+        merge_row.addWidget(self.merge_button)
+        merge_row.addStretch(1)
+        merge_layout.addLayout(merge_row)
+        content_layout.addWidget(merge_box)
+
+        # Keep wrapped labels readable: the scroll area gives way on short
+        # windows instead of squashing the boxes.
+        for box in (info_box, local_box, remote_box, create_box, merge_box):
+            box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setWidget(left_content)
+        left_layout.addWidget(left_scroll, 1)
+        left.setMinimumWidth(430)
+        splitter.addWidget(left)
+
+        log_box = QGroupBox('Branches log')
+        log_layout = QVBoxLayout(log_box)
+        self.log = LogPane()
+        log_layout.addWidget(self.log, 1)
+        log_buttons = QHBoxLayout()
+        log_buttons.addStretch(1)
+        log_buttons.addWidget(_button('Clear log', self.log.clear))
+        log_layout.addLayout(log_buttons)
+        splitter.addWidget(log_box)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([500, 600])
+        layout.addWidget(splitter)
+
+        self._update_action_buttons()
+
+    # -- state ------------------------------------------------------------
+    def load(self, cfg: config.EnvConfig) -> None:
+        """Load M2TW_BRANCH_REPO; never starts a process (inert)."""
+        self._syncing = True
+        try:
+            self.branch_repo_edit.setText(cfg.value('M2TW_BRANCH_REPO').strip())
+        finally:
+            self._syncing = False
+        self._last_payload = None
+        self._branch_repo_shown = ''
+        self._local = []
+        self._remote = []
+        self._remote_error = ''
+        self._pending_refresh_note = ''
+        self._status_summary = ''
+        self._reset_tables()
+        self._update_info_labels()
+        self._set_status('Branches not loaded yet — press "Refresh branches".')
+
+    def branch_repo_value(self) -> str:
+        return self.branch_repo_edit.text().strip()
+
+    def is_running(self) -> bool:
+        return bool(self._busy)
+
+    def on_activated(self) -> None:
+        # Refresh the read-only info labels from the Build tab; no process.
+        self._update_info_labels()
+
+    def _branch_repo_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        self.win.mark_dirty()
+        self._update_info_labels()
+
+    def _update_info_labels(self) -> None:
+        source = self.win.build_tab.repo_value() or paths.repo_url(self.win.cfg.values)
+        self.source_repo_label.setText('Source repository: %s' % source)
+        self.source_repo_label.setToolTip(
+            'From the Build tab (M2TW_REPO_URL): %s' % source)
+        repo = self.branch_repo_value()
+        if repo:
+            self.branch_repo_label.setText('Branch repository: %s' % repo)
+        elif self._branch_repo_shown:
+            self.branch_repo_label.setText(
+                'Branch repository: %s (launcher default)' % self._branch_repo_shown)
+        else:
+            self.branch_repo_label.setText(
+                'Branch repository: launcher default (press "Refresh branches" '
+                'to resolve it)')
+        self.branch_repo_label.setToolTip(self.branch_repo_label.text())
+
+    def _set_status(self, text: str, error: bool = False) -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(
+            'color: #a04000;' if error else 'color: #666666;')
+
+    def _report_error(self, message: str) -> None:
+        self.log_line('[gui] ' + message)
+        self._set_status(message, error=True)
+
+    def _report_missing_launcher(self, launcher) -> None:
+        message = ('Build launcher not available yet: %s' % launcher)
+        self.log_line('[gui] ' + message)
+        self._set_status(message, error=True)
+
+    def _update_action_buttons(self) -> None:
+        busy = bool(self._busy)
+        self.refresh_button.setEnabled(not busy)
+        self.create_button.setEnabled(not busy)
+        has_target = self.target_combo.count() > 0
+        self.merge_button.setEnabled(not busy and has_target)
+        if has_target:
+            self.merge_button.setToolTip(
+                'launcher/m2tw-latest-build --merge-into TARGET --merge '
+                'SOURCE [--merge SOURCE ...]')
+        else:
+            self.merge_button.setToolTip(
+                'Create a local branch first: merging only targets an existing '
+                'local branch.')
+
+    def _set_busy(self, busy: bool, kind: str = '', message: str = '') -> None:
+        self._busy = bool(busy)
+        self._busy_kind = kind if busy else ''
+        self._update_action_buttons()
+        if message:
+            self._set_status(message)
+
+    # -- log --------------------------------------------------------------
+    def append_log(self, text: str) -> None:
+        self.log.append(text)
+
+    def log_line(self, text: str = '') -> None:
+        self.log.line(text)
+
+    def _on_stream_failed(self, message: str) -> None:
+        self.log_line('[gui] warning: %s' % message)
+
+    # -- tables / combos --------------------------------------------------
+    def _reset_tables(self) -> None:
+        self._syncing = True
+        try:
+            _fill_table(self.local_table, [])
+            self.remote_list.clear()
+            self.base_combo.clear()
+            self.target_combo.clear()
+            self.source_list.clear()
+        finally:
+            self._syncing = False
+        self.local_empty_label.setVisible(True)
+        self.remote_status.setText('')
+        self.remote_status.setToolTip('')
+        self._update_action_buttons()
+
+    def _fill_local_table(self) -> None:
+        self.local_table.setRowCount(0)
+        for entry in self._local:
+            row = self.local_table.rowCount()
+            self.local_table.insertRow(row)
+            short = entry.get('short') or (entry.get('commit') or '')[:8]
+            self.local_table.setItem(row, 0,
+                                     _make_item(entry['name']))
+            self.local_table.setItem(
+                row, 1, _make_item(short, tooltip=entry.get('commit') or ''))
+            self.local_table.setItem(row, 2,
+                                     _make_item(entry.get('subject') or ''))
+
+    def _fill_remote_list(self) -> None:
+        self.remote_list.clear()
+        for entry in self._remote:
+            short = entry.get('short') or (entry.get('commit') or '')[:8]
+            label = ('%s  (%s)' % (entry['name'], short)) if short else entry['name']
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, entry['name'])
+            tooltip = 'remote branch %s' % entry['name']
+            if entry.get('commit'):
+                tooltip += ' at %s' % entry['commit']
+            item.setToolTip(tooltip)
+            self.remote_list.addItem(item)
+
+    def _current_base(self) -> str:
+        data = self.base_combo.currentData()
+        return str(data) if data else ''
+
+    def _default_base(self, local_names, remote_names) -> str:
+        """Default base: 2022, else the first checked build branch, else first."""
+        preferred: list[str] = []
+        if '2022' in local_names or '2022' in remote_names:
+            preferred.append('2022')
+        for name in self.win.build_tab.selected_branches():
+            if name in local_names or name in remote_names:
+                if name not in preferred:
+                    preferred.append(name)
+        if preferred:
+            name = preferred[0]
+            if name in local_names:
+                return name
+            return 'origin/%s' % name
+        if local_names:
+            return local_names[0]
+        if remote_names:
+            return 'origin/%s' % remote_names[0]
+        return ''
+
+    def _rebuild_base_combo(self) -> None:
+        previous = self._current_base()
+        local_names = [entry['name'] for entry in self._local]
+        remote_names = [entry['name'] for entry in self._remote]
+        self._syncing = True
+        try:
+            self.base_combo.clear()
+            for name in local_names:
+                self.base_combo.addItem('%s  (local)' % name, name)
+            for name in remote_names:
+                self.base_combo.addItem('origin/%s  (remote)' % name,
+                                        'origin/%s' % name)
+        finally:
+            self._syncing = False
+        if previous:
+            index = self.base_combo.findData(previous)
+            if index >= 0:
+                self.base_combo.setCurrentIndex(index)
+                return
+        default = self._default_base(local_names, remote_names)
+        if default:
+            index = self.base_combo.findData(default)
+            if index >= 0:
+                self.base_combo.setCurrentIndex(index)
+
+    def _rebuild_merge_forms(self) -> None:
+        previous_target = self.target_combo.currentData() if self.target_combo.count() else None
+        previous_sources = set(self._selected_sources())
+        local_names = [entry['name'] for entry in self._local]
+        self._syncing = True
+        try:
+            self.target_combo.clear()
+            for name in local_names:
+                self.target_combo.addItem(name, name)
+            if previous_target:
+                index = self.target_combo.findData(str(previous_target))
+                if index >= 0:
+                    self.target_combo.setCurrentIndex(index)
+        finally:
+            self._syncing = False
+        self._rebuild_sources(keep_checked=previous_sources)
+        self._update_action_buttons()
+
+    def _rebuild_sources(self, keep_checked=None) -> None:
+        target = str(self.target_combo.currentData() or '')             if self.target_combo.count() else ''
+        keep = set(keep_checked) if keep_checked is not None             else set(self._selected_sources())
+        entries: list[tuple[str, str, bool]] = []
+        # No local target (no local branches yet): nothing can be merged, so
+        # the source list stays empty and the Merge button is disabled.
+        if target:
+            for entry in self._local:
+                name = entry['name']
+                if name == target:
+                    continue
+                entries.append((name, '%s  (local)' % name, name in keep))
+            for entry in self._remote:
+                name = entry['name']
+                if name == target:
+                    continue
+                ref = 'origin/%s' % name
+                entries.append((ref, '%s  (remote)' % ref, ref in keep))
+        self._syncing = True
+        try:
+            self.source_list.clear()
+            for ref, label, checked in entries:
+                item = QListWidgetItem(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                item.setData(Qt.UserRole, ref)
+                self.source_list.addItem(item)
+        finally:
+            self._syncing = False
+
+    def _selected_sources(self) -> list[str]:
+        sources: list[str] = []
+        for row in range(self.source_list.count()):
+            item = self.source_list.item(row)
+            if item.checkState() != Qt.Checked:
+                continue
+            ref = item.data(Qt.UserRole) or item.text()
+            if ref and ref not in sources:
+                sources.append(ref)
+        return sources
+
+    def _target_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        self._rebuild_sources()
+        self._update_action_buttons()
+
+    def source_refs(self) -> list[str]:
+        """Source reference names currently offered (for tests/diagnostics)."""
+        refs: list[str] = []
+        for row in range(self.source_list.count()):
+            item = self.source_list.item(row)
+            refs.append(item.data(Qt.UserRole) or item.text())
+        return refs
+
+    def base_refs(self) -> list[str]:
+        """Base reference names currently offered (for tests/diagnostics)."""
+        return [str(self.base_combo.itemData(index))
+                for index in range(self.base_combo.count())]
+
+    # -- refresh ----------------------------------------------------------
+    def refresh_branches(self) -> None:
+        if self._busy:
+            return
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._pending_refresh_note = ''
+            self._report_missing_launcher(launcher)
+            return
+        # Save the managed block first: the launcher sources M2TW_CONFIG_FILE
+        # after its own environment, so the edited M2TW_BRANCH_REPO must be in
+        # the settings file for --branch-list to see it.
+        if not self.win.save_settings(quiet=True):
+            self._pending_refresh_note = ''
+            self._set_status('Branch refresh cancelled: could not save the '
+                             'settings file.', error=True)
+            return
+        args = list(argv) + ['--branch-list', '--json']
+        self._update_info_labels()
+        self.log_line('')
+        self.log_line('[gui] %s' % runner.describe_argv(args))
+        self._set_busy(True, 'refresh', 'Listing local and remote branches...')
+        self._refresh_call = self.win.start_capture(
+            args, self.win.launch_env(), self._on_refresh_done, timeout=120.0)
+
+    def _on_refresh_done(self, result: runner.CommandResult) -> None:
+        self._refresh_call = None
+        note = self._pending_refresh_note
+        self._pending_refresh_note = ''
+        self._set_busy(False)
+        if not result.ok:
+            self.log_line('[gui] branch list failed: %s' % result.describe())
+            tail = result.tail(lines=8)
+            if tail:
+                self.log_line(tail)
+            self._set_status('Branch refresh failed (%s) — see the log.'
+                             % result.describe(), error=True)
+            return
+        if result.stderr.strip():
+            self.log_line('[gui] launcher warnings:')
+            for line in result.stderr.strip().splitlines():
+                self.log_line('  ' + line)
+        payload, error = _parse_json(result.stdout)
+        if not isinstance(payload, dict):
+            self.log_line('[gui] could not parse the --branch-list --json '
+                          'output (%s).' % (error or 'not a JSON object'))
+            tail = result.tail(lines=8)
+            if tail:
+                self.log_line(tail)
+            self._set_status('Branch refresh failed: the launcher returned no '
+                             'usable JSON — see the log.', error=True)
+            return
+        self._apply_branch_list(payload)
+        if note:
+            self._set_status(note + ' ' + self._status_summary)
+
+    def _apply_branch_list(self, payload: dict) -> None:
+        self._last_payload = payload
+        self._local = _branch_entries(payload.get('local'))
+        self._remote = _branch_entries(payload.get('remote'))
+        self._remote_error = str(payload.get('remote_error') or '').strip()
+        self._branch_repo_shown = str(payload.get('branch_repo') or '').strip()
+        self._syncing = True
+        try:
+            self._fill_local_table()
+            self._fill_remote_list()
+            self._rebuild_base_combo()
+            self._rebuild_merge_forms()
+        finally:
+            self._syncing = False
+        self._update_info_labels()
+        self.local_empty_label.setVisible(not self._local)
+
+        remote_error = self._remote_error
+        if remote_error:
+            self.remote_status.setText('Remote unavailable: %s' % remote_error)
+            self.remote_status.setToolTip(remote_error)
+        elif self._remote:
+            self.remote_status.setText('%d remote branch(es).' % len(self._remote))
+            self.remote_status.setToolTip('')
+        else:
+            self.remote_status.setText('No remote branches listed.')
+            self.remote_status.setToolTip('')
+
+        if self._local:
+            summary = ('%d local, %d remote branch(es).' % (len(self._local),
+                                                            len(self._remote)))
+        elif payload.get('branch_repo_exists') is False:
+            summary = ('No local branch repository yet — create a local branch '
+                       'to initialise it.')
+            if self._remote:
+                summary += ' %d remote branch(es) available.' % len(self._remote)
+        else:
+            summary = ('No local branches yet — create one below.'
+                       + (' %d remote branch(es) available.' % len(self._remote)
+                          if self._remote else ''))
+        if remote_error:
+            summary = 'Remote branches unavailable. ' + summary
+        self._status_summary = summary
+        self._set_status(summary)
+        self.log_line('[gui] branches: local [%s]; remote [%s]'
+                      % (', '.join(entry['name'] for entry in self._local) or 'none',
+                         ', '.join(entry['name'] for entry in self._remote) or 'none'))
+        if remote_error:
+            self.log_line('[gui] remote branches unavailable: %s' % remote_error)
+
+    # -- create local branch ----------------------------------------------
+    def create_branch(self) -> None:
+        if self._busy:
+            return
+        name = self.name_edit.text().strip()
+        if not name:
+            self._report_error('Enter a name for the new local branch '
+                               '(create cancelled).')
+            return
+        base = self._current_base()
+        if not base:
+            self._report_error('No base branch is available — press '
+                               '"Refresh branches" first.')
+            return
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._report_missing_launcher(launcher)
+            return
+        if not self.win.save_settings(quiet=True):
+            return
+        args = list(argv) + ['--create-branch', name, '--from', base]
+        env = self.win.launch_env()
+        self.log_line('')
+        self.log_line('=' * 78)
+        self.log_line('[gui] create local branch: %s'
+                      % runner.describe_argv(args))
+        self.log_line('=' * 78)
+        self._pending_create = name
+        self._pending_create_base = base
+        self._set_busy(True, 'create',
+                       'Creating local branch %s from %s ...' % (name, base))
+        self._runner = self.win.start_stream(
+            args, env, self.append_log, self._on_create_finished,
+            self._on_stream_failed)
+
+    def _on_create_finished(self, exit_code: int) -> None:
+        self._runner = None
+        name = self._pending_create
+        base = self._pending_create_base
+        self._pending_create = ''
+        self._pending_create_base = ''
+        self._set_busy(False)
+        self.log_line('')
+        if exit_code == 0:
+            self.log_line('[gui] local branch %s created; adding it to the Build '
+                          'tab branch list and refreshing.' % name)
+            added = self.win.build_tab.add_branch_selection(name, checked=True)
+            self.name_edit.clear()
+            self._pending_refresh_note = (
+                'Created local branch %s from %s%s.'
+                % (name, base,
+                   '' if added else ' (it was already in the Build branch list)'))
+            self.refresh_branches()
+            return
+        self.log_line('[gui] create failed with exit code %d — no branch was '
+                      'created.' % exit_code)
+        self._set_status('Create failed (exit %d) — no local branch was created; '
+                         'the local branch repository is unchanged. See the log.'
+                         % exit_code, error=True)
+
+    # -- auto-merge -------------------------------------------------------
+    def merge_branches(self) -> None:
+        if self._busy:
+            return
+        target = str(self.target_combo.currentData() or '')             if self.target_combo.count() else ''
+        if not target:
+            self._report_error('No local branch to merge into — create a local '
+                               'branch first.')
+            return
+        sources = self._selected_sources()
+        if not sources:
+            self._report_error('Tick at least one source branch to merge into '
+                               '%s (merge cancelled).' % target)
+            return
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._report_missing_launcher(launcher)
+            return
+        if not self.win.save_settings(quiet=True):
+            return
+        args = list(argv) + ['--merge-into', target]
+        for source in sources:
+            args.extend(['--merge', source])
+        env = self.win.launch_env()
+        self.log_line('')
+        self.log_line('=' * 78)
+        self.log_line('[gui] auto-merge: %s' % runner.describe_argv(args))
+        self.log_line('=' * 78)
+        self._pending_merge = {'target': target, 'sources': list(sources)}
+        self._set_busy(True, 'merge',
+                       'Merging %s into %s (auto-merge only) ...'
+                       % (', '.join(sources), target))
+        self._runner = self.win.start_stream(
+            args, env, self.append_log, self._on_merge_finished,
+            self._on_stream_failed)
+
+    def _on_merge_finished(self, exit_code: int) -> None:
+        self._runner = None
+        pending = self._pending_merge or {}
+        self._pending_merge = None
+        target = str(pending.get('target') or '')
+        sources = list(pending.get('sources') or ())
+        self._set_busy(False)
+        self.log_line('')
+        if exit_code == 0:
+            self.log_line('[gui] merged %s into %s.'
+                          % (', '.join(sources), target))
+            self._pending_refresh_note = ('Merged %s into %s.'
+                                          % (', '.join(sources), target))
+            self.refresh_branches()
+            return
+        self.log_line('[gui] merge failed with exit code %d — the whole merge '
+                      'was cancelled; local branch %s is unchanged.'
+                      % (exit_code, target))
+        if exit_code == 75:
+            reason = ('the branch repository is busy (another branch operation '
+                      'holds the lock)')
+        else:
+            reason = ('auto-merge only: a conflict or merge error cancels the '
+                      'whole merge')
+        self._set_status('Merge failed (exit %d): %s. Local branch %s is '
+                         'unchanged. See the log.' % (exit_code, reason, target),
+                         error=True)
+
+
+# ---------------------------------------------------------------------------
+# Tab 3: Storage
 # ---------------------------------------------------------------------------
 class StorageTab(QWidget):
     def __init__(self, win: MainWindow):
@@ -1584,7 +2521,7 @@ class StorageTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 3: Games
+# Tab 4: Games
 # ---------------------------------------------------------------------------
 class GamesTab(QWidget):
     def __init__(self, win: MainWindow):
@@ -2353,7 +3290,7 @@ class GamesTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 4: Headless Tests (v0.0022)
+# Tab 5: Headless Tests (v0.0022)
 # ---------------------------------------------------------------------------
 class GameTestsTab(QWidget):
     """Opt-in headless REX/M2EX game-load tests after a successful build+install.
@@ -2660,7 +3597,7 @@ class GameTestsTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 5: Dependencies
+# Tab 6: Dependencies
 # ---------------------------------------------------------------------------
 class DependenciesTab(QWidget):
     def __init__(self, win: MainWindow):
@@ -3046,7 +3983,7 @@ class DependenciesTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 6: About
+# Tab 7: About
 # ---------------------------------------------------------------------------
 class AboutTab(QWidget):
     update_result = pyqtSignal(object)
@@ -3313,7 +4250,7 @@ class AboutTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Tab 7: GitHub — sign-in dialog
+# Tab 8: GitHub — sign-in dialog
 # ---------------------------------------------------------------------------
 class GitHubSignInDialog(QDialog):
     """Purely in-window GitHub sign-in (v0.0016) — no terminal is ever launched.
@@ -3806,7 +4743,7 @@ class GitHubSignInDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# Tab 7: GitHub
+# Tab 8: GitHub
 # ---------------------------------------------------------------------------
 class GitHubTab(QWidget):
     """GitHub sign-in and repository-access helper (v0.0016 — GUI-only).

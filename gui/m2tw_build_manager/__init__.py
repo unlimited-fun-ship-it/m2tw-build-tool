@@ -8,5 +8,5 @@ Run it with ``python3 -m gui.m2tw_build_manager`` from the repository root, or
 with the executable wrapper ``gui/m2tw-build-manager``.
 """
 
-__version__ = '1.3'
+__version__ = '1.4'
 __app_name__ = 'M2TW Build Manager'

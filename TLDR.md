@@ -30,6 +30,14 @@ Then open **M2TW Build Manager** from the menu/Desktop (or run
 (see "Both cases" below) — the launcher fetches the source from the private repository.
 Read next: `gui/README.md`, `launcher/VM-SETUP.md`, then `pipeline/RUNBOOK.md`.
 
+**Local branches (Linux, new in v0.0027):** branch creation/merging was not in the tool
+before. The Build Manager's **Branches** tab creates a local branch and auto-merges
+branches into an existing local branch (`--create-branch NAME [--from BASE]`,
+`--merge-into TARGET --merge SOURCE ...`, `--branch-list [--json]` on the command line).
+Everything stays local — nothing is pushed — and a conflicting merge is cancelled with
+the target left unchanged. Local branches can be built like any other branch
+(`--branch NAME`). Details in `README.md` §"Local branches: create and auto-merge".
+
 ## Windows-only package (no VM, no Linux)
 
 1. Unpack on the Windows PC — keep `windows\` next to `pipeline\`.

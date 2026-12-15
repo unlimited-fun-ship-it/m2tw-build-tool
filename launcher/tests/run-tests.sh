@@ -2860,9 +2860,9 @@ expect_grep 'vm-setup: the helper receives the setup verb' '^setup' "$VM_LOG"
 expect_rc 'M2TW_VM_SETUP rejects unknown values' 2 \
     vm_launcher M2TW_VM_SETUP=bogus "$LAUNCHER_DIR/m2tw-latest-build" --vm-check
 expect_grep 'M2TW_VM_SETUP validation names the accepted values' 'invalid M2TW_VM_SETUP' "$TMP/out"
-expect_rc '--json stays restricted to --space-plan/--vm-check' 2 \
+expect_rc '--json stays restricted to --space-plan/--vm-check/--branch-list' 2 \
     "$LAUNCHER_DIR/m2tw-latest-build" --json --status
-expect_grep '--json misuse error mentions both valid modes' 'only valid with --space-plan or --vm-check' "$TMP/out"
+expect_grep '--json misuse error mentions the valid modes' 'only valid with --space-plan, --vm-check or --branch-list' "$TMP/out"
 
 # ===========================================================================
 # summary

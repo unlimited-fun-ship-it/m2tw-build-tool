@@ -100,6 +100,16 @@ Builder run those tests automatically after a successful build that installed th
 game folder (still off by default; a failing test only warns).
 Both the original and spare VMs are **powered off**; start the original with
 `pipeline/rex-vm.sh start headless`.
+**v0.0027** adds **local branch create + auto-merge** to the Linux tool. Branch creation
+and merging were **not** in the tool before: it could only build branches that already
+existed on the source repository (`--branch`/`--branches`), keep one published build per
+branch, install per branch and select the source repository (`--repo-url` /
+`M2TW_REPO_URL`). v0.0027 adds a tool-managed local branch repository
+(`M2TW_BRANCH_REPO`), `--branch-list`, `--create-branch`, `--merge-into ... --merge ...`
+(auto-merge only, atomic on conflict, nothing pushed), an 8th **Branches** tab in the
+Linux M2TW Build Manager, and local branches are buildable with `--branch`/`--branches`
+(they also appear in the Build tab). See
+[Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027).
 See [PLAN.md](PLAN.md) for the full plan, [state/stage4.json](state/stage4.json),
 [state/stage5.json](state/stage5.json), and [state/vm-backups.json](state/vm-backups.json).
 
@@ -244,6 +254,9 @@ The pipeline keeps **one published build per branch** on the Linux host:
 - `branches/<branch>` is a symlink to that branch's newest kept run, and
   `branches/index.tsv` lists every saved branch (`/` in a branch name becomes
   `_` in the link name, e.g. `feature/x` -> `feature_x`).
+- Local branches created or merged with `--create-branch` / `--merge-into`
+  (v0.0027) are built the same way; see
+  [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027).
 
 Building a different branch no longer deletes the previous branch's build.
 Rebuilding the same branch replaces its saved build. Retention runs
@@ -540,6 +553,190 @@ M2TW_BRANCH_M2EX_DIRS="2022=$HOME/Games/Medieval II Total War;feature-x=$HOME/Ga
   ("Per-branch install folders (auto-install)", see [gui/README.md](gui/README.md));
   `m2tw-latest-build --dry-run` prints the resolved targets for each branch.
 
+## Local branches: create and auto-merge (v0.0027)
+
+**Was branch creation or merging already in the tool?** No. Before v0.0027 the Linux
+tool could build branches that already existed on the source repository
+(`--branch`/`--branches`, including non-`2022` remote branches), keep one published
+build per branch, install builds per branch and select the source repository
+(`--repo-url` / `M2TW_REPO_URL`). It could not create a branch or merge branches.
+v0.0027 adds both, **local only** and for the Linux tool. The Windows-only Build
+Manager is unchanged.
+
+### Local branch repository
+
+- Local branches live in a tool-managed **bare** git repository at `M2TW_BRANCH_REPO`
+  (default `$M2TW_CLONES_DIR/branch-repo`; `M2TW_CLONES_DIR` defaults to
+  `<tool folder>/clones`, so normally `<tool folder>/clones/branch-repo`). Local
+  branches are `refs/heads/<name>` there.
+- Remote branches are fetched on demand into `refs/remotes/origin/<name>` from
+  `M2TW_REPO_URL`. Creating and merging are local only: **nothing is pushed**, no pull
+  request or release is created, and the tool never writes to `origin`.
+- A local branch **wins** over a same-named remote branch when building: `--branch
+  NAME` builds the local tip.
+- Like the other launcher settings, `M2TW_BRANCH_REPO` is read from
+  `~/.config/m2tw-latest-build.env`, and a value in that settings file overrides the
+  same exported environment variable. The GUI saves its settings file before it runs a
+  branch command.
+- An existing **empty** directory at `M2TW_BRANCH_REPO` is initialised as the bare
+  repository by the first `--create-branch` or `--merge-into`; `--branch-list` treats
+  it as absent (`branch_repo_exists: false`, `local: []`). A non-empty path that is not
+  a bare repository is refused with a hint to move it away or choose a new path, and an
+  unreadable path reports permission denied (exit `4`). During a build or `--status`
+  run, a non-bare or unreadable `M2TW_BRANCH_REPO` is ignored with a warning and local
+  branches are not used in that run.
+- Local branch names form a **hierarchy** (like git refs): `--create-branch` refuses
+  (exit `2`) names that collide with an existing local branch — for example, with local
+  `foo/bar`, creating `foo` or `foo/bar/baz` is refused ("branch names form a
+  hierarchy").
+- Creating or merging does not start a build and needs no Windows VM.
+
+### CLI
+
+```bash
+L=launcher/m2tw-latest-build
+
+# List local branches (branch repo) and remote branches (read-only)
+$L --branch-list
+$L --branch-list --json          # machine-readable, used by the GUI
+
+# Create a LOCAL branch from M2TW_BRANCH (normally 2022) or an explicit base
+$L --create-branch my-fix
+$L --create-branch my-fix --from 2022
+$L --create-branch my-fix --from origin/2022   # force the remote base
+
+# Auto-merge one or more branches into an existing local branch
+$L --merge-into my-fix --merge 2022
+$L --merge-into my-fix --merge feature-a --merge feature-b
+
+# Build the local branch like any other branch (and dry-run it first)
+$L --branch my-fix --dry-run
+$L --branch my-fix --config Release --target all
+```
+
+- `--branch-list [--json]` is read-only and takes no lock. It lists local branches
+  (name, commit, subject) and remote branches (name, commit), sorted by name. With
+  `--json` the fields are `repo_url`, `branch_repo`, `branch_repo_exists`, `local`
+  (objects with `name`, `commit`, `short`, `subject`), `remote` (objects with `name`,
+  `commit`) and `remote_error`; `local` is `[]` when the branch repository does not
+  exist yet. If the remote cannot be read, a plain warning is printed, the remote list
+  is empty and the exit code is still `0`.
+- `--create-branch NAME [--from BASE]` creates a local branch. `BASE` defaults to
+  `M2TW_BRANCH` (normally `2022`). Base resolution: `origin/<name>` forces the remote
+  branch `<name>`; otherwise the local branch is used if it exists, else the remote
+  branch (fetched on demand from `M2TW_REPO_URL`). The branch is created with
+  `git branch --no-track`, so it has **no upstream tracking** and a later `git push`
+  cannot target a remote branch by accident. The name is refused (exit `2`) if it is
+  invalid or already exists locally or on the remote (a failed remote lookup only
+  warns and continues); an invalid base name exits `2` and a base that cannot be found
+  exits `4`.
+- `--merge-into TARGET --merge SOURCE [--merge SOURCE ...]` merges one or more
+  branches into the existing **local** branch `TARGET` (create it first with
+  `--create-branch`; a missing or remote-only target exits `2` with that hint). Each
+  `SOURCE` resolves like `BASE` (`origin/<name>` forces the remote; local first, else
+  remote, fetched on demand). At least one `--merge` is required (exit `2`);
+  duplicates are merged once; a source equal to the target (**plain** name) is refused
+  (exit `2`), while `origin/TARGET` is a different ref and is allowed — it merges the
+  remote branch of that name into the local `TARGET` (the GUI hides both `TARGET` and
+  `origin/TARGET` from the source list, so use the terminal for that merge). A
+  `TARGET` that is currently checked out in another worktree is also refused (exit
+  `2`, `TARGET` unchanged) — switch that worktree away or remove it first; the tool
+  never moves a checked-out branch. Fast-forward merges are allowed, and "Already up to
+  date" counts as success.
+- **Auto-merge only, atomic on conflict.** The merge runs in a temporary worktree next
+  to the branch repository (a uniquely named `.m2tw-merge.*` directory) with
+  `git merge --no-edit`. If **any** merge fails (a conflict, missing git identity, …),
+  the in-progress merge is aborted,
+  `TARGET` is restored to its original tip, the worktree is removed, and the command
+  reports which source failed and that the target is unchanged. It exits `4`. You
+  never resolve conflicts through the tool: no conflict markers are left in the
+  branch repository or worktree, and no partial merge is kept. On success the
+  worktree is removed and the new `TARGET` tip is printed.
+- A mutation lock (`flock` on `${M2TW_BRANCH_REPO}.lock`) serialises create/merge;
+  when it is busy the command exits `75`. Bad usage exits `2`; a missing base or a
+  failed merge exits `4`.
+- A created or merged branch is local only: you can **build** it, but nothing is
+  pushed anywhere.
+
+### Building a local branch
+
+`--branch NAME` / `--branches` accept local branch names, and the M2TW Build
+Manager's **Build** tab lists them (a local branch wins over a same-named remote
+branch). For a local branch the per-branch mirror (`clones/m2tw-<slug>`) is
+fetched/cloned from the local branch repository instead of the remote, and the build
+uses the local tip. The GitHub branch probe is skipped for local branches, so the
+branch itself needs no remote fetch. `--status` reports `status for local branch …`
+with no GitHub wording, `--dry-run` works, `--check-github` reports the branch as
+local and checks that the remote repository is reachable, and normal builds and
+per-branch installs work.
+
+The launcher now passes `--ref <branch>` to `pipeline/rex-build.sh` for **every**
+branch. That is required for local branches, and it also fixes non-`2022` remote
+branch builds: the mirror is checked out on the branch, so the guest must import that
+ref instead of always importing `2022`. `--dry-run` prints the same command including
+`--ref <branch>`.
+
+### Working on a local branch
+
+The branch repository is **bare**, so there is no working tree to edit. Check the
+branch out in a separate worktree (or clone the branch repository), edit/commit there,
+then build the branch by name — the launcher builds the local tip. Builds use the
+branch's **committed** tip: commit your changes in the worktree before running
+`--branch NAME`; uncommitted worktree edits are not built (the mirror is
+cloned/fetched from the branch repository):
+
+```bash
+# add a worktree next to the branch repo (or: git clone "$M2TW_BRANCH_REPO" ../m2tw-work)
+git -C "$M2TW_BRANCH_REPO" worktree add ../m2tw-work my-fix
+# ... edit and commit in ../m2tw-work ...
+
+# build the local branch by name (dry-run first if you like)
+m2tw-latest-build --branch my-fix --dry-run
+m2tw-latest-build --branch my-fix
+
+# remove the worktree when you are done
+git -C "$M2TW_BRANCH_REPO" worktree remove ../m2tw-work
+```
+
+You can work on a local branch in a worktree, but **switch that worktree away or remove
+it before merging into that branch**: `--merge-into` checks out `TARGET` in its own
+temporary worktree and refuses with a clear error (exit `2`, `TARGET` unchanged) when
+`TARGET` is already checked out in another worktree. It never moves a checked-out
+branch. Remove the worktree first (`git -C "$M2TW_BRANCH_REPO" worktree remove <path>`),
+switch it to another branch, or merge into a different local branch.
+
+### GUI: Branches tab
+
+The Linux M2TW Build Manager now has **8 tabs**: Build, **Branches**, Storage, Games,
+Headless Tests, Dependencies, About, GitHub. The **Branches** tab sits right after
+Build and is a thin front-end over the launcher:
+
+- It shows the source repository URL, the local branch repository path
+  (`M2TW_BRANCH_REPO`, editable; empty means the launcher default, saved in the
+  managed settings block and passed to child launchers) and the note **"Local only —
+  nothing is pushed."**
+- **Refresh branches** runs `--branch-list --json` and lists local branches
+  (Name | Commit | Subject) and remote branches.
+- **Create local branch** takes a name and a base (chosen from local + remote
+  branches; default `2022` when present, otherwise the checked Build-tab branch, then
+  the first available branch) and runs `--create-branch NAME --from BASE`; on success
+  the new branch is added (checked) to the Build tab so it can be built immediately.
+- **Merge into target** picks a target (local branches only) and one or more sources
+  (local + remote; the target and its `origin/TARGET` counterpart are hidden from the
+  list — the launcher still allows `origin/TARGET` from the terminal) and runs
+  `--merge-into TARGET --merge SRC ...`. The tab explains that this is auto-merge only
+  and that a conflict cancels the whole merge and leaves the target unchanged; success
+  refreshes the lists, and a failure shows the log/status and that the target is
+  unchanged.
+- The Build tab's **Refresh from remote** also discovers local branches through
+  `--branch-list --json` (falling back to `git ls-remote --heads`), keeping exact
+  branch names and marking the local ones.
+- Branch operations are performed by the launcher only; the GUI runs no git commands
+  for them. See [gui/README.md](gui/README.md).
+
+`M2TW_BRANCH_REPO` is documented in [launcher/m2tw-latest-build.env](launcher/m2tw-latest-build.env)
+and the launcher help header.
+
 ## Headless game-load tests (v0.0022 — opt-in, disabled by default)
 
 The tool can smoke-test that an installed build actually loads. These tests launch the game
@@ -619,6 +816,9 @@ and [windows/README.md](windows/README.md#headless-game-load-tests-opt-in).
 
 - Source imports are local only: no private-repo access, no account data, no network
   fetch for the game source.
+- Local branches (v0.0027) are local only: the branch repository and merge worktree stay
+  on this machine and the tool never pushes, opens a pull request or writes to `origin`.
+  A conflicting auto-merge is rolled back completely, leaving the target branch unchanged.
 - Stage 2 fetched one **public** upstream tool package (PowerShell/Win32-OpenSSH) as a bootstrap
   fallback; URL, tag, SHA-256, and size are recorded in
   [bootstrap/OpenSSH-Win64.provenance.txt](bootstrap/OpenSSH-Win64.provenance.txt). The private
@@ -672,9 +872,11 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   disk space), installing VirtualBox, the assisted/guided Windows VM setup, provisioning and
   verification. The helper is [launcher/m2tw-vm-setup.sh](launcher/m2tw-vm-setup.sh);
   `m2tw-latest-build --vm-check` / `--vm-setup` wrap it.
-- **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - branches, build config/target,
-  per-branch retention, **per-branch install folders**, game-dir detection, dependencies,
-  in-window GitHub sign-in.
+- **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - **8 tabs** (Build, Branches,
+  Storage, Games, Headless Tests, Dependencies, About, GitHub): local branch create +
+  auto-merge (**Branches** tab, v0.0027), branches, build config/target, per-branch
+  retention, **per-branch install folders**, game-dir detection, dependencies, in-window
+  GitHub sign-in.
 - [PLAN.md](PLAN.md) - updated implementation plan (dual-game facts, completed Stage 2, stages
   3-5, schemas, risks, acceptance criteria).
 - [state/stage2.json](state/stage2.json) - Stage 2 completion record and guest inventory.
@@ -699,9 +901,13 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   [state/stage5.json](state/stage5.json).
 - [build-guide/BUILD-GUIDE.md](build-guide/BUILD-GUIDE.md) - manual Windows VM build recipe
   (dual-game aware), with [build-rex-m2ex.cmd](build-guide/build-rex-m2ex.cmd) beside it.
-- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 tabs for branches, build
+- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 GUI with 8 tabs
+  (including **Branches** for local branch create + auto-merge) for branches, build
   config, target, per-branch retention, game-directory detection/managed-copy installation,
   and missing-dependency install with disk-space estimates.
+- Local branches (v0.0027): [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027)
+  - CLI and Branches tab; offline suite
+  [launcher/tests/branch-tests.sh](launcher/tests/branch-tests.sh).
 - Windows-only manager (no VM, no SSH): [windows/README.md](windows/README.md) - WinForms GUI
   that drives [provision-and-build.ps1](pipeline/guest/provision-and-build.ps1); defaults to
   fetching the newest `2022` branch commit before every build (managed clone; local clones are

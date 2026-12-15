@@ -75,11 +75,29 @@
 #   m2tw-latest-build --force        rebuild even if the commit is already built
 #   m2tw-latest-build --branch NAME  build only NAME (single-branch mode)
 #   m2tw-latest-build --branches LIST  build exactly these branches (a b,c)
+#   m2tw-latest-build --branch-list [--json]
+#                                     list local branches (in the local branch
+#                                     repository) and remote branches (read-only;
+#                                     no fetch/build/VM; JSON for the GUI)
+#   m2tw-latest-build --create-branch NAME [--from BASE]
+#                                     create a LOCAL branch NAME at BASE (default
+#                                     base: M2TW_BRANCH, normally 2022; BASE can
+#                                     be a local branch or a remote branch, or
+#                                     origin/NAME to force the remote one).
+#                                     Local only: nothing is pushed.
+#   m2tw-latest-build --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
+#                                     merge SOURCE branch(es) into the LOCAL
+#                                     branch TARGET.  Auto-merge only: a conflict
+#                                     (or any other merge failure) cancels the
+#                                     whole merge and leaves TARGET unchanged.
+#                                     Local only: nothing is pushed.
 #   m2tw-latest-build --no-wait      do not pause before the window closes
 #   m2tw-latest-build --version      print the tool version
 #   m2tw-latest-build --help         show this help
 #
 # Settings are environment variables or ~/.config/m2tw-latest-build.env:
+# (a value set in the settings file replaces the same exported environment
+# variable; command-line options override both)
 #   M2TW_REPO_URL      repo to fetch        default https://github.com/<owner>/<game-repo>.git
 #   M2TW_BRANCH        branch to fetch      default 2022 (single-branch fallback)
 #   M2TW_BRANCHES      branches to build    default $M2TW_BRANCH
@@ -99,6 +117,12 @@
 #   M2TW_CLONES_DIR    mirror parent        default <tool folder>/clones
 #   M2TW_CLONE_DIR     mirror override      default $M2TW_CLONES_DIR/m2tw-<branch>;
 #                                            @BRANCH@ is substituted per branch
+#   M2TW_BRANCH_REPO   local branch repo    default $M2TW_CLONES_DIR/branch-repo;
+#                                            a tool-managed BARE git repo holding
+#                                            local branches (--create-branch /
+#                                            --merge-into).  Local branches win
+#                                            over same-named remote branches;
+#                                            nothing is ever pushed.
 #   M2TW_PIPELINE_DIR  pipeline root        default the tool folder (parent of launcher/)
 #   M2TW_ARTIFACTS_ROOT published builds    default: pipeline config.env ARTIFACTS_ROOT
 #   M2TW_CONFIG        Fast|Debug|Release|Bench|Retail default Release
@@ -215,6 +239,10 @@ fi
 : "${M2TW_PIPELINE_DIR:=$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)}"
 : "${M2TW_CLONES_DIR:=$M2TW_PIPELINE_DIR/clones}"
 : "${M2TW_CLONE_DIR:=}"
+# Local branch repository (v0.0027): a tool-managed bare git repo with local
+# branches created by --create-branch and merged by --merge-into.  It is never
+# pushed; local branches win over same-named remote branches when building.
+: "${M2TW_BRANCH_REPO:=$M2TW_CLONES_DIR/branch-repo}"
 : "${M2TW_CONFIG:=Release}"
 : "${M2TW_TARGET:=all}"
 : "${M2TW_STOP_VM:=auto}"
@@ -405,6 +433,13 @@ esac
 BRANCHES=()
 BRANCH_ARG=""
 BRANCHES_ARG=""
+# v0.0027 local branch commands (--branch-list / --create-branch / --merge-into)
+BRANCH_LIST_JSON=0
+CREATE_BRANCH=""
+CREATE_FROM=""
+MERGE_INTO=""
+MERGE_SOURCES=()
+MODE_BRANCH_SET=""      # create-branch | merge-into | branch-list (mutually exclusive)
 BRANCH=""
 MIRROR=""
 CURRENT_BRANCH_INDEX=0
@@ -493,7 +528,7 @@ fatal() {
     done
     if [ "$MODE" = build ]; then
         notify critical "$APP_NAME failed" "$msg"
-    else
+    elif [ "$MODE" != create-branch ] && [ "$MODE" != merge-into ] && [ "$MODE" != branch-list ]; then
         notify low "$APP_NAME $MODE failed" "$msg"
     fi
     finish "$code"
@@ -532,6 +567,22 @@ Usage:
   m2tw-latest-build --branch NAME  build only NAME (single-branch mode)
   m2tw-latest-build --branches LIST  build exactly these branches ("a b,c")
   m2tw-latest-build --repo-url URL   fetch/build from URL instead of M2TW_REPO_URL
+  m2tw-latest-build --branch-list [--json]
+                                   list local branches (tool-managed branch
+                                   repository) and remote branches; read-only,
+                                   no fetch/build/VM (JSON for the GUI)
+  m2tw-latest-build --create-branch NAME [--from BASE]
+                                   create a LOCAL branch NAME at BASE (default
+                                   base: M2TW_BRANCH, normally 2022).  BASE is
+                                   a local branch, a remote branch, or
+                                   origin/NAME to force the remote branch.
+                                   Local only: nothing is pushed.
+  m2tw-latest-build --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
+                                   merge SOURCE branch(es) into the LOCAL branch
+                                   TARGET.  Auto-merge only: a conflict (or any
+                                   other merge failure) cancels the whole merge
+                                   and leaves TARGET unchanged.  Local only:
+                                   nothing is pushed.
   m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all
                                    opt-in headless game-load smoke tests: launch
                                    the installed build on a private Xvfb display
@@ -547,6 +598,19 @@ Branches come from M2TW_BRANCHES (space/comma-separated) in
 --branches overrides the configured list.  A branch whose latest commit is
 already published is skipped unless --force; the run ends with an aggregate
 per-branch summary.
+
+Local branches (v0.0027): --create-branch, --merge-into and --branch-list work
+on a tool-managed BARE git repository at M2TW_BRANCH_REPO (default
+$M2TW_CLONES_DIR/branch-repo).  Local branches are local only: the tool never
+pushes them.  --merge-into is auto-merge only and atomic: it uses a temporary
+worktree, allows fast-forward merges, treats "already up to date" as success,
+and on a conflict (or any other merge failure) aborts, restores TARGET to its
+previous tip and leaves no worktree behind (exit 4).  A branch name that
+exists in the local branch repository is built from its local tip and wins
+over a same-named remote branch; --branch/--branches accept local branches and
+no GitHub branch probe is needed for them.  The build passes --ref <branch> to
+the pipeline (also for non-2022 remote branches), so the checked-out branch tip
+is what gets imported.
 
 Before building, the launcher checks the host dependencies with
 launcher/m2tw-deps.sh and, when some are missing, shows the missing list plus
@@ -642,12 +706,15 @@ Published builds are under ${M2TW_ARTIFACTS_ROOT}/, one per branch:
   runs/<run-id>/         packages + manifest + build log for one build
 
 Exit codes: 0 ok/up-to-date, 2 usage, 3 preflight, 4 source/fetch (including
-an unreadable GitHub repo or an unwritable path), 5 VM/SSH, 6 bundle transfer,
-7 build, 8 verification, 9 publish, 75 already running.  --check-github exits
+an unreadable GitHub repo or an unwritable path; for --merge-into also a merge
+conflict/failure, in which case TARGET is left unchanged), 5 VM/SSH, 6 bundle
+transfer, 7 build, 8 verification, 9 publish, 75 already running (also another
+branch operation holding the branch-repository lock).  --check-github exits
 0 only when the repository access test works, otherwise 4.  --vm-check exits 0
 when the manager and build VM are ready and 1 when something is missing;
 --vm-setup returns the helper's code (0 done/skipped, 1 failed, 2 usage or a
-consent prompt needed without a terminal).
+consent prompt needed without a terminal).  --create-branch exits 2 on an
+invalid/existing name or missing target, 4 when the base cannot be fetched.
 EOF
     printf '\nm2tw-latest-build %s\n' "$TOOL_VERSION"
 }
@@ -681,12 +748,10 @@ validate_branches() {
         exit 2
     fi
     for b in "${BRANCHES[@]}"; do
-        case "$b" in
-            ''|*[!A-Za-z0-9._/-]*|*..*)
-                printf 'error: invalid branch name: %s\n' "$b" >&2
-                exit 2
-                ;;
-        esac
+        if ! branch_name_valid "$b"; then
+            printf 'error: invalid branch name: %s\n' "$b" >&2
+            exit 2
+        fi
         case "$seen" in
             *" $b "*) continue ;;
         esac
@@ -728,6 +793,55 @@ parse_args() {
             --branches=*)
                 BRANCHES_ARG=${1#*=}
                 ;;
+            --branch-list)
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = branch-list ] || {
+                    printf 'error: --branch-list cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                MODE_BRANCH_SET=branch-list
+                ;;
+            --create-branch)
+                [ "$#" -ge 2 ] || { printf 'error: --create-branch needs a name\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = create-branch ] || {
+                    printf 'error: --create-branch cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                CREATE_BRANCH=$2
+                MODE_BRANCH_SET=create-branch
+                shift
+                ;;
+            --create-branch=*)
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = create-branch ] || {
+                    printf 'error: --create-branch cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                CREATE_BRANCH=${1#*=}
+                MODE_BRANCH_SET=create-branch
+                ;;
+            --from)
+                [ "$#" -ge 2 ] || { printf 'error: --from needs a base branch\n' >&2; exit 2; }
+                CREATE_FROM=$2
+                shift
+                ;;
+            --from=*)
+                CREATE_FROM=${1#*=}
+                ;;
+            --merge-into)
+                [ "$#" -ge 2 ] || { printf 'error: --merge-into needs a local target branch\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = merge-into ] || {
+                    printf 'error: --merge-into cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                MERGE_INTO=$2
+                MODE_BRANCH_SET=merge-into
+                shift
+                ;;
+            --merge-into=*)
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = merge-into ] || {
+                    printf 'error: --merge-into cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                MERGE_INTO=${1#*=}
+                MODE_BRANCH_SET=merge-into
+                ;;
+            --merge)
+                [ "$#" -ge 2 ] || { printf 'error: --merge needs a source branch\n' >&2; exit 2; }
+                MERGE_SOURCES+=("$2")
+                shift
+                ;;
+            --merge=*)
+                MERGE_SOURCES+=("${1#*=}")
+                ;;
             --repo-url)
                 [ "$#" -ge 2 ] || { printf 'error: --repo-url needs a URL
 ' >&2; exit 2; }
@@ -748,6 +862,46 @@ parse_args() {
         esac
         shift
     done
+
+    # v0.0027 local branch commands: lightweight modes that run before the
+    # build preflights (no VM/deps/build/GitHub sign-in).  --branch/--branches
+    # describe what to build and make no sense together with them.
+    if [ -n "$MODE_BRANCH_SET" ]; then
+        if [ -n "$CREATE_FROM" ] && [ "$MODE_BRANCH_SET" != create-branch ]; then
+            printf 'error: --from is only valid with --create-branch\n' >&2
+            exit 2
+        fi
+        if [ "${#MERGE_SOURCES[@]}" -gt 0 ] && [ "$MODE_BRANCH_SET" != merge-into ]; then
+            printf 'error: --merge is only valid with --merge-into\n' >&2
+            exit 2
+        fi
+        if [ -n "$BRANCH_ARG" ] || [ -n "$BRANCHES_ARG" ]; then
+            printf 'error: --branch/--branches cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2
+            exit 2
+        fi
+        case "$MODE_BRANCH_SET" in
+            create-branch)
+                [ -n "$CREATE_BRANCH" ] || { printf 'error: --create-branch needs a name\n' >&2; exit 2; }
+                ;;
+            merge-into)
+                [ -n "$MERGE_INTO" ] || { printf 'error: --merge-into needs a local target branch\n' >&2; exit 2; }
+                [ "${#MERGE_SOURCES[@]}" -gt 0 ] || { printf 'error: --merge-into needs at least one --merge SOURCE\n' >&2; exit 2; }
+                ;;
+        esac
+        MODE=$MODE_BRANCH_SET
+    else
+        if [ -n "$CREATE_FROM" ]; then
+            printf 'error: --from is only valid with --create-branch\n' >&2
+            exit 2
+        fi
+        if [ "${#MERGE_SOURCES[@]}" -gt 0 ]; then
+            printf 'error: --merge is only valid with --merge-into\n' >&2
+            exit 2
+        fi
+    fi
+    if [ "$SPACE_JSON" -eq 1 ] && [ "$MODE" = branch-list ]; then
+        BRANCH_LIST_JSON=1
+    fi
 
     normalize_branches
     validate_branches
@@ -836,8 +990,13 @@ parse_args() {
     if [ -n "$M2TW_GUEST_FREE_GB" ]; then
         space_validate_number M2TW_GUEST_FREE_GB "$M2TW_GUEST_FREE_GB" 1
     fi
-    if [ "$SPACE_JSON" -eq 1 ] && [ "$MODE" != space-plan ] && [ "$MODE" != vm-check ]; then
-        printf 'error: --json is only valid with --space-plan or --vm-check\n' >&2
+    if [ "$SPACE_JSON" -eq 1 ] && [ "$MODE" != space-plan ] && [ "$MODE" != vm-check ] \
+            && [ "$MODE" != branch-list ]; then
+        printf 'error: --json is only valid with --space-plan, --vm-check or --branch-list\n' >&2
+        exit 2
+    fi
+    if [ "$BRANCH_LIST_JSON" -eq 1 ] && [ "$MODE" != branch-list ]; then
+        printf 'error: --json is only valid with --space-plan, --vm-check or --branch-list\n' >&2
         exit 2
     fi
 }
@@ -1622,6 +1781,16 @@ writable_preflight() {
         writable_dir_or_fatal M2TW_CLONES_DIR "$M2TW_CLONES_DIR" \
             '$HOME/.local/share/m2tw-builds/clones'
     fi
+    # A local branch is mirrored from the local branch repository, so its
+    # parent directory must be writable too (remote-only builds never touch it).
+    local lb
+    for lb in "${BRANCHES[@]}"; do
+        if branch_is_local "$lb"; then
+            writable_dir_or_fatal M2TW_BRANCH_REPO "$(dirname -- "$M2TW_BRANCH_REPO")" \
+                '$HOME/.local/share/m2tw-builds/clones'
+            break
+        fi
+    done
     writable_dir_or_fatal M2TW_ARTIFACTS_ROOT "$M2TW_ARTIFACTS_ROOT" \
         '$HOME/.local/share/m2tw-builds/artifacts'
     say 'writable paths ok (state, source mirrors, artifacts)'
@@ -1630,6 +1799,17 @@ writable_preflight() {
 # --- preflight --------------------------------------------------------------
 preflight() {
     local cmd
+    # N3: a non-bare (or unreadable) M2TW_BRANCH_REPO is not used as a local
+    # branch repository.  Say so instead of silently treating local branches
+    # as remote ones for this run.
+    if [ -e "$M2TW_BRANCH_REPO" ] && ! branch_repo_is_valid; then
+        if branch_repo_unreadable; then
+            warn "M2TW_BRANCH_REPO is not readable; local branches are ignored in this run: $M2TW_BRANCH_REPO"
+        elif ! branch_repo_dir_empty; then
+            warn "M2TW_BRANCH_REPO exists but is not a bare git repository; local branches are ignored in this run: $M2TW_BRANCH_REPO" \
+                 'Move it away or point M2TW_BRANCH_REPO at a new directory to use local branches.'
+        fi
+    fi
     for cmd in git flock python3 timeout df; do
         require_cmd "$cmd" 'Install missing host tools: bash launcher/m2tw-deps.sh plan --profile host'
     done
@@ -2060,6 +2240,13 @@ github_access_failure() { # CLASS BRANCH
 # window; terminal `gh auth login` as the headless/CLI fallback) and retries the
 # check once.
 check_github_access() {
+    # v0.0027: a local branch is built from the local branch repository and
+    # does not need a GitHub branch probe (or any network access at all).
+    if branch_is_local "$BRANCH"; then
+        REMOTE_SHA=$(local_branch_commit "$BRANCH")
+        say "local branch $BRANCH (in $M2TW_BRANCH_REPO): tip ${REMOTE_SHA:0:12} — no GitHub branch lookup needed"
+        return 0
+    fi
     say "checking GitHub access to $M2TW_REPO_URL (branch $BRANCH) ..."
     if github_access_probe "$BRANCH"; then
         REMOTE_SHA=$PROBE_SHA
@@ -2081,7 +2268,8 @@ check_github_access() {
 # fetch, no build, no VM, no state/log writes.  Exit 0 only when every
 # configured branch passes the same `git ls-remote --heads` access test.
 run_check_github_command() {
-    local b branch_list failed=0
+    local b branch_list failed=0 errf
+    errf=$(mktemp "${TMPDIR:-/tmp}/m2tw-checkgithub.XXXXXX") || errf=/dev/null
     printf '=====================================================================\n'
     printf ' m2tw-latest-build %s — GitHub access check (read-only)\n' "$TOOL_VERSION"
     printf '=====================================================================\n'
@@ -2107,6 +2295,33 @@ run_check_github_command() {
     printf -- '---------------------------------------------------------------------\n'
     printf ' repository access test (reads refs only; no fetch, no build, no VM):\n'
     for b in "${BRANCHES[@]}"; do
+        # v0.0027: a local branch needs no remote branch, but keep checking that
+        # the remote repository itself is reachable (and report it clearly).
+        if branch_is_local "$b"; then
+            local local_tip remote_rc=0 remote_err_txt=""
+            local_tip=$(local_branch_commit "$b")
+            printf ' test:       local branch %s in %s (tip %s)\n' "$b" "$M2TW_BRANCH_REPO" "${local_tip:0:12}"
+            printf " remote:     GIT_TERMINAL_PROMPT=0 git ls-remote '%s' HEAD (reachability only)\n" "$M2TW_REPO_URL"
+            if GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+                    git ls-remote "$M2TW_REPO_URL" HEAD >/dev/null 2>"$errf"; then
+                printf ' access:     branch %s OK (local branch; remote repository reachable)\n' "$b"
+            else
+                failed=1
+                remote_err_txt=$(sed -n '1,5p' "$errf" 2>/dev/null | tr '\n' ' ')
+                remote_err_txt=${remote_err_txt% }
+                PROBE_CLASS=$(classify_github_error "$remote_err_txt")
+                printf ' access:     branch %s local OK, but the remote repository FAILED (%s)\n' "$b" "$PROBE_CLASS"
+                [ -n "$remote_err_txt" ] && printf ' git said:   %s\n' "$remote_err_txt"
+                printf ' next steps:\n'
+                if [ "$PROBE_CLASS" = no-credential ] && [ "$GUI_AVAILABLE" -eq 1 ] \
+                        && [ "$GUI_HINT_PRINTED" -eq 0 ]; then
+                    printf '   - %s\n' "$(gui_signin_hint_text)"
+                    GUI_HINT_PRINTED=1
+                fi
+                github_next_steps "$PROBE_CLASS" "$b" | sed 's/^/   - /'
+            fi
+            continue
+        fi
         printf " test:       GIT_TERMINAL_PROMPT=0 git ls-remote --heads '%s' 'refs/heads/%s'\n" \
             "$M2TW_REPO_URL" "$b"
         if github_access_probe "$b"; then
@@ -2128,6 +2343,7 @@ run_check_github_command() {
             github_next_steps "$PROBE_CLASS" "$b" | sed 's/^/   - /'
         fi
     done
+    rm -f "$errf" 2>/dev/null || true
     printf -- '---------------------------------------------------------------------\n'
     if [ "$failed" -eq 0 ]; then
         printf 'GITHUB ACCESS OK\n'
@@ -2287,18 +2503,36 @@ vm_health_preflight() { # build/dry run: consent-based VM check + setup offer
 
 update_mirror() {
     local clone=$MIRROR
+    # v0.0027: a local branch's mirror is sourced from the local branch
+    # repository (M2TW_BRANCH_REPO), not from the remote.  Local branches win
+    # over same-named remote branches.  The mirror still uses its "origin"
+    # remote name, so checkout/fetch logic below is shared.
+    local local_branch=0 source_url=$M2TW_REPO_URL
+    if branch_is_local "$BRANCH"; then
+        local_branch=1
+        source_url=$M2TW_BRANCH_REPO
+    fi
     if [ -d "$clone/.git" ]; then
         local url
         url=$(git -C "$clone" remote get-url origin 2>/dev/null || true)
-        if [ "$url" != "$M2TW_REPO_URL" ]; then
-            warn "mirror origin is '${url:-<none>}'; pointing it at $M2TW_REPO_URL"
-            git -C "$clone" remote set-url origin "$M2TW_REPO_URL" \
+        if [ "$url" != "$source_url" ]; then
+            warn "mirror origin is '${url:-<none>}'; pointing it at $source_url"
+            git -C "$clone" remote set-url origin "$source_url" \
                 || fatal 4 "cannot update the mirror's origin remote"
         fi
-        say "fetching origin/$BRANCH ..."
+        if [ "$local_branch" -eq 1 ]; then
+            say "fetching local branch $BRANCH from $source_url ..."
+        else
+            say "fetching origin/$BRANCH ..."
+        fi
         if ! GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" git -C "$clone" \
                 fetch --force --no-tags --prune origin \
                 "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"; then
+            if [ "$local_branch" -eq 1 ]; then
+                fatal 4 "git fetch failed; the local branch mirror was not updated" \
+                    "Retry: git -C '$clone' fetch --force '$source_url' '+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH'" \
+                    "Inspect the local branch repository: git -C '$M2TW_BRANCH_REPO' branch -v"
+            fi
             fatal 4 "git fetch failed; the source mirror was not updated" \
                 "Retry in a terminal: git -C '$clone' fetch --force origin $BRANCH" \
                 'If it asks for a password: gh auth login'
@@ -2309,10 +2543,18 @@ update_mirror() {
                 "Move it away (for example: mv '$clone' '${clone}.broken') and run again."
         fi
         mkdir -p "$(dirname -- "$clone")" || fatal 4 "cannot create $(dirname -- "$clone")"
-        say "first run: cloning $M2TW_REPO_URL (branch $BRANCH)"
-        say "this downloads several GB; later runs only fetch the differences"
+        if [ "$local_branch" -eq 1 ]; then
+            say "first run: cloning local branch $BRANCH from $source_url"
+        else
+            say "first run: cloning $M2TW_REPO_URL (branch $BRANCH)"
+            say "this downloads several GB; later runs only fetch the differences"
+        fi
         if ! GIT_TERMINAL_PROMPT=0 timeout "$M2TW_CLONE_TIMEOUT" \
-                git clone --progress --no-tags --branch "$BRANCH" "$M2TW_REPO_URL" "$clone"; then
+                git clone --progress --no-tags --branch "$BRANCH" "$source_url" "$clone"; then
+            if [ "$local_branch" -eq 1 ]; then
+                fatal 4 "cloning the local branch failed: $BRANCH from $source_url" \
+                    "Inspect the local branch repository: git -C '$M2TW_BRANCH_REPO' branch -v"
+            fi
             fatal 4 "cloning the source failed" \
                 'Check the network and GitHub access, then double-click the shortcut again.'
         fi
@@ -2321,7 +2563,11 @@ update_mirror() {
     local remote_sha
     remote_sha=$(git -C "$clone" rev-parse --verify "refs/remotes/origin/${BRANCH}^{commit}" 2>/dev/null) \
         || fatal 4 "the mirror has no origin/$BRANCH after fetching"
-    say "latest origin/$BRANCH: ${remote_sha:0:12}"
+    if [ "$local_branch" -eq 1 ]; then
+        say "latest local $BRANCH: ${remote_sha:0:12}"
+    else
+        say "latest origin/$BRANCH: ${remote_sha:0:12}"
+    fi
 
     local dirty
     dirty=$(git -C "$clone" status --porcelain --untracked-files=normal 2>/dev/null || true)
@@ -2428,7 +2674,11 @@ PY
 
 report_status() { # report_status — uses REMOTE_SHA; never builds, never fetches a mirror
     printf '\n'
-    say "GitHub check for branch $BRANCH (nothing was built):"
+    if branch_is_local "$BRANCH"; then
+        say "status for local branch $BRANCH (nothing was built; no GitHub lookup needed):"
+    else
+        say "GitHub check for branch $BRANCH (nothing was built):"
+    fi
     local published
     if published=$(find_published_build 2>/dev/null); then
         say 'newest published build for this branch:'
@@ -2458,7 +2708,11 @@ decide_stop_vm() {
 run_pipeline() {
     local stop_vm
     stop_vm=$(decide_stop_vm)
-    local -a args=(--source "$MIRROR" --branch "$BRANCH"
+    # v0.0027: --ref is what the guest imports/checks out.  It must be the
+    # branch the mirror is actually on (the mirror's local ref), not the
+    # pipeline default 2022 — this is what makes local branches and non-2022
+    # remote branches build their own tip.
+    local -a args=(--source "$MIRROR" --branch "$BRANCH" --ref "$BRANCH"
                    --config "$M2TW_CONFIG" --target "$M2TW_TARGET")
     [ "$stop_vm" = 1 ] && args+=(--stop)
     [ "$FORCE" = 1 ] && args+=(--force)
@@ -3086,6 +3340,592 @@ install_after_build() { # called only after a successful branch build
     fi
 }
 
+# --- local branches (v0.0027) ----------------------------------------------
+# A tool-managed BARE git repo at M2TW_BRANCH_REPO holds local branches under
+# refs/heads/<name>.  Remote branches are fetched on demand into
+# refs/remotes/origin/<name>.  Nothing in this section ever pushes to a remote.
+# The build path treats a local branch as a source branch: its per-branch
+# mirror is cloned/fetched from this repo and the GitHub branch probe is skipped.
+#
+# Commands:
+#   --branch-list [--json]                     read-only list (local + remote)
+#   --create-branch NAME [--from BASE]         git branch --no-track (no upstream)
+#   --merge-into TARGET --merge SOURCE ...     atomic auto-merge via a temporary
+#                                              worktree; conflicts roll back.
+
+BRANCH_REMOTE_ERR=""
+BRANCH_REMOTE_SHA=""
+BRANCH_FETCH_ERR=""
+BRANCH_FETCHED_SHA=""
+BRANCH_RESOLVED_REF=""
+BRANCH_RESOLVED_KIND=""
+BRANCH_RESOLVED_NAME=""
+BRANCH_RESOLVED_SHA=""
+MERGE_ACTIVE=0
+MERGE_OK=0
+MERGE_ORIG_TIP=""
+MERGE_WORKTREE=""
+MERGE_TARGET=""
+
+branch_name_valid() { # NAME — same rule as the --branch/--branches names
+    local name=$1
+    [ -n "$name" ] || return 1
+    [ "${#name}" -le 100 ] || return 1
+    case "$name" in
+        *[!A-Za-z0-9._/-]*|*..*) return 1 ;;
+    esac
+    # Let git apply the remaining ref rules (leading '-', '.lock', leading '.',
+    # trailing '/', '//', 'HEAD', ...) so an invalid name is refused with
+    # exit 2 instead of failing later inside `git branch`/`git merge`.
+    command -v git >/dev/null 2>&1 || return 0
+    git check-ref-format --branch "$name" >/dev/null 2>&1
+}
+
+branch_repo_is_valid() { # 0 when M2TW_BRANCH_REPO is an existing bare repo
+    [ -d "$M2TW_BRANCH_REPO" ] || return 1
+    [ "$(git -C "$M2TW_BRANCH_REPO" rev-parse --is-bare-repository 2>/dev/null || true)" = true ]
+}
+
+branch_repo_dir_empty() { # 0 when the path is an existing EMPTY directory
+    [ -d "$M2TW_BRANCH_REPO" ] || return 1
+    [ -z "$(ls -A -- "$M2TW_BRANCH_REPO" 2>/dev/null)" ]
+}
+
+branch_repo_unreadable() { # 0 when the path exists but cannot be read/entered
+    [ -d "$M2TW_BRANCH_REPO" ] || return 1
+    [ ! -r "$M2TW_BRANCH_REPO" ] || [ ! -x "$M2TW_BRANCH_REPO" ]
+}
+
+local_branch_commit() { # NAME -> commit sha (prints nothing for a non-local branch)
+    local name=$1
+    [ -n "$name" ] || return 1
+    [ -d "$M2TW_BRANCH_REPO" ] || return 1
+    git -C "$M2TW_BRANCH_REPO" rev-parse --verify --quiet "refs/heads/${name}^{commit}" 2>/dev/null
+}
+
+branch_is_local() { # NAME — 0 when NAME exists as a local branch (build path)
+    local name=$1
+    branch_name_valid "$name" || return 1
+    # Only a valid bare branch repository defines local branches; an empty
+    # directory is not one yet, and a non-bare path is never used as one.
+    branch_repo_is_valid || return 1
+    [ -n "$(local_branch_commit "$name" 2>/dev/null || true)" ]
+}
+
+branch_repo_ensure() { # create/validate the bare repo and its origin remote
+    if [ -e "$M2TW_BRANCH_REPO" ] && ! branch_repo_is_valid; then
+        if branch_repo_unreadable; then
+            fatal 4 "the local branch repository is not readable: $M2TW_BRANCH_REPO (permission denied)" \
+                'Fix the directory permissions or point M2TW_BRANCH_REPO at a writable path.'
+        fi
+        if ! branch_repo_dir_empty; then
+            fatal 4 "the local branch repository path exists but is not a bare git repository: $M2TW_BRANCH_REPO" \
+                'It must be the tool-managed BARE repo (default: $M2TW_CLONES_DIR/branch-repo).' \
+                'Move the existing path away or set M2TW_BRANCH_REPO to a new directory.'
+        fi
+        # An existing EMPTY directory is initialised in place below.
+    fi
+    if ! branch_repo_is_valid; then
+        mkdir -p -- "$(dirname -- "$M2TW_BRANCH_REPO")" 2>/dev/null \
+            || fatal 4 "cannot create the parent directory of M2TW_BRANCH_REPO: $M2TW_BRANCH_REPO" \
+                'Set M2TW_BRANCH_REPO to a writable path (default: $M2TW_CLONES_DIR/branch-repo).'
+        git init --bare --quiet "$M2TW_BRANCH_REPO" 2>/dev/null \
+            || fatal 4 "cannot create the local branch repository: $M2TW_BRANCH_REPO"
+    fi
+    local url
+    url=$(git -C "$M2TW_BRANCH_REPO" remote get-url origin 2>/dev/null || true)
+    if [ -z "$url" ]; then
+        git -C "$M2TW_BRANCH_REPO" remote add origin "$M2TW_REPO_URL" 2>/dev/null \
+            || fatal 4 "cannot add the origin remote to the local branch repository: $M2TW_BRANCH_REPO"
+    elif [ "$url" != "$M2TW_REPO_URL" ]; then
+        say "branch repository origin is '${url}'; pointing it at $M2TW_REPO_URL"
+        git -C "$M2TW_BRANCH_REPO" remote set-url origin "$M2TW_REPO_URL" 2>/dev/null \
+            || fatal 4 "cannot update the origin remote of the local branch repository: $M2TW_BRANCH_REPO"
+    fi
+}
+
+branch_repo_lock() { # exclusive lock for branch mutations; exit 75 when busy
+    mkdir -p -- "$(dirname -- "$M2TW_BRANCH_REPO")" 2>/dev/null \
+        || fatal 4 "cannot create the parent directory of M2TW_BRANCH_REPO: $M2TW_BRANCH_REPO"
+    exec 8>"${M2TW_BRANCH_REPO}.lock" \
+        || fatal 4 "cannot open the local branch repository lock: ${M2TW_BRANCH_REPO}.lock"
+    if ! flock -n 8; then
+        fatal 75 "another local branch operation is running (lock: ${M2TW_BRANCH_REPO}.lock)" \
+            'Wait for it to finish and try again.'
+    fi
+}
+
+branch_remote_heads() { # list remote heads as "name<TAB>sha", sorted by name
+    local err out rc=0
+    BRANCH_REMOTE_ERR=""
+    err=$(mktemp "${TMPDIR:-/tmp}/m2tw-branch-lsremote.XXXXXX") \
+        || { BRANCH_REMOTE_ERR='cannot create a temporary file'; return 1; }
+    out=$(GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+        git ls-remote --heads "$M2TW_REPO_URL" 2>"$err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        BRANCH_REMOTE_ERR=$(sed -n '1,3p' "$err" 2>/dev/null | tr '\n' ' ')
+        rm -f "$err"
+        BRANCH_REMOTE_ERR=${BRANCH_REMOTE_ERR% }
+        return 1
+    fi
+    rm -f "$err"
+    printf '%s\n' "$out" | awk 'NF >= 2 && $2 ~ /^refs\/heads\// {
+        name = substr($2, 12); if (name != "") print name "\t" $1
+    }' | LC_ALL=C sort
+    return 0
+}
+
+branch_remote_probe() { # NAME -> 0 found (BRANCH_REMOTE_SHA), 2 missing, 1 error
+    local name=$1 err out rc=0
+    BRANCH_REMOTE_SHA=""
+    BRANCH_REMOTE_ERR=""
+    err=$(mktemp "${TMPDIR:-/tmp}/m2tw-branch-probe.XXXXXX") \
+        || { BRANCH_REMOTE_ERR='cannot create a temporary file'; return 1; }
+    out=$(GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+        git ls-remote --heads "$M2TW_REPO_URL" "refs/heads/$name" 2>"$err") || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        BRANCH_REMOTE_ERR=$(sed -n '1,3p' "$err" 2>/dev/null | tr '\n' ' ')
+        rm -f "$err"
+        BRANCH_REMOTE_ERR=${BRANCH_REMOTE_ERR% }
+        return 1
+    fi
+    rm -f "$err"
+    BRANCH_REMOTE_SHA=$(printf '%s\n' "$out" | awk 'NR == 1 { print $1 }')
+    [ -n "$BRANCH_REMOTE_SHA" ] || return 2
+    return 0
+}
+
+branch_fetch_remote() { # NAME -> 0 (BRANCH_FETCHED_SHA) / 1 (BRANCH_FETCH_ERR)
+    local name=$1 err rc=0
+    BRANCH_FETCHED_SHA=""
+    BRANCH_FETCH_ERR=""
+    err=$(mktemp "${TMPDIR:-/tmp}/m2tw-branch-fetch.XXXXXX") \
+        || { BRANCH_FETCH_ERR='cannot create a temporary file'; return 1; }
+    if ! GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+            git -C "$M2TW_BRANCH_REPO" fetch --force --no-tags --quiet origin \
+            "+refs/heads/${name}:refs/remotes/origin/${name}" 2>"$err"; then
+        BRANCH_FETCH_ERR=$(sed -n '1,3p' "$err" 2>/dev/null | tr '\n' ' ')
+        rm -f "$err"
+        BRANCH_FETCH_ERR=${BRANCH_FETCH_ERR% }
+        return 1
+    fi
+    rm -f "$err"
+    BRANCH_FETCHED_SHA=$(git -C "$M2TW_BRANCH_REPO" rev-parse --verify --quiet \
+        "refs/remotes/origin/${name}^{commit}" 2>/dev/null) || return 1
+    [ -n "$BRANCH_FETCHED_SHA" ] || return 1
+    return 0
+}
+
+# branch_resolve_source SPEC — resolve a base/source for create/merge.
+# "origin/NAME" forces the remote branch NAME; otherwise a local branch wins
+# over a remote branch of the same name.  Remote branches are fetched into
+# refs/remotes/origin/NAME.  Sets BRANCH_RESOLVED_{REF,KIND,NAME,SHA} or calls
+# fatal (exit 4 / 2 for an invalid name).
+branch_resolve_source() { # SPEC
+    local spec=$1 name kind sha probe=0
+    BRANCH_RESOLVED_REF=""
+    BRANCH_RESOLVED_KIND=""
+    BRANCH_RESOLVED_NAME=""
+    BRANCH_RESOLVED_SHA=""
+    case "$spec" in
+        origin/*)
+            name=${spec#origin/}
+            branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
+            kind=remote
+            ;;
+        *)
+            name=$spec
+            branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
+            if sha=$(local_branch_commit "$name"); then
+                BRANCH_RESOLVED_REF="refs/heads/${name}"
+                BRANCH_RESOLVED_KIND=local
+                BRANCH_RESOLVED_NAME=$name
+                BRANCH_RESOLVED_SHA=$sha
+                return 0
+            fi
+            kind=remote
+            ;;
+    esac
+    # Remote branch: probe first for a clear "not found" vs "cannot reach" error.
+    branch_remote_probe "$name" || probe=$?
+    if [ "$probe" -eq 2 ]; then
+        fatal 4 "branch '$name' was not found in $M2TW_REPO_URL" \
+            'List branches with: m2tw-latest-build --branch-list' \
+            'Create a local branch from an existing base first: --create-branch NAME --from BASE'
+    elif [ "$probe" -ne 0 ]; then
+        fatal 4 "cannot query the remote repository for branch '$name': ${BRANCH_REMOTE_ERR:-unknown error}" \
+            'Check the network connection and the GitHub login (gh auth status),' \
+            'or use a local branch (in M2TW_BRANCH_REPO) as the base/source.'
+    fi
+    if ! branch_fetch_remote "$name"; then
+        fatal 4 "cannot fetch remote branch '$name' from $M2TW_REPO_URL" \
+            "${BRANCH_FETCH_ERR:-git fetch failed}" \
+            'Check the network connection and the GitHub login; local branches in the local branch repository keep working.'
+    fi
+    BRANCH_RESOLVED_REF="refs/remotes/origin/${name}"
+    BRANCH_RESOLVED_KIND=remote
+    BRANCH_RESOLVED_NAME=$name
+    BRANCH_RESOLVED_SHA=$BRANCH_FETCHED_SHA
+    return 0
+}
+
+# merge_cleanup — EXIT trap for --merge-into: remove the temporary worktree and,
+# unless the merge finished successfully, restore TARGET to its original tip.
+merge_cleanup() {
+    if [ -n "${MERGE_WORKTREE:-}" ]; then
+        git -C "$M2TW_BRANCH_REPO" worktree remove --force "$MERGE_WORKTREE" >/dev/null 2>&1 || true
+        if [ -e "$MERGE_WORKTREE" ]; then
+            rm -rf -- "$MERGE_WORKTREE" 2>/dev/null || true
+        fi
+        git -C "$M2TW_BRANCH_REPO" worktree prune >/dev/null 2>&1 || true
+        MERGE_WORKTREE=""
+    fi
+    if [ "${MERGE_ACTIVE:-0}" -eq 1 ] && [ "${MERGE_OK:-0}" -ne 1 ] \
+            && [ -n "${MERGE_TARGET:-}" ] && [ -n "${MERGE_ORIG_TIP:-}" ]; then
+        git -C "$M2TW_BRANCH_REPO" branch -f "$MERGE_TARGET" "$MERGE_ORIG_TIP" >/dev/null 2>&1 || true
+        MERGE_ACTIVE=0
+    fi
+}
+
+run_branch_list_command() { # --branch-list [--json] — read-only
+    local tmp exists=0 remote_err="" rc=0
+    if [ -e "$M2TW_BRANCH_REPO" ] && ! branch_repo_is_valid; then
+        if branch_repo_unreadable; then
+            fatal 4 "the local branch repository is not readable: $M2TW_BRANCH_REPO (permission denied)" \
+                'Fix the directory permissions or point M2TW_BRANCH_REPO at a readable path.'
+        fi
+        if ! branch_repo_dir_empty; then
+            fatal 4 "the local branch repository path exists but is not a bare git repository: $M2TW_BRANCH_REPO" \
+                'It must be the tool-managed BARE repo (default: $M2TW_CLONES_DIR/branch-repo).' \
+                'Move the existing path away or set M2TW_BRANCH_REPO to a new directory.'
+        fi
+        # An existing empty directory is not a branch repository (yet): the
+        # list reports branch_repo_exists=false and local=[] and exits 0.
+    fi
+    require_cmd git
+    if [ "$BRANCH_LIST_JSON" -eq 1 ]; then
+        require_cmd python3
+    fi
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/m2tw-branch-list.XXXXXX") \
+        || fatal 3 'cannot create a temporary directory'
+    : >"$tmp/local.tsv"
+    : >"$tmp/remote.tsv"
+    if branch_repo_is_valid; then
+        exists=1
+        git -C "$M2TW_BRANCH_REPO" for-each-ref \
+            --format='%(refname:short)%09%(objectname)%09%(subject)' refs/heads \
+            >"$tmp/local.tsv" 2>/dev/null || : >"$tmp/local.tsv"
+        LC_ALL=C sort -t $'\t' -k1,1 -o "$tmp/local.tsv" "$tmp/local.tsv" 2>/dev/null || true
+    fi
+    if ! branch_remote_heads >"$tmp/remote.tsv"; then
+        remote_err=${BRANCH_REMOTE_ERR:-unknown error}
+        : >"$tmp/remote.tsv"
+    fi
+    if [ "$BRANCH_LIST_JSON" -eq 1 ]; then
+        python3 - "$tmp/local.tsv" "$tmp/remote.tsv" "$M2TW_REPO_URL" \
+            "$M2TW_BRANCH_REPO" "$exists" "$remote_err" <<'PY' || rc=$?
+import json
+import sys
+
+local_tsv, remote_tsv, repo_url, branch_repo, exists, remote_err = sys.argv[1:7]
+
+
+def rows(path):
+    out = []
+    try:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            for line in handle:
+                line = line.rstrip('\n')
+                if line:
+                    out.append(line.split('\t'))
+    except OSError:
+        pass
+    return out
+
+
+local = []
+for parts in rows(local_tsv):
+    if len(parts) >= 2:
+        local.append({
+            'name': parts[0],
+            'commit': parts[1],
+            'short': parts[1][:8],
+            'subject': '\t'.join(parts[2:]),
+        })
+remote = []
+for parts in rows(remote_tsv):
+    if len(parts) >= 2:
+        remote.append({'name': parts[0], 'commit': parts[1]})
+print(json.dumps({
+    'repo_url': repo_url,
+    'branch_repo': branch_repo,
+    'branch_repo_exists': exists == '1',
+    'local': local,
+    'remote': remote,
+    'remote_error': remote_err,
+}, indent=2))
+PY
+        rm -rf -- "$tmp"
+        [ "$rc" -eq 0 ] || fatal 4 'cannot render the branch list as JSON'
+        return 0
+    fi
+    printf 'Local branches (local only; in %s):\n' "$M2TW_BRANCH_REPO"
+    if [ -s "$tmp/local.tsv" ]; then
+        local name sha subject
+        while IFS=$'\t' read -r name sha subject; do
+            printf '  %-28s %s  %s\n' "$name" "${sha:0:8}" "$subject"
+        done <"$tmp/local.tsv"
+    else
+        printf '  (none)\n'
+    fi
+    printf '\nRemote branches (%s):\n' "$M2TW_REPO_URL"
+    if [ -s "$tmp/remote.tsv" ]; then
+        local rname rsha
+        while IFS=$'\t' read -r rname rsha; do
+            printf '  %-28s %s\n' "$rname" "${rsha:0:8}"
+        done <"$tmp/remote.tsv"
+    else
+        if [ -n "$remote_err" ]; then
+            printf '  (unavailable: %s)\n' "$remote_err"
+        else
+            printf '  (none)\n'
+        fi
+    fi
+    if [ -n "$remote_err" ]; then
+        printf '\n[m2tw] warning: could not list remote branches: %s\n' "$remote_err" >&2
+    fi
+    rm -rf -- "$tmp"
+    return 0
+}
+
+run_create_branch_command() { # --create-branch NAME [--from BASE]
+    local name=$CREATE_BRANCH base_spec=${CREATE_FROM:-$M2TW_BRANCH}
+    local probe=0 base_kind base_name base_sha tip
+    branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
+    case "$base_spec" in
+        origin/*)
+            branch_name_valid "${base_spec#origin/}" \
+                || fatal 2 "invalid base branch name: ${base_spec#origin/}"
+            ;;
+        *)
+            branch_name_valid "$base_spec" || fatal 2 "invalid base branch name: $base_spec"
+            ;;
+    esac
+    require_cmd git
+    require_cmd flock
+    branch_repo_lock
+    branch_repo_ensure
+
+    if [ -n "$(local_branch_commit "$name" 2>/dev/null || true)" ]; then
+        fatal 2 "local branch '$name' already exists in $M2TW_BRANCH_REPO" \
+            "Choose another name, or build it with: m2tw-latest-build --branch '$name'"
+    fi
+    # Branch refs form a hierarchy: 'feature' and 'feature/foo' cannot both
+    # exist as local branches.  Report that as a name refusal (exit 2), not as
+    # a git failure (exit 4).
+    local existing
+    while IFS= read -r existing; do
+        [ -n "$existing" ] || continue
+        case "$existing" in
+            "$name"/*)
+                fatal 2 "cannot create local branch '$name': it conflicts with existing local branch '$existing' (branch names form a hierarchy; '${existing}' lives below '${name}')" \
+                    "Choose a name that is not a parent of an existing local branch, for example '${name}-new'."
+                ;;
+        esac
+        case "$name" in
+            "$existing"/*)
+                fatal 2 "cannot create local branch '$name': existing local branch '$existing' is a parent of that name (branch names form a hierarchy)" \
+                    "Choose a different name, for example '${name//\//-}'."
+                ;;
+        esac
+    done < <(git -C "$M2TW_BRANCH_REPO" for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null || true)
+
+    branch_remote_probe "$name" || probe=$?
+    case "$probe" in
+        0)
+            fatal 2 "a remote branch named '$name' already exists in $M2TW_REPO_URL" \
+                "Choose another local name (for example '${name}-local'): a local branch with the same name would shadow the remote branch when building."
+            ;;
+        2)
+            ;;
+        *)
+            warn "could not check whether a remote branch named '$name' exists (${BRANCH_REMOTE_ERR:-unknown error}); creating the local branch anyway"
+            ;;
+    esac
+
+    branch_resolve_source "$base_spec"
+    base_kind=$BRANCH_RESOLVED_KIND
+    base_name=$BRANCH_RESOLVED_NAME
+    base_sha=$BRANCH_RESOLVED_SHA
+
+    if ! git -C "$M2TW_BRANCH_REPO" branch --no-track "$name" "$BRANCH_RESOLVED_REF" >/dev/null 2>&1; then
+        fatal 4 "cannot create local branch '$name' in $M2TW_BRANCH_REPO" \
+            "Inspect the branch repository: git -C '$M2TW_BRANCH_REPO' branch -a"
+    fi
+    tip=$(local_branch_commit "$name") \
+        || fatal 4 "local branch '$name' was created but cannot be read back from $M2TW_BRANCH_REPO"
+    say "created local branch '$name' at ${tip:0:12} (base: $base_kind $base_name @ ${base_sha:0:8})"
+    say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$name'"
+    return 0
+}
+
+run_merge_command() { # --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
+    local target=$MERGE_INTO src s out rc new_tip i
+    local -a sources=() unique=() src_refs=() src_names=() merged=() uptodate=()
+    branch_name_valid "$target" || fatal 2 "invalid target branch name: $target"
+    for src in "${MERGE_SOURCES[@]}"; do
+        case "$src" in
+            origin/*) branch_name_valid "${src#origin/}" || fatal 2 "invalid source branch name: ${src#origin/}" ;;
+            *) branch_name_valid "$src" || fatal 2 "invalid source branch name: $src" ;;
+        esac
+        sources+=("$src")
+    done
+    # Dedupe and refuse a self-merge before touching anything.  A remote
+    # counterpart (origin/TARGET) is a different ref and IS allowed: merging
+    # origin/TARGET into the local TARGET updates the local branch from the
+    # remote branch of the same name.
+    local seen=""
+    for s in "${sources[@]}"; do
+        if [ "$s" = "$target" ]; then
+            fatal 2 "cannot merge branch '$target' into itself"
+        fi
+        case "$seen" in
+            *$'\n'"$s"$'\n'*) continue ;;
+        esac
+        seen+=$'\n'"$s"$'\n'
+        unique+=("$s")
+    done
+    sources=("${unique[@]}")
+
+    require_cmd git
+    require_cmd flock
+    branch_repo_lock
+    branch_repo_ensure
+
+    if [ -z "$(local_branch_commit "$target" 2>/dev/null || true)" ]; then
+        fatal 2 "'$target' is not a local branch in $M2TW_BRANCH_REPO" \
+            "Create it first: m2tw-latest-build --create-branch '$target' --from BASE" \
+            'Only local branches can be merged into; remote branches are never modified.'
+    fi
+    # Merge commits need a git identity; report it before touching TARGET.
+    if ! git -C "$M2TW_BRANCH_REPO" var GIT_COMMITTER_IDENT >/dev/null 2>&1; then
+        fatal 4 'git author identity is not configured; a merge that creates a commit needs user.name and user.email' \
+            "Set them once with: git config --global user.name '...' ; git config --global user.email '...'"
+    fi
+    # Never move a branch out from under a worktree the user is working in:
+    # a forced worktree add would move TARGET's ref while that worktree's
+    # files/index stay on the old commit.  Refuse instead (TARGET unchanged).
+    # First prune registrations whose directory is already gone (e.g. a
+    # previous run that was killed hard); that never touches a live worktree.
+    git -C "$M2TW_BRANCH_REPO" worktree prune >/dev/null 2>&1 || true
+    local wt_branch="branch refs/heads/${target}" wt_list wt_path=""
+    wt_list=$(git -C "$M2TW_BRANCH_REPO" worktree list --porcelain 2>/dev/null || true)
+    wt_path=$(printf '%s\n' "$wt_list" | awk -v b="$wt_branch" '
+        BEGIN { RS = ""; FS = "\n" }
+        {
+            path = ""; has = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^worktree /) path = substr($i, 10)
+                if ($i == b) has = 1
+            }
+            if (has && path != "") { print path; exit }
+        }')
+    if [ -n "$wt_path" ]; then
+        fatal 2 "local branch '$target' is checked out in another worktree: $wt_path" \
+            "Switch that worktree away from '$target' or remove it first, then merge again." \
+            "Inspect: git -C '$M2TW_BRANCH_REPO' worktree list" \
+            "TARGET was not changed."
+    fi
+
+    # Resolve/fetch every source BEFORE mutating TARGET, so a missing branch or
+    # network error can never leave a partially merged target.
+    for s in "${sources[@]}"; do
+        branch_resolve_source "$s"
+        src_refs+=("$BRANCH_RESOLVED_REF")
+        src_names+=("$BRANCH_RESOLVED_NAME")
+    done
+
+    MERGE_TARGET=$target
+    MERGE_ORIG_TIP=$(local_branch_commit "$target") \
+        || fatal 4 "cannot read the current tip of local branch '$target'"
+    MERGE_WORKTREE=""
+    MERGE_ACTIVE=1
+    MERGE_OK=0
+    trap merge_cleanup EXIT
+
+    # A unique temporary worktree next to the bare branch repository (same
+    # filesystem).  It is never a fixed path, so cleanup can only ever remove
+    # the directory this run created, never a user's worktree.
+    local wt_parent
+    wt_parent=$(dirname -- "$M2TW_BRANCH_REPO")
+    MERGE_WORKTREE=$(mktemp -d "${wt_parent}/.m2tw-merge.XXXXXX") \
+        || fatal 4 "cannot create a temporary merge directory under $wt_parent" \
+            'Check that the branch repository parent directory is writable.'
+    rmdir -- "$MERGE_WORKTREE" 2>/dev/null \
+        || fatal 4 "cannot prepare the temporary merge worktree path: $MERGE_WORKTREE"
+    if ! git -C "$M2TW_BRANCH_REPO" worktree add --quiet "$MERGE_WORKTREE" "$target" >/dev/null 2>&1; then
+        fatal 4 "cannot check out local branch '$target' in a temporary worktree: $MERGE_WORKTREE" \
+            "Inspect: git -C '$M2TW_BRANCH_REPO' worktree list" \
+            'The target branch was not changed.'
+    fi
+
+    for i in "${!src_refs[@]}"; do
+        s=${src_names[$i]}
+        out=$(GIT_MERGE_AUTOEDIT=no git -C "$MERGE_WORKTREE" merge --no-edit \
+            -m "Merge branch '$s' into $target" "${src_refs[$i]}" 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            printf '%s\n' "$out" | sed -n '1,20p' >&2
+            git -C "$MERGE_WORKTREE" merge --abort >/dev/null 2>&1 || true
+            # merge_cleanup (EXIT trap) removes the worktree and restores TARGET.
+            fatal 4 "auto-merge failed for source '$s' into '$target' (conflict or merge error); NOTHING was changed" \
+                "Target '$target' was restored to ${MERGE_ORIG_TIP:0:12}." \
+                'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
+                "Inspect the source branch: m2tw-latest-build --branch-list"
+        fi
+        case "$out" in
+            *"Already up to date"*|*"Already up-to-date"*)
+                uptodate+=("$s")
+                say "source '$s': already up to date"
+                ;;
+            *)
+                merged+=("$s")
+                say "source '$s': merged"
+                ;;
+        esac
+    done
+
+    new_tip=$(git -C "$MERGE_WORKTREE" rev-parse HEAD 2>/dev/null) \
+        || fatal 4 "cannot read the merged tip of '$target'"
+    [ -z "$(git -C "$MERGE_WORKTREE" status --porcelain 2>/dev/null || true)" ] \
+        || fatal 4 "the temporary merge worktree is not clean; NOTHING was changed" \
+            "Inspect: git -C '$MERGE_WORKTREE' status"
+
+    MERGE_OK=1
+    git -C "$M2TW_BRANCH_REPO" worktree remove --force "$MERGE_WORKTREE" >/dev/null 2>&1 || {
+        rm -rf -- "$MERGE_WORKTREE" 2>/dev/null || true
+        git -C "$M2TW_BRANCH_REPO" worktree prune >/dev/null 2>&1 || true
+    }
+    MERGE_WORKTREE=""
+    MERGE_ACTIVE=0
+
+    local final_tip
+    final_tip=$(local_branch_commit "$target")
+    [ "$final_tip" = "$new_tip" ] || fatal 4 "local branch '$target' does not point at the merged commit after cleanup" \
+        "expected ${new_tip:0:12}, found ${final_tip:0:12}" \
+        "Inspect: git -C '$M2TW_BRANCH_REPO' log --oneline -5 '$target'"
+    say "merged ${#merged[@]} source(s) into local branch '$target' (${#uptodate[@]} already up to date)"
+    if [ "${#merged[@]}" -gt 0 ]; then
+        say "  merged: $(printf '%s ' "${merged[@]}" | sed 's/ $//')"
+    fi
+    if [ "${#uptodate[@]}" -gt 0 ]; then
+        say "  already up to date: $(printf '%s ' "${uptodate[@]}" | sed 's/ $//')"
+    fi
+    say "new tip: ${new_tip:0:12} (was ${MERGE_ORIG_TIP:0:12})"
+    say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$target'"
+    return 0
+}
+
 # --- per-branch processing + aggregate summary ------------------------------
 record_result() { # BRANCH STATUS RC SHA [DETAIL]
     [ -n "$RESULT_FILE" ] || return 0
@@ -3103,7 +3943,7 @@ dry_run_report() {
     say 'dry run: stopping before the build. The shortcut would now run:'
     local extra=""
     [ "$(decide_stop_vm)" = 1 ] && extra=' --stop'
-    say "  $REX_BUILD --source $MIRROR --branch $BRANCH --config $M2TW_CONFIG --target $M2TW_TARGET$extra"
+    say "  $REX_BUILD --source $MIRROR --branch $BRANCH --ref $BRANCH --config $M2TW_CONFIG --target $M2TW_TARGET$extra"
     [ -n "$M2TW_RETENTION_PER_BRANCH" ] && say "  (RETENTION_PER_BRANCH=$M2TW_RETENTION_PER_BRANCH)"
     [ -n "$M2TW_RETENTION_RUNS" ] && say "  (RETENTION_RUNS=$M2TW_RETENTION_RUNS)"
     # v0.0017: the resolved post-build install targets for this branch (read-only).
@@ -3274,6 +4114,22 @@ forward_game_load_tests() {
 main() {
     forward_game_load_tests "$@"
     parse_args "$@"
+    # v0.0027 local branch commands: lightweight, no build preflight, no VM,
+    # no state directory, no lock file other than the branch-repository lock.
+    case "$MODE" in
+        branch-list)
+            run_branch_list_command
+            exit 0
+            ;;
+        create-branch)
+            run_create_branch_command
+            exit 0
+            ;;
+        merge-into)
+            run_merge_command
+            exit 0
+            ;;
+    esac
     if [ "$MODE" = space-plan ]; then
         run_space_plan_command
     fi

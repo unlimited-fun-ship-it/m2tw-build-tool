@@ -1,0 +1,13 @@
+{
+  "repo_url": "https://github.com/<owner>/<game-repo>.git",
+  "branch_repo": "/tmp/m2tw-clones/branch-repo",
+  "branch_repo_exists": false,
+  "local": [],
+  "remote": [
+    {
+      "name": "beta",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "remote_error": ""
+}

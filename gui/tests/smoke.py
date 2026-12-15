@@ -9,8 +9,8 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     parse into the objects the tabs use;
   * the Steam safety helpers refuse Steam libraries and unsafe roots;
   * the main window constructs offscreen (inert: no subprocesses are started),
-    has the seven contract tabs (Build, Storage, Games, Headless Tests,
-    Dependencies, About, GitHub), and saves/reloads its settings;
+    has the eight contract tabs (Build, Branches, Storage, Games, Headless
+    Tests, Dependencies, About, GitHub), and saves/reloads its settings;
   * version surfaces: the tool version (root ``VERSION`` file) appears in the
     window title, the initial status bar, the About tab and the GitHub tab
     header, and ``--version`` prints both the GUI and the tool version;
@@ -32,6 +32,19 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     load/state/validation behaviour (warnings only — saving is never blocked),
     the read-only install-target note (Games-tab global target + per-branch
     folders) and that the tab stays inert (no process is started);
+  * the v0.0027 **Branches tab** (local branch create + auto-merge): 8-tab
+    placement, read-only info (source repo / branch repo / "Local only —
+    nothing is pushed."), the editable ``M2TW_BRANCH_REPO`` field and its
+    managed-block round-trip + ``launch_env()`` pass-through, ``--branch-list
+    --json`` parsing (local table, remote list, base/source/target combos,
+    remote-error and empty-repo states), the create and auto-merge forms'
+    argv construction (``--create-branch NAME --from BASE`` /
+    ``--merge-into TARGET --merge SRC [...]``) with a fake launcher (no git,
+    no network), button disabling while a command runs, create success adding
+    the new branch to the Build tab selection, merge failure leaving the target
+    unchanged, and the Build tab refresh using ``--branch-list --json`` (local
+    branches with exact names + tooltips) with the ``git ls-remote --heads``
+    fallback exercised through a fake capture (never a real git call);
   * the GitHub tab: repository/branch/tool-version display, the ``github.py``
     pure parsers, the credential-helper/access-check handlers, and —
     v0.0016 — a **purely in-window sign-in**: ``github_auth.py`` token
@@ -151,6 +164,7 @@ def _clean_env() -> dict:
     env = os.environ.copy()
     for variable in ('M2TW_REPO_DIR', 'M2TW_DEPS_SH', 'M2TW_INSTALL_SH',
                      'M2TW_LAUNCHER_SH', 'M2TW_CLEANUP_SH', 'M2TW_CONFIG_FILE',
+                     'M2TW_BRANCH_REPO',
                      'M2TW_SPACE_CHECK', 'M2TW_INSTALL_ALLOW_LOW_SPACE',
                      'M2TW_GITHUB_API_URL', 'M2TW_GITHUB_OAUTH_URL',
                      'M2TW_GITHUB_CLIENT_ID', 'M2TW_GH_CMD'):
@@ -205,6 +219,115 @@ def _fake_calls(log_path: Path, build_only: bool = False) -> list:
     if build_only:
         calls = [line for line in calls if '--space-plan' not in line]
     return calls
+
+
+def _write_fake_branch_launcher(work: Path, log_path: Path, list_path: Path,
+                                create_rc_path: Path | None = None,
+                                merge_rc_path: Path | None = None) -> Path:
+    """Fake launcher for the v0.0027 branch commands (no git, no network).
+
+    * ``--branch-list --json`` prints *list_path* (the current fixture payload);
+    * ``--create-branch NAME --from BASE`` succeeds unless *create_rc_path*
+      holds a non-zero exit code, and on success adds NAME to the local branch
+      list in *list_path* so the follow-up refresh sees it (like the real
+      launcher would);
+    * ``--merge-into TARGET --merge SRC ...`` succeeds unless *merge_rc_path*
+      holds a non-zero exit code (e.g. 4 for the atomic conflict rollback).
+
+    Every call, plus the ``M2TW_BRANCH_REPO`` / ``M2TW_REPO_URL`` env values,
+    is appended to *log_path*.
+    """
+    script = work / 'fake-branch-launcher.py'
+    body = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+LOG = @LOG@
+LIST = @LIST@
+CREATE_RC = @CREATE_RC@
+MERGE_RC = @MERGE_RC@
+
+args = sys.argv[1:]
+with open(LOG, 'a', encoding='utf-8') as handle:
+    handle.write('CALL: ' + ' '.join(args) + '\\n')
+    for key in ('M2TW_BRANCH_REPO', 'M2TW_REPO_URL'):
+        handle.write('%s=%s\\n' % (key, os.environ.get(key, '<unset>')))
+
+
+def read_rc(path):
+    if path and os.path.isfile(path):
+        text = open(path, encoding='utf-8').read().strip()
+        if text:
+            return int(text)
+    return 0
+
+
+if '--branch-list' in args:
+    with open(LIST, encoding='utf-8') as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+
+if '--create-branch' in args:
+    name = args[args.index('--create-branch') + 1]
+    base = args[args.index('--from') + 1] if '--from' in args else ''
+    rc = read_rc(CREATE_RC)
+    if rc != 0:
+        print("error: cannot create local branch '%s' (fake failure exit %d)"
+              % (name, rc), file=sys.stderr)
+        sys.exit(rc)
+    with open(LIST, encoding='utf-8') as handle:
+        payload = json.load(handle)
+    entries = [entry for entry in payload.get('local', [])
+               if entry.get('name') != name]
+    entries.append({
+        'name': name,
+        'commit': 'dddddddddddddddddddddddddddddddddddddddd',
+        'short': 'dddddddd',
+        'subject': 'Created from ' + base,
+    })
+    entries.sort(key=lambda entry: entry.get('name', ''))
+    payload['local'] = entries
+    payload['branch_repo_exists'] = True
+    with open(LIST, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    print("created local branch '%s' from %s" % (name, base))
+    sys.exit(0)
+
+if '--merge-into' in args:
+    target = args[args.index('--merge-into') + 1]
+    sources = [args[index + 1] for index, arg in enumerate(args)
+               if arg == '--merge']
+    rc = read_rc(MERGE_RC)
+    if rc == 0:
+        print('merged %s into %s (new tip deadbeef)'
+              % (', '.join(sources), target))
+        sys.exit(0)
+    print('error: merge conflict while merging %s into %s; NOTHING was changed'
+          % (', '.join(sources), target), file=sys.stderr)
+    sys.exit(rc)
+
+print('unexpected arguments: ' + ' '.join(args), file=sys.stderr)
+sys.exit(2)
+"""
+    body = (body.replace('@LOG@', repr(str(log_path)))
+            .replace('@LIST@', repr(str(list_path)))
+            .replace('@CREATE_RC@', repr(str(create_rc_path or '')))
+            .replace('@MERGE_RC@', repr(str(merge_rc_path or ''))))
+    return _make_script(script, body)
+
+
+def _fake_log_value(log_path: Path, key: str) -> str:
+    """Last ``KEY=value`` line written by a fake launcher ("" when absent)."""
+    if not log_path.is_file():
+        return ''
+    value = ''
+    prefix = key + '='
+    text = log_path.read_text(encoding='utf-8', errors='replace')
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            value = line[len(prefix):]
+    return value
 
 
 def _write_fake_installer(work: Path, log_path: Path) -> Path:
@@ -388,6 +511,12 @@ def _sync_run_task(func, on_done) -> None:
 @_check('package imports and version')
 def test_imports():
     _expect(__version__, 'package version is empty')
+    _expect(__version__ == '1.4',
+            'GUI program version should be 1.4 (v0.0027): %r' % __version__)
+    _expect('M2TW_BRANCH_REPO' in config.MANAGED_KEYS,
+            'M2TW_BRANCH_REPO is not a managed setting (v0.0027)')
+    _expect(config.DEFAULTS.get('M2TW_BRANCH_REPO') == '',
+            'M2TW_BRANCH_REPO default should be empty (launcher default)')
     _expect(hasattr(deps, 'DepsBridge'), 'deps.DepsBridge missing')
     _expect(hasattr(games, 'GamesBridge'), 'games.GamesBridge missing')
     _expect(hasattr(storage, 'load_build_rows'), 'storage.load_build_rows missing')
@@ -759,6 +888,7 @@ def test_config_roundtrip():
     state['M2TW_BRANCHES'] = '2022,beta'
     state['M2TW_RETENTION_PER_BRANCH'] = '3'
     state['M2TW_RETENTION_RUNS'] = '4'
+    state['M2TW_BRANCH_REPO'] = '/tmp/example-branch-repo'
     cfg.save(state)
     cfg.save(state)  # a second save must replace the block, not append another
 
@@ -782,6 +912,9 @@ def test_config_roundtrip():
             'per-branch retention round-trip failed')
     _expect(reloaded.get_int('M2TW_RETENTION_RUNS', 1) == 4,
             'overall retention round-trip failed')
+    _expect(reloaded.value('M2TW_BRANCH_REPO') == '/tmp/example-branch-repo',
+            'M2TW_BRANCH_REPO round-trip failed: %r'
+            % reloaded.value('M2TW_BRANCH_REPO'))
     _expect(reloaded.get('UNKNOWN_FIELD') == 'keep-me',
             'unknown key did not survive reload')
     for key in config.MANAGED_KEYS:
@@ -1364,10 +1497,11 @@ def test_headless_tests_tab():
         tab = win.game_tests_tab
         _expect(tab in win.tab_widgets,
                 'Headless Tests tab is not part of the tab widgets')
-        _expect(win.tab_widgets.index(tab) == 3,
-                'Headless Tests tab should be the fourth tab (after Games)')
-        _expect(win.tabs.tabText(3) == 'Headless Tests',
-                'fourth tab title mismatch: %r' % win.tabs.tabText(3))
+        _expect(win.tab_widgets.index(tab) == 4,
+                'Headless Tests tab should be the fifth tab (after Games, '
+                'v0.0027 Branches tab inserted after Build)')
+        _expect(win.tabs.tabText(4) == 'Headless Tests',
+                'fifth tab title mismatch: %r' % win.tabs.tabText(4))
         _expect(win.self_check() == [],
                 'self_check problems (headless tab): %r' % (win.self_check(),))
 
@@ -1560,7 +1694,7 @@ def test_storage_fixtures():
     _expect(env['ARTIFACTS_ROOT'] == str(root), 'cleanup env ARTIFACTS_ROOT mismatch')
 
 
-@_check('main window constructs offscreen (inert) with all seven tabs')
+@_check('main window constructs offscreen (inert) with all eight tabs')
 def test_window_offscreen():
     from PyQt5.QtWidgets import QApplication
 
@@ -1582,8 +1716,8 @@ def test_window_offscreen():
         problems = main.self_check()
         _expect(problems == [], 'self_check problems: %r' % (problems,))
         titles = [main.tabs.tabText(i) for i in range(main.tabs.count())]
-        _expect(titles == ['Build', 'Storage', 'Games', 'Headless Tests',
-                           'Dependencies', 'About', 'GitHub'],
+        _expect(titles == ['Build', 'Branches', 'Storage', 'Games',
+                           'Headless Tests', 'Dependencies', 'About', 'GitHub'],
                 'tab titles mismatch: %r' % titles)
         _expect(main.tabs.count() == len(window_module.TAB_TITLES),
                 'tab count does not match TAB_TITLES')
@@ -1591,6 +1725,25 @@ def test_window_offscreen():
                 'Headless Tests tab widget is missing')
         _expect(main.game_tests_tab in main.tab_widgets,
                 'Headless Tests tab is not in tab_widgets')
+        # v0.0027: the Branches tab sits immediately after Build.
+        _expect(hasattr(main, 'branches_tab'),
+                'Branches tab widget is missing')
+        _expect(main.branches_tab in main.tab_widgets,
+                'Branches tab is not in tab_widgets')
+        _expect(main.tab_widgets.index(main.branches_tab) == 1,
+                'Branches tab is not the second tab: %r'
+                % (main.tab_widgets.index(main.branches_tab),))
+        _expect(main.tabs.tabText(1) == 'Branches',
+                'second tab title mismatch: %r' % main.tabs.tabText(1))
+        _expect('M2TW_BRANCH_REPO' in main._gather_state(),
+                'gathered state misses M2TW_BRANCH_REPO (v0.0027)')
+        _expect(main._gather_state()['M2TW_BRANCH_REPO'] == '',
+                'M2TW_BRANCH_REPO should default to empty: %r'
+                % main._gather_state()['M2TW_BRANCH_REPO'])
+        _expect(main.launch_env()['M2TW_BRANCH_REPO'] == '',
+                'launch_env should pass the empty (launcher default) '
+                'M2TW_BRANCH_REPO: %r'
+                % main.launch_env()['M2TW_BRANCH_REPO'])
         # v0.0022: headless tests are opt-in and off by default.
         headless = main.game_tests_tab
         _expect(not headless.enabled(),
@@ -3049,6 +3202,816 @@ def test_games_install_space_guard():
         installer_log = log_path.read_text(encoding='utf-8')
         _expect('LOW_SPACE=1' in installer_log,
                 'M2TW_INSTALL_ALLOW_LOW_SPACE=1 was not passed: %r' % installer_log)
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: info, M2TW_BRANCH_REPO round-trip, --branch-list refresh')
+def test_branches_tab_refresh():
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-tab')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    fake = _write_fake_branch_launcher(work, log_path, list_path)
+    app = _app()
+    saved_launcher_env = os.environ.get('M2TW_LAUNCHER_SH')
+    os.environ['M2TW_LAUNCHER_SH'] = str(fake)
+    try:
+        win = window_module.MainWindow(config_file, REPO, testing=True)
+        try:
+            tab = win.branches_tab
+            _expect(win.tab_widgets.index(tab) == 1,
+                    'Branches tab is not the second tab')
+            _expect(win.tabs.tabText(1) == 'Branches',
+                    'second tab title mismatch: %r' % win.tabs.tabText(1))
+            _expect(win.tabs.tabText(2) == 'Storage',
+                    'Storage should be the third tab: %r' % win.tabs.tabText(2))
+            _expect(win.self_check() == [],
+                    'self_check problems (Branches tab): %r' % (win.self_check(),))
+            _expect(win.tools['launcher'] == fake,
+                    'M2TW_LAUNCHER_SH was not honoured for the Branches tab')
+
+            # Inert construction: building the window and selecting the tab
+            # must not start the launcher (or anything else).
+            win.tabs.setCurrentWidget(tab)
+            app.processEvents()
+            _expect(win._calls == [] and win._streams == [],
+                    'Branches tab construction/activation started a process: '
+                    'calls=%r streams=%r' % (win._calls, win._streams))
+            _expect(not log_path.exists(),
+                    'the fake launcher ran during construction: %r'
+                    % (log_path.read_text(encoding='utf-8')
+                       if log_path.exists() else ''))
+
+            # Read-only info: source repo from the Build tab, note, repo path.
+            _expect('https://github.com/<owner>/<game-repo>.git'
+                    in tab.source_repo_label.text(),
+                    'source repository info missing: %r'
+                    % tab.source_repo_label.text())
+            _expect(tab.note_label.text() == window_module.LOCAL_ONLY_NOTE,
+                    'local-only note mismatch: %r' % tab.note_label.text())
+            _expect('nothing is pushed' in tab.note_label.text().lower(),
+                    'local-only note must say nothing is pushed')
+            _expect('launcher default' in tab.branch_repo_label.text(),
+                    'branch repo info should mention the launcher default: %r'
+                    % tab.branch_repo_label.text())
+            _expect(tab.branch_repo_value() == '',
+                    'M2TW_BRANCH_REPO should default to empty')
+            _expect(win._gather_state()['M2TW_BRANCH_REPO'] == '',
+                    'empty M2TW_BRANCH_REPO missing from gathered state')
+            _expect(win.launch_env()['M2TW_BRANCH_REPO'] == '',
+                    'empty M2TW_BRANCH_REPO not passed by launch_env')
+            _expect('M2TW_BRANCH_REPO' in config.MANAGED_KEYS,
+                    'M2TW_BRANCH_REPO is not in the managed block keys')
+            headers = [tab.local_table.horizontalHeaderItem(index).text()
+                       for index in range(tab.local_table.columnCount())]
+            _expect(headers == ['Name', 'Commit', 'Subject'],
+                    'local branch table headers mismatch: %r' % headers)
+
+            # Editable M2TW_BRANCH_REPO: managed-block round-trip + launch_env.
+            custom_repo = str(work / 'my-branch-repo')
+            tab.branch_repo_edit.setText(custom_repo)
+            _expect(win._dirty,
+                    'editing M2TW_BRANCH_REPO did not mark the window dirty')
+            _expect(win._gather_state()['M2TW_BRANCH_REPO'] == custom_repo,
+                    'M2TW_BRANCH_REPO missing from gathered state')
+            _expect(win.launch_env()['M2TW_BRANCH_REPO'] == custom_repo,
+                    'launch_env does not pass M2TW_BRANCH_REPO')
+            _expect(custom_repo in tab.branch_repo_label.text(),
+                    'branch repo info did not follow the field: %r'
+                    % tab.branch_repo_label.text())
+            _expect(win.save_settings(quiet=True), 'save_settings failed')
+            reloaded = config.EnvConfig.load(config_file)
+            _expect(reloaded.value('M2TW_BRANCH_REPO') == custom_repo,
+                    'M2TW_BRANCH_REPO was not persisted: %r'
+                    % reloaded.value('M2TW_BRANCH_REPO'))
+            _expect('M2TW_BRANCH_REPO=' in config_file.read_text(
+                encoding='utf-8'), 'M2TW_BRANCH_REPO was not written to the env file')
+            win.reload_settings()
+            _expect(tab.branch_repo_value() == custom_repo,
+                    'reload did not restore M2TW_BRANCH_REPO: %r'
+                    % tab.branch_repo_value())
+
+            # Refresh branches -> launcher --branch-list --json (env from launch_env).
+            tab.refresh_branches()
+            _expect(tab.is_running(), 'refresh did not mark the tab busy')
+            _expect(not tab.refresh_button.isEnabled(),
+                    'Refresh branches button must be disabled while running')
+            _expect(_spin_until(
+                lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+                60.0, app), 'branch-list refresh did not complete')
+            calls = _fake_calls(log_path)
+            _expect(calls == ['CALL: --branch-list --json'],
+                    'branch-list argv mismatch: %r' % calls)
+            _expect(_fake_log_value(log_path, 'M2TW_BRANCH_REPO') == custom_repo,
+                    'refresh did not pass M2TW_BRANCH_REPO: %r'
+                    % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+
+            rows = [[tab.local_table.item(row, col).text() for col in range(3)]
+                    for row in range(tab.local_table.rowCount())]
+            _expect(rows == [['2022', '11111111', 'Local 2022 tip'],
+                             ['feature/local', '22222222', 'Local feature work']],
+                    'local branches table mismatch: %r' % rows)
+            _expect(tab.local_table.item(0, 1).toolTip() == '1' * 40,
+                    'commit cell tooltip should carry the full SHA: %r'
+                    % tab.local_table.item(0, 1).toolTip())
+            _expect(tab.local_empty_label.isHidden(),
+                    'empty-local hint should be hidden when local branches exist')
+            remote_texts = [tab.remote_list.item(index).text()
+                            for index in range(tab.remote_list.count())]
+            _expect(remote_texts == ['2022  (aaaaaaaa)', 'beta  (bbbbbbbb)',
+                                     'feature/local  (cccccccc)'],
+                    'remote branch list mismatch: %r' % remote_texts)
+
+            # Base combo: local + remote (origin/NAME forces the remote side).
+            _expect(tab.base_refs() == ['2022', 'feature/local', 'origin/2022',
+                                        'origin/beta', 'origin/feature/local'],
+                    'base combo refs mismatch: %r' % tab.base_refs())
+            _expect(tab.base_combo.currentData() == '2022',
+                    'default base should be 2022: %r'
+                    % tab.base_combo.currentData())
+            _expect(tab.base_combo.currentText() == '2022  (local)',
+                    'local base label mismatch: %r'
+                    % tab.base_combo.currentText())
+
+            # Target combo: local branches only, default first local branch.
+            targets = [tab.target_combo.itemData(index)
+                       for index in range(tab.target_combo.count())]
+            _expect(targets == ['2022', 'feature/local'],
+                    'merge target combo must list local branches only: %r'
+                    % targets)
+            _expect(tab.target_combo.currentData() == '2022',
+                    'default target should be 2022: %r'
+                    % tab.target_combo.currentData())
+            # Sources exclude any entry whose plain name is the target (both
+            # the local branch and origin/<target>).
+            _expect(tab.source_refs() == ['feature/local', 'origin/beta',
+                                          'origin/feature/local'],
+                    'source refs for target 2022 mismatch: %r' % tab.source_refs())
+            tab.target_combo.setCurrentIndex(
+                tab.target_combo.findData('feature/local'))
+            _expect(tab.source_refs() == ['2022', 'origin/2022', 'origin/beta'],
+                    'source refs for target feature/local mismatch: %r'
+                    % tab.source_refs())
+            _expect('2 local' in tab.status_label.text()
+                    and '3 remote' in tab.status_label.text(),
+                    'branch summary status mismatch: %r' % tab.status_label.text())
+            _expect('feature/local' in tab.log.toPlainText(),
+                    'branch summary missing from the log')
+
+            # remote_error: local branches stay listed + warning is shown.
+            list_path.write_text(
+                json.dumps(_fixture_json('branch_list_remote_error.json')),
+                encoding='utf-8')
+            tab.refresh_branches()
+            _expect(_spin_until(
+                lambda: not tab.is_running()
+                and 'unavailable' in tab.remote_status.text().lower(),
+                60.0, app), 'remote-error refresh did not complete')
+            _expect(tab.local_table.rowCount() == 1
+                    and tab.local_table.item(0, 0).text() == '2022',
+                    'local branches should remain listed on a remote error')
+            _expect(tab.remote_list.count() == 0,
+                    'remote list should be empty on a remote error')
+            _expect('fatal: could not read from remote repository'
+                    in tab.remote_status.text(),
+                    'remote error text missing from the remote status: %r'
+                    % tab.remote_status.text())
+            _expect('unavailable' in tab.status_label.text().lower()
+                    and '1 local' in tab.status_label.text(),
+                    'remote-error summary missing: %r' % tab.status_label.text())
+            _expect('could not read from remote repository'
+                    in tab.log.toPlainText(),
+                    'remote error not written to the log')
+
+            # Editing M2TW_BRANCH_REPO and pressing Refresh without Save: the
+            # tab must persist the managed block first, because the launcher
+            # sources the settings file after its environment (so the edited
+            # path would otherwise be overridden by the old file value).
+            edited_repo = str(work / 'edited-branch-repo')
+            tab.branch_repo_edit.setText(edited_repo)
+            _expect(win._dirty,
+                    'editing M2TW_BRANCH_REPO did not mark the window dirty')
+            tab.refresh_branches()
+            _expect(_spin_until(
+                lambda: not tab.is_running()
+                and _fake_log_value(log_path, 'M2TW_BRANCH_REPO') == edited_repo,
+                60.0, app),
+                'Refresh branches did not pass the edited M2TW_BRANCH_REPO: %r'
+                % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+            saved = config.EnvConfig.load(config_file)
+            _expect(saved.value('M2TW_BRANCH_REPO') == edited_repo,
+                    'Refresh branches did not save the edited M2TW_BRANCH_REPO '
+                    'before launching: %r'
+                    % saved.value('M2TW_BRANCH_REPO'))
+            _expect(not win._dirty,
+                    'Refresh branches should have saved the settings first')
+        finally:
+            win.close()
+            win.deleteLater()
+            app.processEvents()
+    finally:
+        if saved_launcher_env is None:
+            os.environ.pop('M2TW_LAUNCHER_SH', None)
+        else:
+            os.environ['M2TW_LAUNCHER_SH'] = saved_launcher_env
+
+
+@_check('Branches tab: create argv, Build selection + refresh, failures, remote base')
+def test_branches_tab_create():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-create')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    branch_repo = str(work / 'custom-branch-repo')
+    with open(config_file, 'a', encoding='utf-8') as handle:
+        handle.write('\n# v0.0027 branch repo override (smoke test)\n'
+                     'M2TW_BRANCH_REPO=%s\n' % branch_repo)
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    create_rc_path = work / 'create-rc'
+    fake = _write_fake_branch_launcher(work, log_path, list_path,
+                                       create_rc_path=create_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(tab.branch_repo_value() == branch_repo,
+                'configured M2TW_BRANCH_REPO was not loaded: %r'
+                % tab.branch_repo_value())
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+        _expect(_fake_log_value(log_path, 'M2TW_BRANCH_REPO') == branch_repo,
+                'branch-list did not receive M2TW_BRANCH_REPO: %r'
+                % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+
+        # Empty name: no process is started, error shown.
+        before = len(_fake_calls(log_path))
+        tab.create_branch()
+        _expect(len(_fake_calls(log_path)) == before,
+                'create with an empty name started the launcher')
+        _expect('enter a name' in tab.status_label.text().lower(),
+                'empty-name error missing: %r' % tab.status_label.text())
+
+        # Create with the default base 2022.
+        _expect(tab.base_combo.currentData() == '2022',
+                'default base should be 2022: %r' % tab.base_combo.currentData())
+        tab.name_edit.setText('new-feature')
+        tab.create_branch()
+        _expect(tab.is_running(), 'create did not mark the tab busy')
+        _expect(not tab.create_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.refresh_button.isEnabled(),
+                'Create/Merge/Refresh buttons must be disabled while create runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'new-feature' in [tab.local_table.item(row, 0).text()
+                                  for row in range(tab.local_table.rowCount())],
+            60.0, app), 'create + follow-up refresh did not complete')
+        calls = _fake_calls(log_path)
+        _expect('CALL: --create-branch new-feature --from 2022' in calls,
+                'create argv mismatch: %r' % calls)
+        _expect(calls.index('CALL: --create-branch new-feature --from 2022')
+                < len(calls) - 1
+                and 'CALL: --branch-list --json'
+                in calls[calls.index('CALL: --create-branch new-feature '
+                                     '--from 2022') + 1:],
+                'create success did not refresh the branch list: %r' % calls)
+        _expect(_fake_log_value(log_path, 'M2TW_BRANCH_REPO') == branch_repo,
+                'create did not receive M2TW_BRANCH_REPO: %r'
+                % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+        log_text = tab.log.toPlainText()
+        _expect("created local branch 'new-feature' from 2022" in log_text,
+                'launcher create output missing from the log')
+        _expect('--create-branch new-feature --from 2022' in log_text,
+                'create command not logged')
+        _expect('Created local branch new-feature from 2022'
+                in tab.status_label.text(),
+                'post-create status missing: %r' % tab.status_label.text())
+
+        # The new branch is added to the Build tab selection (checked, local
+        # tooltip, exact name) and to the Games tab per-branch rows.
+        _expect('new-feature' in win.build_tab.selected_branches(),
+                'new branch not selected on the Build tab: %r'
+                % win.build_tab.selected_branches())
+        build_items = {}
+        for row in range(win.build_tab.branch_list.count()):
+            item = win.build_tab.branch_list.item(row)
+            build_items[item.text()] = item
+        new_item = build_items.get('new-feature')
+        _expect(new_item is not None,
+                'new branch missing from the Build tab list: %r'
+                % sorted(build_items))
+        _expect(new_item.text() == 'new-feature',
+                'Build item text must be the exact branch name: %r'
+                % new_item.text())
+        _expect(new_item.checkState() == Qt.Checked,
+                'new branch should be checked on the Build tab')
+        _expect('local branch' in new_item.toolTip().lower(),
+                'new branch lacks the local tooltip: %r' % new_item.toolTip())
+        # The follow-up refresh saves the settings first, so the new Build
+        # selection is already persisted in the managed block.
+        _expect(not win._dirty,
+                'create success + refresh should have saved the settings')
+        persisted = config.EnvConfig.load(config_file).value('M2TW_BRANCHES')
+        _expect('new-feature' in config.split_branches(persisted),
+                'new Build selection was not persisted: %r' % persisted)
+        _expect('new-feature' in win.games_tab.branch_names(),
+                'Games per-branch rows did not follow the new branch: %r'
+                % win.games_tab.branch_names())
+        _expect(tab.local_table.rowCount() == 3,
+                'refresh after create should show 3 local branches: %d'
+                % tab.local_table.rowCount())
+        _expect(tab.base_combo.findData('new-feature') >= 0,
+                'base combo did not gain the new local branch: %r'
+                % tab.base_refs())
+        _expect(tab.target_combo.findData('new-feature') >= 0,
+                'new local branch is not offered as a merge target: %r'
+                % [tab.target_combo.itemData(index)
+                   for index in range(tab.target_combo.count())])
+
+        # Create failure (exit 2): error shown, nothing added/duplicated.
+        create_rc_path.write_text('2', encoding='utf-8')
+        rows_before = tab.local_table.rowCount()
+        selected_before = list(win.build_tab.selected_branches())
+        tab.name_edit.setText('new-feature')
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'create failed' in tab.status_label.text().lower(),
+            60.0, app), 'create failure status missing')
+        status = tab.status_label.text().lower()
+        _expect('exit 2' in status,
+                'create failure status should name the exit code: %r'
+                % tab.status_label.text())
+        _expect('no local branch was created' in status,
+                'create failure should say no branch was created: %r'
+                % tab.status_label.text())
+        _expect(tab.local_table.rowCount() == rows_before,
+                'failed create changed the local branches table')
+        _expect(win.build_tab.selected_branches() == selected_before,
+                'failed create changed the Build selection: %r'
+                % win.build_tab.selected_branches())
+        _expect(sum(1 for row in range(win.build_tab.branch_list.count())
+                    if win.build_tab.branch_list.item(row).text()
+                    == 'new-feature') == 1,
+                'failed create duplicated the Build branch item')
+        _expect('cannot create local branch' in tab.log.toPlainText(),
+                'launcher failure output missing from the log')
+
+        # Explicit remote base: origin/NAME is sent verbatim as --from.
+        create_rc_path.write_text('0', encoding='utf-8')
+        base_index = tab.base_combo.findData('origin/beta')
+        _expect(base_index >= 0,
+                'remote base origin/beta missing from the base combo: %r'
+                % tab.base_refs())
+        tab.base_combo.setCurrentIndex(base_index)
+        tab.name_edit.setText('from-remote')
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'from-remote' in [tab.local_table.item(row, 0).text()
+                                  for row in range(tab.local_table.rowCount())],
+            60.0, app), 'create from a remote base did not complete')
+        _expect('CALL: --create-branch from-remote --from origin/beta'
+                in _fake_calls(log_path),
+                'remote-base create argv mismatch: %r' % _fake_calls(log_path))
+        _expect('from-remote' in win.build_tab.selected_branches(),
+                'branch created from a remote base is not selected on Build')
+        _expect("created local branch 'from-remote' from origin/beta"
+                in tab.log.toPlainText(),
+                'remote-base create output missing from the log')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: empty repo, default base from build branch, create')
+def test_branches_tab_empty_state():
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-empty')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list_empty.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    fake = _write_fake_branch_launcher(work, log_path, list_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.remote_list.count() == 1,
+            60.0, app), 'empty-state branch refresh did not complete')
+        _expect(tab.local_table.rowCount() == 0,
+                'empty branch repo should list no local branches')
+        _expect(not tab.local_empty_label.isHidden(),
+                'empty-local hint should be visible with no local branches')
+        _expect(not tab.merge_button.isEnabled(),
+                'Merge must be disabled when there is no local target')
+        _expect(tab.base_refs() == ['origin/beta'],
+                'base combo with no local branches: %r' % tab.base_refs())
+        _expect(tab.base_combo.currentData() == 'origin/beta',
+                'default base should be the only remote branch: %r'
+                % tab.base_combo.currentData())
+        _expect('no local branch repository' in tab.status_label.text().lower(),
+                'empty-repo status missing: %r' % tab.status_label.text())
+        before = len(_fake_calls(log_path))
+        tab.merge_branches()
+        _expect(len(_fake_calls(log_path)) == before,
+                'merge without a local target started the launcher')
+        _expect('no local branch' in tab.status_label.text().lower(),
+                'merge-without-target error missing: %r'
+                % tab.status_label.text())
+        _expect(not tab.source_list.count(),
+                'source list should be empty when there is no target')
+
+        # A remote base works from the empty state: --from origin/beta.
+        tab.name_edit.setText('first-local')
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 1,
+            60.0, app), 'create against the empty branch repo did not complete')
+        calls = _fake_calls(log_path)
+        _expect('CALL: --create-branch first-local --from origin/beta' in calls,
+                'create-from-remote argv mismatch: %r' % calls)
+        _expect(tab.local_table.item(0, 0).text() == 'first-local',
+                'created branch missing from the local table')
+        _expect(tab.target_combo.findData('first-local') >= 0,
+                'created branch is not a merge target')
+        _expect(tab.merge_button.isEnabled(),
+                'Merge should be enabled once a local target exists')
+        _expect(tab.source_refs() == ['origin/beta'],
+                'sources after create mismatch: %r' % tab.source_refs())
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+    # Default base follows the first checked Build branch when 2022 is absent.
+    work = _temp_dir('branches-default-base')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    with open(config_file, 'a', encoding='utf-8') as handle:
+        handle.write('\n# v0.0027 build branch for the default-base check\n'
+                     'M2TW_BRANCHES=beta\n')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list_other.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    fake = _write_fake_branch_launcher(work, log_path, list_path)
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.build_tab.selected_branches() == ['beta'],
+                'fixture build selection mismatch: %r'
+                % win.build_tab.selected_branches())
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 1,
+            60.0, app), 'default-base refresh did not complete')
+        _expect(tab.base_refs() == ['dev', 'origin/beta'],
+                'base combo should offer local dev and remote beta: %r'
+                % tab.base_refs())
+        _expect(tab.base_combo.currentData() == 'origin/beta',
+                'default base should follow the checked Build branch beta '
+                '(remote => origin/beta): %r' % tab.base_combo.currentData())
+        _expect([tab.target_combo.itemData(index)
+                 for index in range(tab.target_combo.count())] == ['dev'],
+                'only local dev should be a merge target')
+        _expect(tab.source_refs() == ['origin/beta'],
+                'source refs for target dev mismatch: %r' % tab.source_refs())
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: auto-merge argv, refresh on success, atomic failure')
+def test_branches_tab_merge():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-merge')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    merge_rc_path = work / 'merge-rc'
+    fake = _write_fake_branch_launcher(work, log_path, list_path,
+                                       merge_rc_path=merge_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'branch refresh did not complete')
+        _expect([tab.target_combo.itemData(index)
+                 for index in range(tab.target_combo.count())]
+                == ['2022', 'feature/local'],
+                'target combo should list local branches only')
+
+        def tick_source(ref: str) -> None:
+            for row in range(tab.source_list.count()):
+                item = tab.source_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) == ref:
+                    item.setCheckState(Qt.Checked)
+                    return
+            raise AssertionError('source %r is not offered: %r'
+                                 % (ref, tab.source_refs()))
+
+        # Target feature/local: both local and origin/feature/local are hidden.
+        tab.target_combo.setCurrentIndex(
+            tab.target_combo.findData('feature/local'))
+        _expect(tab.source_refs() == ['2022', 'origin/2022', 'origin/beta'],
+                'sources for target feature/local mismatch: %r'
+                % tab.source_refs())
+
+        # No source ticked: nothing runs, error shown.
+        before = len(_fake_calls(log_path))
+        tab.merge_branches()
+        _expect(len(_fake_calls(log_path)) == before,
+                'merge with no sources started the launcher')
+        _expect('tick at least one source' in tab.status_label.text().lower(),
+                'no-sources error missing: %r' % tab.status_label.text())
+
+        tick_source('2022')
+        tick_source('origin/beta')
+        _expect(tab._selected_sources() == ['2022', 'origin/beta'],
+                'selected sources mismatch: %r' % tab._selected_sources())
+        tab.merge_branches()
+        _expect(tab.is_running(), 'merge did not mark the tab busy')
+        _expect(not tab.merge_button.isEnabled()
+                and not tab.create_button.isEnabled()
+                and not tab.refresh_button.isEnabled(),
+                'Create/Merge/Refresh buttons must be disabled while merge runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'merged' in tab.status_label.text().lower(),
+            60.0, app), 'merge did not finish')
+        merge_argv = ('CALL: --merge-into feature/local --merge 2022 '
+                      '--merge origin/beta')
+        calls = _fake_calls(log_path)
+        _expect(merge_argv in calls, 'merge argv mismatch: %r' % calls)
+        merge_index = calls.index(merge_argv)
+        _expect('CALL: --branch-list --json' in calls[merge_index + 1:],
+                'merge success did not refresh the branch list: %r' % calls)
+        log_text = tab.log.toPlainText()
+        _expect('merged 2022, origin/beta into feature/local' in log_text,
+                'launcher merge output missing from the log')
+        _expect('--merge-into feature/local --merge 2022 --merge origin/beta'
+                in log_text, 'merge command not logged')
+        _expect('Merged 2022, origin/beta into feature/local'
+                in tab.status_label.text(),
+                'merge success status missing: %r' % tab.status_label.text())
+        _expect(tab.local_table.rowCount() == 2,
+                'refresh after merge changed the local table')
+        # Source ticks that still exist survive the post-merge refresh.
+        _expect(tab._selected_sources() == ['2022', 'origin/beta'],
+                'source ticks lost after the post-merge refresh: %r'
+                % tab._selected_sources())
+
+        # Failure (exit 4, conflict): target unchanged, no refresh, error shown.
+        merge_rc_path.write_text('4', encoding='utf-8')
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        tab.target_combo.setCurrentIndex(tab.target_combo.findData('2022'))
+        _expect(tab.source_refs() == ['feature/local', 'origin/beta',
+                                      'origin/feature/local'],
+                'sources for target 2022 mismatch: %r' % tab.source_refs())
+        tick_source('origin/beta')
+        tab.merge_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'merge failed' in tab.status_label.text().lower(),
+            60.0, app), 'merge failure status missing')
+        status = tab.status_label.text()
+        _expect('exit 4' in status.lower(),
+                'merge failure status should name the exit code: %r' % status)
+        _expect('unchanged' in status.lower(),
+                'merge failure must say the target is unchanged: %r' % status)
+        _expect('2022' in status,
+                'merge failure status must name the target: %r' % status)
+        _expect('auto-merge only' in status.lower(),
+                'merge failure should explain auto-merge only: %r' % status)
+        _expect('CALL: --merge-into 2022 --merge origin/beta'
+                in _fake_calls(log_path),
+                'failed-merge argv mismatch: %r' % _fake_calls(log_path))
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a failed merge must not refresh/change the views')
+        _expect('merge conflict' in tab.log.toPlainText()
+                and 'NOTHING was changed' in tab.log.toPlainText(),
+                'launcher merge-conflict output missing from the log')
+        _expect([tab.target_combo.itemData(index)
+                 for index in range(tab.target_combo.count())]
+                == ['2022', 'feature/local'],
+                'failed merge changed the local target list')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Build tab: refresh lists local branches via --branch-list --json + git fallback')
+def test_build_tab_branch_refresh():
+    from PyQt5.QtCore import Qt, QTimer
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('build-branch-refresh')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    branch_repo = str(work / 'build-branch-repo')
+    old_url = 'https://old.invalid/game/repo.git'
+    new_url = 'https://new.invalid/game/repo.git'
+    with open(config_file, 'a', encoding='utf-8') as handle:
+        handle.write('\n# v0.0027 branch repo override (smoke test)\n'
+                     'M2TW_BRANCH_REPO=%s\n'
+                     'M2TW_REPO_URL=%s\n' % (branch_repo, old_url))
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    fake = _write_fake_branch_launcher(work, log_path, list_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        build = win.build_tab
+        win.tools['launcher'] = fake
+        _expect(build.repo_value() == old_url,
+                'Build tab did not load the configured repo URL: %r'
+                % build.repo_value())
+        # Edit the source URL without pressing Save: the launcher sources the
+        # settings file after its environment, so refresh must persist the
+        # managed block before calling --branch-list.
+        build.repo_edit.setText(new_url)
+        _expect(win._dirty,
+                'editing the source repository did not mark the window dirty')
+
+        # Preferred path: launcher --branch-list --json (local + remote).
+        build.refresh_remote()
+        _expect(not build.refresh_button.isEnabled(),
+                'Build Refresh button must be disabled while running')
+        _expect(_spin_until(
+            lambda: build.refresh_button.isEnabled()
+            and build.branch_list.count() == 3,
+            60.0, app), 'Build branch refresh did not complete')
+        calls = _fake_calls(log_path)
+        _expect(calls == ['CALL: --branch-list --json'],
+                'Build refresh should prefer --branch-list --json: %r' % calls)
+        _expect(_fake_log_value(log_path, 'M2TW_BRANCH_REPO') == branch_repo,
+                'Build refresh did not pass M2TW_BRANCH_REPO: %r'
+                % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+        _expect(_fake_log_value(log_path, 'M2TW_REPO_URL') == new_url,
+                'Build refresh did not pass the edited M2TW_REPO_URL: %r'
+                % _fake_log_value(log_path, 'M2TW_REPO_URL'))
+        saved = config.EnvConfig.load(config_file)
+        _expect(saved.value('M2TW_REPO_URL') == new_url,
+                'Build refresh did not save the edited M2TW_REPO_URL before '
+                'launching: %r' % saved.value('M2TW_REPO_URL'))
+        _expect(not win._dirty,
+                'Build refresh using the launcher should have saved settings')
+        items = {}
+        for row in range(build.branch_list.count()):
+            item = build.branch_list.item(row)
+            items[item.text()] = item
+        _expect(sorted(items) == ['2022', 'beta', 'feature/local'],
+                'Build branch item texts must stay exact branch names: %r'
+                % sorted(items))
+        _expect(items['2022'].checkState() == Qt.Checked,
+                'configured build branch 2022 lost its check')
+        _expect(items['beta'].checkState() == Qt.Unchecked,
+                'remote-only beta should not be checked')
+        _expect('local branch' in items['2022'].toolTip().lower(),
+                'local 2022 lacks the local tooltip: %r'
+                % items['2022'].toolTip())
+        _expect('local branch' in items['feature/local'].toolTip().lower(),
+                'local feature/local lacks the local tooltip: %r'
+                % items['feature/local'].toolTip())
+        _expect('local branch' not in items['beta'].toolTip().lower(),
+                'remote beta must not be marked local: %r'
+                % items['beta'].toolTip())
+        _expect('2 local' in build.remote_status.text()
+                and '3 remote' in build.remote_status.text(),
+                'Build branch status mismatch: %r' % build.remote_status.text())
+        _expect('feature/local' in build.log.toPlainText()
+                and 'local [' in build.log.toPlainText(),
+                'Build log lacks the local branch summary')
+        _expect(win._calls == [] and win._streams == [],
+                'Build refresh left a process behind')
+
+        # remote_error: local branches are still listed and the warning logged.
+        list_path.write_text(
+            json.dumps(_fixture_json('branch_list_remote_error.json')),
+            encoding='utf-8')
+        build.refresh_remote()
+        _expect(_spin_until(
+            lambda: build.refresh_button.isEnabled()
+            and 'unavailable' in build.remote_status.text().lower(),
+            60.0, app), 'Build remote-error refresh did not complete')
+        items = {}
+        for row in range(build.branch_list.count()):
+            item = build.branch_list.item(row)
+            items[item.text()] = item
+        _expect(sorted(items) == ['2022'],
+                'Build refresh should keep the local branches on a remote '
+                'error: %r' % sorted(items))
+        _expect('local branch' in items['2022'].toolTip().lower(),
+                'local tooltip lost on the remote-error refresh')
+        _expect('could not read from remote repository'
+                in build.remote_status.text(),
+                'Build remote-error text missing: %r'
+                % build.remote_status.text())
+        _expect('unavailable' in build.log.toPlainText().lower(),
+                'Build remote-error warning not logged')
+        # Restore the full fixture for the fallback checks below.
+        shutil.copyfile(_fixture('branch_list.json'), list_path)
+        build.refresh_remote()
+        _expect(_spin_until(
+            lambda: build.refresh_button.isEnabled()
+            and 'feature/local' in [build.branch_list.item(index).text()
+                                    for index in range(build.branch_list.count())],
+            60.0, app), 'Build refresh after restoring the fixture failed')
+
+        # Fallback: an older launcher rejects --branch-list (exit 2); the tab
+        # must retry with git ls-remote --heads.  The capture is faked, so no
+        # real git/network call happens.
+        fallback_calls = []
+
+        def fake_capture(argv, env, on_done, timeout=60.0):
+            argv = list(argv)
+            fallback_calls.append(argv)
+            if '--branch-list' in argv:
+                result = runner.CommandResult(
+                    argv, returncode=2,
+                    stderr='error: unknown option --branch-list')
+            else:
+                result = runner.CommandResult(
+                    argv, returncode=0, stdout=(
+                        '%s\trefs/heads/2022\n'
+                        '%s\trefs/heads/gamma\n'
+                        % ('a' * 40, 'e' * 40)))
+            QTimer.singleShot(0, lambda: on_done(result))
+            return None
+
+        win.start_capture = fake_capture
+        build.refresh_remote()
+        _expect(_spin_until(
+            lambda: build.refresh_button.isEnabled()
+            and 'gamma' in [build.branch_list.item(index).text()
+                            for index in range(build.branch_list.count())],
+            60.0, app), 'git fallback did not repopulate the Build branch list')
+        _expect(len(fallback_calls) == 2,
+                'fallback should try the launcher then git: %r' % fallback_calls)
+        _expect(fallback_calls[0][-2:] == ['--branch-list', '--json'],
+                'first attempt should be launcher --branch-list: %r'
+                % fallback_calls[0])
+        _expect(fallback_calls[1][:3] == ['git', 'ls-remote', '--heads'],
+                'fallback argv mismatch: %r' % fallback_calls[1])
+        _expect(fallback_calls[1][3] == new_url,
+                'fallback URL mismatch: %r' % fallback_calls[1])
+        items = {}
+        for row in range(build.branch_list.count()):
+            item = build.branch_list.item(row)
+            items[item.text()] = item
+        _expect('gamma' in items and '2022' in items,
+                'fallback list missing remote branches: %r' % sorted(items))
+        _expect('feature/local' in items,
+                'known local branches must survive the git fallback: %r'
+                % sorted(items))
+        _expect('local branch' in items['feature/local'].toolTip().lower(),
+                'fallback lost the local tooltip for feature/local')
+        _expect('local branch' not in items['gamma'].toolTip().lower(),
+                'fallback marked remote-only gamma as local')
+        _expect(items['2022'].checkState() == Qt.Checked,
+                'checked branch lost after the git fallback')
+        _expect('unknown option --branch-list' in build.log.toPlainText(),
+                'fallback reason not logged')
+
+        # Missing launcher: go straight to git ls-remote (faked capture).
+        fallback_calls.clear()
+        win.tools['launcher'] = work / 'missing-launcher'
+        build.refresh_remote()
+        _expect(_spin_until(
+            lambda: build.refresh_button.isEnabled()
+            and len(fallback_calls) == 1,
+            60.0, app), 'missing-launcher fallback did not run')
+        _expect(fallback_calls[0][:3] == ['git', 'ls-remote', '--heads'],
+                'missing-launcher refresh should go straight to git: %r'
+                % fallback_calls[0])
     finally:
         win.close()
         win.deleteLater()

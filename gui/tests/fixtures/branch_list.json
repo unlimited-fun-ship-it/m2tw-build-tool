@@ -1,0 +1,34 @@
+{
+  "repo_url": "https://github.com/<owner>/<game-repo>.git",
+  "branch_repo": "/tmp/m2tw-clones/branch-repo",
+  "branch_repo_exists": true,
+  "local": [
+    {
+      "name": "2022",
+      "commit": "1111111111111111111111111111111111111111",
+      "short": "11111111",
+      "subject": "Local 2022 tip"
+    },
+    {
+      "name": "feature/local",
+      "commit": "2222222222222222222222222222222222222222",
+      "short": "22222222",
+      "subject": "Local feature work"
+    }
+  ],
+  "remote": [
+    {
+      "name": "2022",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "beta",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "name": "feature/local",
+      "commit": "cccccccccccccccccccccccccccccccccccccccc"
+    }
+  ],
+  "remote_error": ""
+}
