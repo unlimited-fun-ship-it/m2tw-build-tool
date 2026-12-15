@@ -1,4 +1,5 @@
-# BranchOps.ps1 - command-line wrapper around Branches.ps1 (v0.0028; remote operations v0.0029).
+# BranchOps.ps1 - command-line wrapper around Branches.ps1 (v0.0028; remote operations v0.0029;
+# branch descriptions + list enrichment v0.0030).
 #
 # Used by the Windows Build Manager (Branches tab -> create / merge, streamed
 # into the log) and usable directly from a terminal:
@@ -14,6 +15,18 @@
 #       -Target integration -Merge origin/feature-a,origin/feature-b ...
 #   powershell ... -File windows\lib\BranchOps.ps1 -Operation create -Name integration `
 #       -Base 2022 -Merge origin/feature-a -Push ...
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation set-description `
+#       -Name integration -Description "what this branch is for"
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation set-description `
+#       -Name integration -Description ""            # clear the note
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation set-description `
+#       -Name integration -Description "remote note" -Remote
+#
+# v0.0030: `list` also reports branch descriptions (automatic commit summary,
+# editable note, optional .github/branch-description.md, GitHub PR info and the
+# PR-body Branch-Description: marker).  `set-description` edits a LOCAL note
+# only (git config branch.<name>.description / m2tw-remote.<name>.description);
+# nothing is pushed.  Descriptions are optional and never block anything.
 #
 # list/create/merge never push.  Remote writing operations (push, merge-remote,
 # create -Push) are fast-forward only and never force-push: push creates a
@@ -39,6 +52,13 @@ param(
     [string]$Target = '',
     # create: also upload the new local branch (creates the remote branch).
     [switch]$Push,
+    # v0.0030: set-description text ('' clears) and remote-branch note selection.
+    [string]$Description = '',
+    [switch]$Remote,
+    # v0.0030: list => GitHub PR descriptions (gh); PrRepoSlug overrides the slug
+    # derived from RepoUrl (useful for local-path remotes / tests).
+    [string]$GhExe = 'gh',
+    [string]$PrRepoSlug = '',
     [switch]$Json
 )
 
@@ -151,8 +171,8 @@ function Write-BranchOpsRemoteMergeOutput {
 }
 
 try {
-    if (@('list', 'create', 'merge', 'push', 'merge-remote') -notcontains $Operation) {
-        throw (New-BranchException -Message ("unknown -Operation: '" + [string]$Operation + "'") -Code 2 -Hints @('Use -Operation list, create, merge, push or merge-remote.'))
+    if (@('list', 'create', 'merge', 'push', 'merge-remote', 'set-description') -notcontains $Operation) {
+        throw (New-BranchException -Message ("unknown -Operation: '" + [string]$Operation + "'") -Code 2 -Hints @('Use -Operation list, create, merge, push, merge-remote or set-description.'))
     }
     if (-not $BranchRepoPath) {
         throw (New-BranchException -Message 'BranchRepoPath is empty' -Code 2 -Hints @('Pass -BranchRepoPath <path> (the tool-managed bare local branch repository).'))
@@ -170,49 +190,80 @@ try {
                         'Move the existing path away or set BranchRepoPath to a new directory.'
                     ))
             }
-            $inventory = Get-BranchInventory -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl
-            $remoteError = [string]$inventory.RemoteError
+            $listing = Get-BranchListing -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -GhExe $GhExe -PrRepoSlug $PrRepoSlug
+            $remoteError = [string]$listing.RemoteError
+            $prError = [string]$listing.PrError
             if ($Json) {
                 $localItems = @()
-                foreach ($entry in @($inventory.Local)) {
+                foreach ($entry in @($listing.Local)) {
                     $localItems += [ordered]@{
                         name = [string]$entry.Name
                         commit = [string]$entry.Commit
                         short = [string]$entry.Short
                         subject = [string]$entry.Subject
+                        author = [string]$entry.Author
+                        date = [string]$entry.Date
+                        note = [string]$entry.Note
+                        description = [string]$entry.Description
+                        description_source = [string]$entry.DescriptionSource
+                        description_file = [string]$entry.DescriptionFile
                     }
                 }
                 $remoteItems = @()
-                foreach ($entry in @($inventory.Remote)) {
+                foreach ($entry in @($listing.Remote)) {
+                    $prValue = $null
+                    if ($entry.Pr) {
+                        $prValue = [ordered]@{
+                            number = [int]$entry.Pr.number
+                            title = [string]$entry.Pr.title
+                            state = [string]$entry.Pr.state
+                            is_draft = [bool]$entry.Pr.is_draft
+                            url = [string]$entry.Pr.url
+                            branch_description = [string]$entry.Pr.branch_description
+                        }
+                    }
                     $remoteItems += [ordered]@{
                         name = [string]$entry.Name
                         commit = [string]$entry.Commit
                         short = [string]$entry.Short
+                        subject = [string]$entry.Subject
+                        author = [string]$entry.Author
+                        date = [string]$entry.Date
+                        note = [string]$entry.Note
+                        description = [string]$entry.Description
+                        description_source = [string]$entry.DescriptionSource
+                        description_file = [string]$entry.DescriptionFile
+                        pr = $prValue
                     }
                 }
                 $payload = [ordered]@{
                     repo_url = $RepoUrl
                     branch_repo = $BranchRepoPath
-                    branch_repo_exists = [bool]$inventory.BranchRepoExists
+                    branch_repo_exists = [bool]$listing.BranchRepoExists
                     local = @($localItems)
                     remote = @($remoteItems)
                     remote_error = $remoteError
+                    pr_error = $prError
                 }
-                Write-Output ($payload | ConvertTo-Json -Depth 6)
+                Write-Output ($payload | ConvertTo-Json -Depth 8)
             } else {
                 Write-BranchOpsLine ('Local branches (local only; in {0}):' -f $BranchRepoPath)
-                if (@($inventory.Local).Count -gt 0) {
-                    foreach ($entry in @($inventory.Local)) {
-                        Write-BranchOpsLine ("  {0,-28} {1}  {2}" -f [string]$entry.Name, [string]$entry.Short, [string]$entry.Subject)
+                if (@($listing.Local).Count -gt 0) {
+                    foreach ($entry in @($listing.Local)) {
+                        $text = (([string]$entry.Description) -replace '\s+', ' ').Trim()
+                        if (-not $text) { $text = '(no description)' }
+                        Write-BranchOpsLine ("  {0,-28} {1}  {2}" -f [string]$entry.Name, [string]$entry.Short, $text)
                     }
                 } else {
                     Write-BranchOpsLine '  (none)'
                 }
                 Write-BranchOpsLine ''
                 Write-BranchOpsLine ('Remote branches ({0}):' -f $RepoUrl)
-                if (@($inventory.Remote).Count -gt 0) {
-                    foreach ($entry in @($inventory.Remote)) {
-                        Write-BranchOpsLine ("  {0,-28} {1}" -f [string]$entry.Name, [string]$entry.Short)
+                if (@($listing.Remote).Count -gt 0) {
+                    foreach ($entry in @($listing.Remote)) {
+                        $text = (([string]$entry.Description) -replace '\s+', ' ').Trim()
+                        if (-not $text) { $text = '(no description)' }
+                        Write-BranchOpsLine ("  {0,-28} {1}  {2}" -f [string]$entry.Name, [string]$entry.Short, $text)
                     }
                 } elseif ($remoteError) {
                     Write-BranchOpsLine ('  (unavailable: ' + $remoteError + ')')
@@ -223,6 +274,36 @@ try {
                     Write-BranchOpsLine ''
                     Write-BranchOpsLine ('warning: could not list remote branches: ' + $remoteError)
                 }
+                if ($prError) {
+                    Write-BranchOpsLine ''
+                    Write-BranchOpsLine ('warning: pull-request descriptions are unavailable: ' + $prError)
+                }
+            }
+            exit 0
+        }
+        'set-description' {
+            if (-not $Name) {
+                throw (New-BranchException -Message 'no branch name was given' -Code 2 -Hints @('Pass -Name <branch>.'))
+            }
+            if (-not $PSBoundParameters.ContainsKey('Description')) {
+                throw (New-BranchException -Message 'no description text was given' -Code 2 -Hints @('Pass -Description "<text>" (use -Description "" to clear the note).'))
+            }
+            $result = Set-BranchDescriptionNote -GitExe $GitExe -BranchRepoPath $BranchRepoPath -Name $Name -Description $Description -Remote:$Remote
+            if ($Json) {
+                $payload = [ordered]@{
+                    operation = 'set_description'
+                    name = [string]$result.Name
+                    remote = [bool]$result.Remote
+                    description = [string]$result.Description
+                    cleared = [bool]$result.Cleared
+                }
+                Write-Output ($payload | ConvertTo-Json -Depth 4)
+            } else {
+                $kind = 'local'
+                if ($result.Remote) { $kind = 'remote' }
+                $verb = 'set'
+                if ($result.Cleared) { $verb = 'cleared' }
+                Write-BranchOpsLine ("description {0} for {1} branch '{2}'" -f $verb, $kind, [string]$result.Name)
             }
             exit 0
         }

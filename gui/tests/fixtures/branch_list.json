@@ -7,28 +7,82 @@
       "name": "2022",
       "commit": "1111111111111111111111111111111111111111",
       "short": "11111111",
-      "subject": "Local 2022 tip"
+      "subject": "Local 2022 tip",
+      "author": "Local Author",
+      "date": "2026-12-14T10:00:00+00:00",
+      "note": "Release branch note",
+      "description": "Release branch note",
+      "description_source": "note",
+      "description_file": ""
     },
     {
       "name": "feature/local",
       "commit": "2222222222222222222222222222222222222222",
       "short": "22222222",
-      "subject": "Local feature work"
+      "subject": "Local feature work",
+      "author": "Feature Author",
+      "date": "2026-12-13T09:00:00+00:00",
+      "note": "",
+      "description": "Feature description from file",
+      "description_source": "file",
+      "description_file": ".github/branch-description.md"
     }
   ],
   "remote": [
     {
       "name": "2022",
-      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "short": "aaaaaaaa",
+      "subject": "Remote 2022 tip",
+      "author": "Remote Author",
+      "date": "2026-12-14T11:00:00+00:00",
+      "note": "",
+      "description": "PR body description for 2022",
+      "description_source": "pr-marker",
+      "description_file": "",
+      "pr": {
+        "number": 101,
+        "title": "Prepare 2022 release",
+        "state": "OPEN",
+        "is_draft": false,
+        "url": "https://github.com/<owner>/<game-repo>/pull/101",
+        "branch_description": "PR body description for 2022"
+      }
     },
     {
       "name": "beta",
-      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "short": "bbbbbbbb",
+      "subject": "Beta tip",
+      "author": "Beta Author",
+      "date": "2026-12-13T12:00:00+00:00",
+      "note": "",
+      "description": "Beta feature title",
+      "description_source": "pr-title",
+      "description_file": "",
+      "pr": {
+        "number": 102,
+        "title": "Beta feature title",
+        "state": "MERGED",
+        "is_draft": false,
+        "url": "https://github.com/<owner>/<game-repo>/pull/102",
+        "branch_description": ""
+      }
     },
     {
       "name": "feature/local",
-      "commit": "cccccccccccccccccccccccccccccccccccccccc"
+      "commit": "cccccccccccccccccccccccccccccccccccccccc",
+      "short": "cccccccc",
+      "subject": "Remote feature tip",
+      "author": "Feature Author",
+      "date": "2026-12-13T13:00:00+00:00",
+      "note": "",
+      "description": "Remote feature description",
+      "description_source": "file",
+      "description_file": ".github/branch-description.md",
+      "pr": null
     }
   ],
-  "remote_error": ""
+  "remote_error": "",
+  "pr_error": ""
 }

@@ -17,6 +17,9 @@
 # Data['ExitCode'] (2 usage/validation, 4 fetch/merge, 75 busy) and optional
 # Data['Hints'] (string[]) so BranchOps.ps1 / the manager can report them.
 
+# v0.0030: optional per-branch description file, read from the branch tip.
+$script:BranchDescriptionFilePath = '.github/branch-description.md'
+
 function New-BranchException {
     param(
         [Parameter(Mandatory = $true)][string]$Message,
@@ -98,9 +101,10 @@ function ConvertFrom-BranchLsRemoteText {
 function ConvertFrom-BranchForEachRefText {
     <#
     .SYNOPSIS
-      Parses the 'name<TAB>sha<TAB>subject' lines produced by
-      'git for-each-ref --format=%(refname:short)%09%(objectname)%09%(subject)'
-      into {Name, Commit, Short, Subject} objects sorted by name.
+      Parses the 'name<TAB>sha<TAB>subject' (v0.0028) or
+      'name<TAB>sha<TAB>subject<TAB>author<TAB>date' (v0.0030) lines produced by
+      'git for-each-ref --format=%(refname:short)%09%(objectname)%09%(subject)...'
+      into {Name, Commit, Short, Subject, Author, Date} objects sorted by name.
     #>
     param([string]$Text = '')
     $items = @()
@@ -113,12 +117,23 @@ function ConvertFrom-BranchForEachRefText {
         if (-not $name -or $commit -notmatch '^[0-9a-fA-F]{7,40}$') { continue }
         $commit = $commit.ToLowerInvariant()
         $subject = ''
-        if ($parts.Count -ge 3) { $subject = ($parts[2..($parts.Count - 1)] -join "`t").Trim() }
+        $author = ''
+        $date = ''
+        if ($parts.Count -ge 5) {
+            # Enriched format: name, sha, subject, author, committer date.
+            $subject = ([string]$parts[2]).Trim()
+            $author = ([string]$parts[3]).Trim()
+            $date = ([string]$parts[4]).Trim()
+        } elseif ($parts.Count -ge 3) {
+            $subject = ($parts[2..($parts.Count - 1)] -join "`t").Trim()
+        }
         $items += [pscustomobject]@{
             Name = $name
             Commit = $commit
             Short = $commit.Substring(0, [Math]::Min(8, $commit.Length))
             Subject = $subject
+            Author = $author
+            Date = $date
         }
     }
     return @($items | Sort-Object -Property @{ Expression = { $_.Name.ToLowerInvariant() } }, @{ Expression = { $_.Name } })
@@ -217,9 +232,12 @@ function Get-BranchRepositoryState {
 function Get-LocalBranches {
     <#
     .SYNOPSIS
-      Local branches in the tool-managed bare branch repository, as
-      {Name, Commit, Short, Subject} objects.  Returns @() when the repository
-      does not exist / is not a valid bare repo / cannot be read.
+      Local branches in the tool-managed bare branch repository, enriched with
+      the latest commit summary (Subject, Author, Date) and descriptions (v0.0030):
+      Note (git config branch.<name>.description), the optional
+      .github/branch-description.md at the branch tip, and the resolved
+      Description/DescriptionSource/DescriptionFile.  Returns @() when the
+      repository does not exist / is not a valid bare repo / cannot be read.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$GitExe,
@@ -227,10 +245,32 @@ function Get-LocalBranches {
     )
     if ((Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath) -ne 'valid') { return @() }
     $result = Invoke-BranchGit -GitExe $GitExe -Arguments @(
-        'for-each-ref', '--format=%(refname:short)%09%(objectname)%09%(subject)', 'refs/heads'
+        'for-each-ref', '--format=%(refname:short)%09%(objectname)%09%(subject)%09%(authorname)%09%(committerdate:iso8601)', 'refs/heads'
     ) -WorkingDirectory $BranchRepoPath
     if ($result.ExitCode -ne 0) { return @() }
-    return @(ConvertFrom-BranchForEachRefText -Text $result.Text)
+    $branches = @(ConvertFrom-BranchForEachRefText -Text $result.Text)
+    # v0.0030: description notes (git-native branch.<name>.description) + the
+    # optional .github/branch-description.md file at each local branch tip.
+    $notes = Get-BranchConfigValueMap -GitExe $GitExe -WorkingDirectory $BranchRepoPath -Pattern '^branch\..*\.description$' -KeyPrefix 'branch.' -KeySuffix '.description'
+    $enriched = @()
+    foreach ($branch in $branches) {
+        $note = Get-BranchMapValue -Map $notes -Name ([string]$branch.Name)
+        $fileText = Get-BranchDescriptionFileAtRef -GitExe $GitExe -RepoPath $BranchRepoPath -Ref ('refs/heads/' + [string]$branch.Name)
+        $choice = Select-BranchDescription -Note $note -File $fileText -Subject ([string]$branch.Subject) -Local
+        $enriched += [pscustomobject]@{
+            Name = [string]$branch.Name
+            Commit = [string]$branch.Commit
+            Short = [string]$branch.Short
+            Subject = [string]$branch.Subject
+            Author = [string]$branch.Author
+            Date = [string]$branch.Date
+            Note = [string]$note
+            Description = [string]$choice.Description
+            DescriptionSource = [string]$choice.Source
+            DescriptionFile = $(if ($fileText) { $script:BranchDescriptionFilePath } else { '' })
+        }
+    }
+    return @($enriched)
 }
 
 function Get-RemoteBranches {
@@ -1194,5 +1234,431 @@ function Merge-RemoteBranches {
                 Merged = @($mergeResult.Merged)
                 UpToDate = @($mergeResult.UpToDate)
             }
+        })
+}
+
+# ---------------------------------------------------------------------------
+# Branch descriptions (v0.0030): automatic summaries, notes, description file,
+# GitHub PR info.  Everything here is optional/best-effort: a missing note,
+# file, metadata fetch or PR lookup never blocks branch operations.
+# ---------------------------------------------------------------------------
+
+function Limit-BranchDescriptionText {
+    param([string]$Text = '', [int]$MaxLength = 4000)
+    $value = ([string]$Text).Trim()
+    if ($value.Length -gt $MaxLength) { $value = $value.Substring(0, $MaxLength) }
+    return $value
+}
+
+function Get-BranchConfigValueMap {
+    <#
+    .SYNOPSIS
+      Reads git-config keys matching Pattern into a name -> value hashtable
+      (KeyPrefix/KeySuffix are stripped from the key).  Returns @{} on failure.
+    #>
+    param([string]$GitExe, [string]$WorkingDirectory, [string]$Pattern, [string]$KeyPrefix = '', [string]$KeySuffix = '')
+    $map = @{}
+    if (-not $WorkingDirectory) { return $map }
+    $result = Invoke-BranchGit -GitExe $GitExe -Arguments @('config', '--get-regexp', $Pattern) -WorkingDirectory $WorkingDirectory
+    if ($result.ExitCode -ne 0) { return $map }
+    foreach ($line in @($result.Lines)) {
+        $text = [string]$line
+        if (-not $text) { continue }
+        $space = $text.IndexOf(' ')
+        if ($space -lt 1) { continue }
+        $key = $text.Substring(0, $space)
+        $value = $text.Substring($space + 1).Trim()
+        if ($KeyPrefix -and $key.StartsWith($KeyPrefix, [StringComparison]::OrdinalIgnoreCase)) { $key = $key.Substring($KeyPrefix.Length) }
+        if ($KeySuffix -and $key.EndsWith($KeySuffix, [StringComparison]::OrdinalIgnoreCase)) { $key = $key.Substring(0, $key.Length - $KeySuffix.Length) }
+        if ($key) { $map[$key] = $value }
+    }
+    return $map
+}
+
+function Get-BranchMapValue {
+    param($Map, [string]$Name)
+    if (-not $Map -or -not $Name) { return '' }
+    try {
+        if ($Map.ContainsKey($Name)) { return [string]$Map[$Name] }
+    } catch { }
+    return ''
+}
+
+function Get-BranchDescriptionFileAtRef {
+    <#
+    .SYNOPSIS
+      Content (trimmed, capped) of the optional .github/branch-description.md at
+      Ref, or '' when absent/unreadable.
+    #>
+    param([string]$GitExe, [string]$RepoPath, [string]$Ref)
+    if (-not $RepoPath -or -not $Ref) { return '' }
+    try {
+        $result = Invoke-BranchGit -GitExe $GitExe -Arguments @('show', ($Ref + ':' + $script:BranchDescriptionFilePath)) -WorkingDirectory $RepoPath
+        if ($result.ExitCode -ne 0) { return '' }
+        return (Limit-BranchDescriptionText -Text $result.Text)
+    } catch { return '' }
+}
+
+function Select-BranchDescription {
+    <#
+    .SYNOPSIS
+      Pure precedence rule (v0.0030):
+        local branch : note -> description file -> commit subject
+        remote branch: note -> PR-body marker -> description file -> PR title -> commit subject
+      Returns {Description, Source}; Source is one of note, pr-marker, file, pr-title,
+      commit or ''.
+    #>
+    param([string]$Note = '', [string]$PrMarker = '', [string]$File = '', [string]$PrTitle = '', [string]$Subject = '', [switch]$Local)
+    $note = ([string]$Note).Trim()
+    $marker = ([string]$PrMarker).Trim()
+    $file = ([string]$File).Trim()
+    $title = ([string]$PrTitle).Trim()
+    $subject = ([string]$Subject).Trim()
+    if ($note) { return [pscustomobject]@{ Description = $note; Source = 'note' } }
+    if (-not $Local) {
+        if ($marker) { return [pscustomobject]@{ Description = $marker; Source = 'pr-marker' } }
+        if ($file) { return [pscustomobject]@{ Description = $file; Source = 'file' } }
+        if ($title) { return [pscustomobject]@{ Description = $title; Source = 'pr-title' } }
+    } else {
+        if ($file) { return [pscustomobject]@{ Description = $file; Source = 'file' } }
+    }
+    if ($subject) { return [pscustomobject]@{ Description = $subject; Source = 'commit' } }
+    return [pscustomobject]@{ Description = ''; Source = '' }
+}
+
+function Get-GitHubRepoSlug {
+    <#
+    .SYNOPSIS
+      owner/repo for a GitHub repository URL, or '' for anything else.
+    #>
+    param([string]$RepoUrl = '')
+    $url = ([string]$RepoUrl).Trim()
+    $slug = ''
+    if ($url -match '^https?://github\.com/(.+)$') { $slug = $Matches[1] }
+    elseif ($url -match '^git@github\.com:(.+)$') { $slug = $Matches[1] }
+    elseif ($url -match '^ssh://git@github\.com/(.+)$') { $slug = $Matches[1] }
+    $slug = $slug.TrimEnd('/')
+    if ($slug.EndsWith('.git', [StringComparison]::OrdinalIgnoreCase)) { $slug = $slug.Substring(0, $slug.Length - 4) }
+    if ($slug -match '^[^/]+/[^/]+$') { return $slug }
+    return ''
+}
+
+function Get-BranchPullRequestBodyMarker {
+    <#
+    .SYNOPSIS
+      First non-empty 'Branch-Description: <text>' line in a PR body (also
+      accepts the HTML-comment form '<!-- Branch-Description: <text> -->').
+    #>
+    param([string]$Body = '')
+    # Same rule as the Linux launcher: per line, an HTML-comment marker may
+    # appear anywhere in the line (inline comments included); an own-line
+    # plain marker is accepted too; finally the comment form may span lines.
+    $bodyText = [string]$Body
+    foreach ($line in @($bodyText -split "`r?`n")) {
+        $text = [string]$line
+        if ($text -match '(?i)<!--\s*Branch-Description:\s*(.*?)\s*-->') {
+            $value = ([string]$Matches[1]).Trim()
+            if ($value) { return $value }
+        }
+        $trimmed = $text.Trim()
+        if ($trimmed -match '(?i)^Branch-Description:\s*(.*?)\s*$') {
+            $value = ([string]$Matches[1]).Trim()
+            if ($value) { return $value }
+        }
+    }
+    if ($bodyText -match '(?is)<!--\s*Branch-Description:\s*(.*?)\s*-->') {
+        $value = ([string]$Matches[1]).Trim()
+        if ($value) { return $value }
+    }
+    return ''
+}
+
+function Get-GitHubPullRequestMap {
+    <#
+    .SYNOPSIS
+      Pull-request info per head branch via `gh pr list` (GitHub only).
+      Returns {Map (headRefName -> {number,title,state,is_draft,url,
+      branch_description,updated_at}), Error}.  One PR per branch: an OPEN PR
+      wins, otherwise the most recently updated.  Never throws; failures are in
+      Error (Map empty).
+    #>
+    param([string]$GhExe = 'gh', [string]$Slug = '')
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    if (-not $Slug) { return [pscustomobject]@{ Map = $map; Error = '' } }
+    if (-not $GhExe) { return [pscustomobject]@{ Map = $map; Error = 'gh is not available for pull-request descriptions' } }
+    try {
+        $result = Invoke-BranchGit -GitExe $GhExe -Environment @{ GH_PROMPT_DISABLED = '1' } -Arguments @(
+            'pr', 'list', '--repo', $Slug, '--state', 'all', '--limit', '1000', '--json',
+            'number,title,body,headRefName,state,isDraft,url,updatedAt'
+        )
+    } catch { return [pscustomobject]@{ Map = $map; Error = ('gh could not be run: ' + [string]$_.Exception.Message) } }
+    if ($result.ExitCode -eq 127) {
+        return [pscustomobject]@{ Map = $map; Error = 'gh is not available for pull-request descriptions (install the GitHub CLI: gh)' }
+    }
+    if ($result.ExitCode -ne 0) {
+        $detail = ($result.Text.Trim() -replace "`r?`n", ' ')
+        if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) }
+        return [pscustomobject]@{ Map = $map; Error = ('gh pr list failed: ' + $detail) }
+    }
+    $text = [string]$result.Text
+    $start = $text.IndexOf('[')
+    $end = $text.LastIndexOf(']')
+    if ($start -lt 0 -or $end -lt $start) { return [pscustomobject]@{ Map = $map; Error = 'gh returned no pull-request JSON' } }
+    try {
+        $items = @(($text.Substring($start, $end - $start + 1)) | ConvertFrom-Json)
+    } catch { return [pscustomobject]@{ Map = $map; Error = 'could not parse the gh pull-request JSON' } }
+    foreach ($item in $items) {
+        $head = [string]$item.headRefName
+        if (-not $head) { continue }
+        # ConvertFrom-Json turns ISO timestamps into DateTime on PowerShell 7, so
+        # normalize to a sortable UTC ISO string (a culture-formatted string
+        # comparison would pick the wrong "newest" PR).
+        $updated = $item.updatedAt
+        if ($updated -is [datetime]) { $updated = ([datetime]$updated).ToUniversalTime().ToString('o') }
+        else { $updated = [string]$updated }
+        $candidate = [pscustomobject]@{
+            number = [int]$item.number
+            title = [string]$item.title
+            state = [string]$item.state
+            is_draft = [bool]$item.isDraft
+            url = [string]$item.url
+            branch_description = (Get-BranchPullRequestBodyMarker -Body ([string]$item.body))
+            updated_at = [string]$updated
+        }
+        if ($map.ContainsKey($head)) {
+            $existing = $map[$head]
+            $replace = $false
+            if (([string]$existing.state -ne 'OPEN') -and ([string]$candidate.state -eq 'OPEN')) { $replace = $true }
+            elseif (([string]$existing.state -eq 'OPEN') -and ([string]$candidate.state -ne 'OPEN')) { $replace = $false }
+            elseif ([string]$candidate.updated_at -gt [string]$existing.updated_at) { $replace = $true }
+            if ($replace) { $map[$head] = $candidate }
+        } else {
+            $map[$head] = $candidate
+        }
+    }
+    return [pscustomobject]@{ Map = $map; Error = '' }
+}
+
+function Get-RemoteBranchMetadata {
+    <#
+    .SYNOPSIS
+      Tip-commit metadata (Subject, Author, Date) and the optional
+      .github/branch-description.md for every remote branch.  A local-path
+      RepoUrl is read directly (no fetch); a network RepoUrl uses a temporary
+      bare repo (shallow + blobless fetch, removed afterwards).  Returns
+      {Map (name -> {Subject,Author,Date,FileDescription}), Error}; failures
+      are reported in Error and never throw.
+    #>
+    param([string]$GitExe, [string]$RepoUrl = '')
+    $map = @{}
+    if (-not $RepoUrl) { return [pscustomobject]@{ Map = $map; Error = 'the source repository URL is empty' } }
+    $isLocal = $false
+    try { $isLocal = Test-Path -LiteralPath $RepoUrl } catch { $isLocal = $false }
+    if ($isLocal) {
+        $result = Invoke-BranchGit -GitExe $GitExe -Arguments @(
+            'for-each-ref', '--format=%(refname:short)%09%(objectname)%09%(subject)%09%(authorname)%09%(committerdate:iso8601)', 'refs/heads'
+        ) -WorkingDirectory $RepoUrl
+        if ($result.ExitCode -ne 0) { return [pscustomobject]@{ Map = $map; Error = ('cannot read the local repository ' + $RepoUrl) } }
+        foreach ($entry in @(ConvertFrom-BranchForEachRefText -Text $result.Text)) {
+            $name = [string]$entry.Name
+            $fileText = Get-BranchDescriptionFileAtRef -GitExe $GitExe -RepoPath $RepoUrl -Ref ('refs/heads/' + $name)
+            $map[$name] = [pscustomobject]@{ Subject = [string]$entry.Subject; Author = [string]$entry.Author; Date = [string]$entry.Date; FileDescription = [string]$fileText }
+        }
+        return [pscustomobject]@{ Map = $map; Error = '' }
+    }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('m2tw-remote-meta-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $init = Invoke-BranchGit -GitExe $GitExe -Arguments @('init', '--bare', '--quiet', $tmp)
+        if ($init.ExitCode -ne 0) { return [pscustomobject]@{ Map = $map; Error = 'cannot create the temporary metadata repository' } }
+        [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('remote', 'add', 'origin', $RepoUrl) -WorkingDirectory $tmp)
+        $fetch = Invoke-BranchGit -GitExe $GitExe -Arguments @(
+            'fetch', '--force', '--no-tags', '--prune', '--depth=1', '--filter=blob:none', 'origin', '+refs/heads/*:refs/remotes/origin/*'
+        ) -WorkingDirectory $tmp
+        if ($fetch.ExitCode -ne 0) {
+            $detail = ($fetch.Text.Trim() -replace "`r?`n", ' ')
+            if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) }
+            return [pscustomobject]@{ Map = $map; Error = ('remote metadata fetch failed: ' + $detail) }
+        }
+        $result = Invoke-BranchGit -GitExe $GitExe -Arguments @(
+            'for-each-ref', '--format=%(refname:lstrip=3)%09%(objectname)%09%(subject)%09%(authorname)%09%(committerdate:iso8601)', 'refs/remotes/origin'
+        ) -WorkingDirectory $tmp
+        if ($result.ExitCode -ne 0) { return [pscustomobject]@{ Map = $map; Error = 'cannot read the remote metadata' } }
+        foreach ($entry in @(ConvertFrom-BranchForEachRefText -Text $result.Text)) {
+            $name = [string]$entry.Name
+            $fileText = Get-BranchDescriptionFileAtRef -GitExe $GitExe -RepoPath $tmp -Ref ('refs/remotes/origin/' + $name)
+            $map[$name] = [pscustomobject]@{ Subject = [string]$entry.Subject; Author = [string]$entry.Author; Date = [string]$entry.Date; FileDescription = [string]$fileText }
+        }
+        return [pscustomobject]@{ Map = $map; Error = '' }
+    } catch {
+        return [pscustomobject]@{ Map = $map; Error = [string]$_.Exception.Message }
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { try { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+    }
+}
+
+function Get-BranchListing {
+    <#
+    .SYNOPSIS
+      Complete listing for the GUIs/terminal (v0.0030): local branches and
+      remote branches enriched with automatic commit summaries, descriptions
+      (note > PR marker > file > PR title > commit subject), and GitHub PR info
+      when available.  Local branches and notes always work; remote metadata /
+      PR failures are reported in RemoteError / PrError and never throw.
+      Returns {RepoUrl, BranchRepo, BranchRepoExists, Local, Remote, RemoteError,
+      PrError}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [string]$GhExe = 'gh',
+        [string]$PrRepoSlug = ''
+    )
+    $state = Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath
+    $local = @()
+    $branchRepoExists = ($state -eq 'valid')
+    if ($branchRepoExists) { $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath) }
+    $remote = @()
+    $remoteError = ''
+    if ($RepoUrl) {
+        try { $remote = @(Get-RemoteBranches -GitExe $GitExe -RepoUrl $RepoUrl) }
+        catch { $remoteError = [string]$_.Exception.Message; $remote = @() }
+    } else {
+        $remoteError = 'the source repository URL is empty'
+    }
+    # GitHub PR info (optional; never fatal).
+    $slug = ''
+    if ($PrRepoSlug) { $slug = ([string]$PrRepoSlug).Trim() }
+    elseif ($RepoUrl) { $slug = Get-GitHubRepoSlug -RepoUrl $RepoUrl }
+    $prError = ''
+    $prMap = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    if ($slug) {
+        try {
+            $prResult = Get-GitHubPullRequestMap -GhExe $GhExe -Slug $slug
+            $prMap = $prResult.Map
+            $prError = [string]$prResult.Error
+        } catch { $prError = [string]$_.Exception.Message }
+    }
+    # Remote metadata + optional description files.
+    $metaMap = @{}
+    if (@($remote).Count -gt 0) {
+        try {
+            $metaResult = Get-RemoteBranchMetadata -GitExe $GitExe -RepoUrl $RepoUrl
+            $metaMap = $metaResult.Map
+            if ([string]$metaResult.Error) {
+                if ($remoteError) { $remoteError = $remoteError + '; ' + [string]$metaResult.Error } else { $remoteError = [string]$metaResult.Error }
+            }
+        } catch {
+            if ($remoteError) { $remoteError = $remoteError + '; ' + [string]$_.Exception.Message } else { $remoteError = [string]$_.Exception.Message }
+        }
+    }
+    $remoteNotes = @{}
+    if ($branchRepoExists) {
+        $remoteNotes = Get-BranchConfigValueMap -GitExe $GitExe -WorkingDirectory $BranchRepoPath -Pattern '^m2tw-remote\..*\.description$' -KeyPrefix 'm2tw-remote.' -KeySuffix '.description'
+    }
+    $remoteEnriched = @()
+    foreach ($entry in @($remote)) {
+        $name = [string]$entry.Name
+        $subject = ''
+        $author = ''
+        $date = ''
+        $fileText = ''
+        if ($metaMap.ContainsKey($name)) {
+            $meta = $metaMap[$name]
+            $subject = [string]$meta.Subject
+            $author = [string]$meta.Author
+            $date = [string]$meta.Date
+            $fileText = [string]$meta.FileDescription
+        }
+        $note = Get-BranchMapValue -Map $remoteNotes -Name $name
+        $pr = $null
+        if ($prMap.ContainsKey($name)) { $pr = $prMap[$name] }
+        $marker = ''
+        $prTitle = ''
+        if ($pr) { $marker = [string]$pr.branch_description; $prTitle = [string]$pr.title }
+        $choice = Select-BranchDescription -Note $note -PrMarker $marker -File $fileText -PrTitle $prTitle -Subject $subject
+        $prOut = $null
+        if ($pr) {
+            $prOut = [pscustomobject]@{
+                number = [int]$pr.number
+                title = [string]$pr.title
+                state = [string]$pr.state
+                is_draft = [bool]$pr.is_draft
+                url = [string]$pr.url
+                branch_description = [string]$pr.branch_description
+            }
+        }
+        $remoteEnriched += [pscustomobject]@{
+            Name = $name
+            Commit = [string]$entry.Commit
+            Short = [string]$entry.Short
+            Subject = $subject
+            Author = $author
+            Date = $date
+            Note = [string]$note
+            Description = [string]$choice.Description
+            DescriptionSource = [string]$choice.Source
+            DescriptionFile = $(if ($fileText) { $script:BranchDescriptionFilePath } else { '' })
+            Pr = $prOut
+        }
+    }
+    return [pscustomobject]@{
+        RepoUrl = $RepoUrl
+        BranchRepo = $BranchRepoPath
+        BranchRepoExists = $branchRepoExists
+        Local = @($local)
+        Remote = @($remoteEnriched)
+        RemoteError = $remoteError
+        PrError = $prError
+    }
+}
+
+function Set-BranchDescriptionNote {
+    <#
+    .SYNOPSIS
+      Sets or clears the local description note for a branch (empty Description
+      clears it): local branch -> git config branch.<name>.description; remote
+      branch -> git config m2tw-remote.<name>.description (a local-only note,
+      nothing is pushed).  Returns {Name, Remote, Description, Cleared}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string]$Description = '',
+        [switch]$Remote
+    )
+    $branchName = ([string]$Name).Trim()
+    if (-not (Test-BranchNameValid -Name $branchName)) {
+        throw (New-BranchException -Message ("invalid branch name: $branchName") -Code 2)
+    }
+    $note = ([string]$Description).Trim()
+    $note = ($note -replace "`r?`n", ' ').Trim()
+    if ($note.Length -gt 4000) { $note = $note.Substring(0, 4000) }
+    return (Invoke-WithBranchLock -BranchRepoPath $BranchRepoPath -ScriptBlock {
+            if (-not $Remote) {
+                if ((Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath) -ne 'valid') {
+                    throw (New-BranchException -Message ("local branch '$branchName' does not exist (no local branch repository at $BranchRepoPath)") -Code 2 -Hints @('Create the branch first, or check BranchRepoPath (Branches tab).'))
+                }
+                $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+                $match = @($local | Where-Object { [string]::Equals([string]$_.Name, $branchName, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+                if ($match.Count -eq 0) {
+                    throw (New-BranchException -Message ("local branch '$branchName' does not exist in $BranchRepoPath") -Code 2 -Hints @('Create the branch first, then set its description.'))
+                }
+                $branchName = [string]$match[0].Name
+                $key = ('branch.{0}.description' -f $branchName)
+            } else {
+                [void](Initialize-BranchRepository -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl '')
+                $key = ('m2tw-remote.{0}.description' -f $branchName)
+            }
+            if ($note) {
+                $set = Invoke-BranchGit -GitExe $GitExe -Arguments @('config', '--replace-all', $key, $note) -WorkingDirectory $BranchRepoPath
+                if ($set.ExitCode -ne 0) {
+                    throw (New-BranchException -Message ("cannot save the description for branch '$branchName'") -Code 4 -Hints @(Get-BranchGitHintLines -Text $set.Text))
+                }
+            } else {
+                [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('config', '--unset-all', $key) -WorkingDirectory $BranchRepoPath)
+            }
+            return [pscustomobject]@{ Name = $branchName; Remote = [bool]$Remote; Description = $note; Cleared = (-not [bool]$note) }
         })
 }

@@ -6,8 +6,25 @@
   "remote": [
     {
       "name": "beta",
-      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "short": "bbbbbbbb",
+      "subject": "Beta tip",
+      "author": "Beta Author",
+      "date": "2026-12-13T12:00:00+00:00",
+      "note": "",
+      "description": "Beta feature title",
+      "description_source": "pr-title",
+      "description_file": "",
+      "pr": {
+        "number": 102,
+        "title": "Beta feature title",
+        "state": "MERGED",
+        "is_draft": false,
+        "url": "https://github.com/<owner>/<game-repo>/pull/102",
+        "branch_description": ""
+      }
     }
   ],
-  "remote_error": ""
+  "remote_error": "",
+  "pr_error": ""
 }

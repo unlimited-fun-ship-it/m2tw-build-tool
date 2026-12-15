@@ -14,14 +14,14 @@ builds, installs or deletes anything by itself.
   unknown keys and user lines are preserved byte-for-byte.
 - Versions: the **tool version** comes from the repository's `VERSION` file.
   The **GUI program version** is the separate `__version__` in
-  `gui/m2tw_build_manager/__init__.py` (currently `1.6`); both are shown
+  `gui/m2tw_build_manager/__init__.py` (currently `1.7`); both are shown
   distinctly.
 
 ## Version display (v0.0015)
 
 | Surface | What it shows |
 | --- | --- |
-| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.6)` |
+| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.7)` |
 | Initial status bar | the same tool version + GUI version + settings file |
 | About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, and the `git describe --tags` refresh as a fallback |
 | GitHub tab | header with the tool version plus a `Tool version` row |
@@ -48,7 +48,7 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 | Tab | What it does |
 | --- | --- |
 | Build | **source repository URL** (`M2TW_REPO_URL`, editable; Default resets it to the upstream default), branch checkboxes (`M2TW_BRANCHES`, "Refresh from remote" via `launcher/m2tw-latest-build --branch-list --json` with a `git ls-remote --heads` fallback — local branches are included and marked via tooltip), config Fast/Debug/Release/Bench/Retail, target REX-only/M2EX-only/Both, force, Build / Dry run / Stop, streaming log; a one-line note explains that **Fast/Bench** use the tool's native zip packager (`<GAME>-<Config>.zip`) because upstream `build.py` cannot select them; **space budget panel** from `launcher/m2tw-latest-build --space-plan --json` (host need vs free, guest estimate, auto-refresh) and a blocking "Build anyway" confirmation when the plan says the build may not fit |
-| Branches | **v0.0027–v0.0029** local branch repository + explicit remote writes: info (source repository URL, branch repo path, local-only note), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE [--merge SOURCE ...]` — one-step create+merge; optional **"Also push the new branch to the remote (create remote branch)"** checkbox → `--push`, v0.0029), **Push selected local branch to remote** (`--push-branch NAME`), **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`) and **Merge remote branches** (`--merge-remote TARGET --merge SOURCE [...]`) — all remote writes confirmed (remote URL + branch(es)), fast-forward only, no force; streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
+| Branches | **v0.0027–v0.0030** local branch repository + explicit remote writes + branch descriptions: info (source repository URL, branch repo path, local-only note), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Description, remote list `name  (short)  description`, **Branch details** area + tooltips with description/source, commit summary (author/date) and GitHub PR info `#n (STATE) title` + URL, **Edit local description...** / **Edit remote description...** note dialogs → `--set-branch-description` / `--set-remote-branch-description`, v0.0030), **Create local branch** (`--create-branch NAME --from BASE [--merge SOURCE ...]` — one-step create+merge; optional **"Also push the new branch to the remote (create remote branch)"** checkbox → `--push`, v0.0029), **Push selected local branch to remote** (`--push-branch NAME`), **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`) and **Merge remote branches** (`--merge-remote TARGET --merge SOURCE [...]`) — all remote writes confirmed (remote URL + branch(es)), fast-forward only, no force; streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
 | Storage | copies per branch (`M2TW_RETENTION_PER_BRANCH`) and newest runs overall (`M2TW_RETENTION_RUNS`), published-build table from `${ARTIFACTS_ROOT}/index.tsv`, cleanup via `pipeline/rex-cleanup.sh --dry-run --json` -> confirm -> run |
 | Games | "Detect game folders" via `pipeline/rex-install-build.sh detect --json`, per-game target + base-copy-source choosers, install-after-build toggle, "Install latest now" with dry-run preview + confirm. **v0.0017: "Per-branch install folders (auto-install)" table** (Branch \| REX folder \| M2EX folder, each a line edit + "Browse...") mapping to `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS` — see [Per-branch install folders](#per-branch-install-folders-v0017). The dry-run `required_bytes`/`target_free_bytes`/`space_ok` fields are checked against the target filesystem before the real install (explicit "Install anyway" when it may not fit). Steam entries are shown read-only and refused as install targets |
 | Headless Tests | **v0.0022** opt-in headless REX/M2EX game-load tests after a successful build + install: master switch, games (REX/M2EX), tests (main menu/campaign/battle) and the optional campaign/battle/mod/timeout/output-root/display settings (`M2TW_HEADLESS_TESTS` + eight `M2TW_HEADLESS_TEST_*` keys) — see [Headless Tests tab](#headless-tests-tab-v0022). The tab only holds read-only information and settings; it never launches a test itself |
@@ -99,6 +99,17 @@ Build tab's "Refresh from remote" lists local branches too (exact branch name
 as the item text, local ones marked by tooltip).  Use the checked local branch
 with Build / Dry run as usual.
 
+Since **v0.0030** the tab also shows **branch descriptions**: each branch has a
+primary description with its source (a local manual note, the optional
+`.github/branch-description.md` file at the branch tip, or the commit subject;
+for remote branches also a GitHub PR-body `Branch-Description:` marker or the
+PR title), the automatic commit summary (subject, author, date) and GitHub PR
+info when available.  Descriptions are **optional — they never block any
+action**.  A local note can be edited/cleared per branch; notes are a
+**local-only** branch-repository config write (never pushed, never written to
+the remote, no remote-write confirmation needed) — see
+[Branch descriptions, PR info and editing notes](#branch-descriptions-pr-info-and-editing-notes-v0030).
+
 ### Info and `M2TW_BRANCH_REPO`
 
 The top box shows, read-only:
@@ -131,12 +142,19 @@ for the launcher to see the same values the GUI passes.  The same rule applies
 to the Build tab's **Refresh from remote** when it uses the launcher.  The JSON
 payload fills:
 
-- the **Local branches** table (`Name | Commit | Subject`; the Commit column
-  shows the 8-character short SHA with the full SHA as tooltip; sorted by
-  name; selectable — the selected local branch is kept across refreshes, and
-  the first row is selected by default);
-- the **Remote branches** list (`name  (short-sha)`; sorted by name; remote
+- the **Local branches** table (`Name | Commit | Description`; the Commit
+  column shows the 8-character short SHA; the Description column is the
+  primary description; cell tooltips carry the full details — description +
+  source, commit summary (subject, author, date, full SHA), description file
+  and local note; sorted by name; selectable — the selected local branch is
+  kept across refreshes, and the first row is selected by default);
+- the **Remote branches** list (`name  (short-sha)  description`; sorted by
+  name; the item tooltip carries description + source, commit summary, the
+  description file and GitHub PR info `#n (STATE[, draft]) title — url` when
+  present; the selected remote branch is kept across refreshes; remote
   branches are written only by the confirmed remote actions below);
+- the **Branch details** area (description + source, description file, PR
+  info, commit summary, raw note) for the selected local or remote row;
 - the **Create** base combo and merge-source checklist, the **Merge into local
   branch** target/source lists, and the **remote-merge** target/source lists
   (v0.0029; remote names plain, the target excluded from the sources — see
@@ -148,11 +166,97 @@ If the remote cannot be read the launcher still exits 0 and sets
 warning is shown in the remote status, the tab status and the log.  When the
 local branch repo does not exist yet, the local table is empty with a hint that
 creating a branch initialises it.  A failed refresh (non-zero exit or no usable
-JSON) is shown in the status and log; no branch data is changed.
+JSON) is shown in the status and log; no branch data is changed.  If the PR
+lookup failed (GitHub repo slug set but `gh` missing/failed), the launcher sets
+top-level `pr_error`: the branches and their descriptions are still shown
+without PR info, and the remote status/log carry `PR info unavailable: …`.
+With an older launcher whose payload has no description fields, the tab falls
+back to the commit subject as the description (`source: commit subject`).
 
 No process is started when the window is constructed or when the tab is
 selected — only the explicit buttons run the launcher (self-test/smoke stay
 inert and offscreen).
+
+### Branch descriptions, PR info and editing notes (v0.0030)
+
+The launcher's enriched `--branch-list --json` supplies, per local and remote
+branch: `subject`, `author`, `date` (automatic tip-commit summary), `note` (the
+raw manual local note, prefill for the editor), `description`,
+`description_source` and `description_file` (`.github/branch-description.md`
+when that file is the source/found), plus GitHub PR info for remote branches
+(`pr: {number, title, state, is_draft, url, branch_description}` or `null`).
+The launcher resolves the primary description in this order:
+
+| Branch kind | Precedence (`description_source`) |
+| --- | --- |
+| local | `note` → `file` (`.github/branch-description.md`) → commit `subject` (`commit`) |
+| remote | `note` → PR-body `Branch-Description:` marker (`pr-marker`) → `file` → PR title (`pr-title`) → commit `subject` (`commit`) |
+
+The automatic `subject`/`author`/`date` are always kept separately — a
+description never hides the commit summary.  `description_file` is
+`.github/branch-description.md` when the file source is used, else empty.
+
+**Display.**  The Local branches table's third column is **Description** (the
+primary description, header renamed from Subject); the Remote branches list
+items read `name  (short-sha)  description`.  Selecting a local row or a remote
+row fills the **Branch details** box (and both the table cells and the remote
+list items carry the same text as a tooltip):
+
+```
+Local branch: 2022                      (or "Remote branch: 2022")
+Description: Release branch note  [source: note (manual)]
+Description file: .github/branch-description.md      (only when set)
+PR: #101 (OPEN) Prepare 2022 release — https://github.com/<owner>/<repo>/pull/101
+PR branch description: PR body description for 2022  (only when non-empty)
+Commit: 11111111 — Local 2022 tip
+Commit SHA: 1111111111111111111111111111111111111111
+Author: Local Author
+Date: 2026-12-14T10:00:00+00:00
+Note: Release branch note               (only when the raw note is non-empty)
+```
+
+Source labels are human-readable: `note (manual)`,
+`.github/branch-description.md`, `commit subject`,
+`GitHub PR body Branch-Description`, `GitHub PR title`; unknown source values
+are shown as-is.  PR details are shown only for remote branches when `pr` is
+present: `#number (STATE)` with `, draft` for draft PRs, the PR title and URL,
+and the PR-body branch description when non-empty.  An empty description shows
+`(no description)`.  With `pr_error` set (or `pr: null`) no `PR:` line is
+shown.  With an older launcher payload that lacks the description fields, the
+commit `subject` is shown as the description with source `commit subject`.
+
+**Editing notes.**  **Edit local description...** edits the local note for the
+selected local branch; **Edit remote description...** edits the local-only note
+for the selected remote branch.  The buttons are enabled only when there is a
+selection and no command is running.  Each opens a dialog (*Edit local
+description* / *Edit remote description*) prefilled with the current **raw
+`note`** (not the automatic description; empty when there is no note).  Saving
+runs the launcher with the note as a single argv argument:
+
+```
+launcher/m2tw-latest-build --set-branch-description NAME TEXT
+launcher/m2tw-latest-build --set-remote-branch-description NAME TEXT
+```
+
+An empty (or whitespace-only) text clears the note (the argv carries an empty
+`TEXT`).  These are **local-only branch-repository config writes**
+(`branch.<name>.description` / `m2tw-remote.<name>.description`): nothing is
+pushed, the remote is never modified, and **no remote-write confirmation
+dialog** is shown (the dialog itself explains this).  Cancel changes nothing
+and starts no process.  The dialog is non-modal in testing/self-test mode (the
+tab stores it as `last_description_dialog`, like the GitHub sign-in dialog), so
+the smoke test can assert the prefill and drive save/cancel.
+
+On exit 0 the launcher output (`description set/cleared for local|remote
+branch '<name>'`) is logged, the status says `Description set for local branch
+X.` / `Description cleared for remote branch X.`, and the branch list is
+refreshed — the new description/note then appears in the table/list, the
+details area and the tooltips, with the details area kept on the edited branch.
+On failure the status says `Description update failed (exit N) — the
+description was not changed. See the log.`; no refresh is done and the views
+are unchanged.  Editing a note is a normal streamed launcher operation: while
+it runs the branch action/edit buttons are disabled.  Descriptions and notes
+are never required and never block other actions (create, merge, push, build).
 
 ### Create local branch
 
@@ -379,20 +483,23 @@ states the same rules before you confirm.
 
 The right-hand **Branches log** is a read-only monospace pane that receives the
 launcher output of create / create+merge / create+push / push selected /
-merge-into / merge-remote (streamed through `MainWindow.start_stream()`)
+merge-into / merge-remote / set-description (streamed through
+`MainWindow.start_stream()`)
 and the commands/status lines written by the tab (the `--branch-list` refresh
 uses `MainWindow.start_capture()` because its JSON is parsed).  Every launcher
 argv is shown as a shell-quoted line; no shell is used to run it, and the GUI
-never runs a git push itself — everything goes through the launcher.  While a
-command runs (refresh, create / create+push, push selected, merge into local
-branch or merge remote branches) all of **Refresh branches**, **Create local
-branch**, **Push selected local branch to remote**, **Merge into target** and
-**Merge remote branches** are disabled (as are the local merge button without
-a target and the push button without a selection); a failure to start the
-launcher (or no launcher at all) is reported in the status and log instead of
-crashing.  Run the launcher with `--branch-list`, `--create-branch`, `--push`,
-`--push-branch`, `--merge-into` or `--merge-remote` in a terminal for the same
-operations; the GUI writes the same env values the launcher reads.
+never runs a git push or git config itself — everything goes through the
+launcher.  While a command runs (refresh, create / create+push, push selected,
+merge into local branch, merge remote branches or a note edit) all of **Refresh
+branches**, **Create local branch**, **Push selected local branch to remote**,
+**Merge into target**, **Merge remote branches**, **Edit local description...**
+and **Edit remote description...** are disabled (as are the local merge button
+without a target and the push/edit buttons without a selection); a failure to
+start the launcher (or no launcher at all) is reported in the status and log
+instead of crashing.  Run the launcher with `--branch-list`, `--create-branch`,
+`--push`, `--push-branch`, `--merge-into`, `--merge-remote`,
+`--set-branch-description` or `--set-remote-branch-description` in a terminal
+for the same operations; the GUI writes the same env values the launcher reads.
 
 ## Per-branch install folders (v0.0017)
 
@@ -625,7 +732,7 @@ python3 -m py_compile gui/m2tw_build_manager/*.py
 bash -n gui/m2tw-build-manager
 ```
 
-The smoke test (43 checks) covers the launcher-env round-trip, JSON fixtures,
+The smoke test (45 checks) covers the launcher-env round-trip, JSON fixtures,
 the **installed-symlink and desktop-`Exec=`** launch paths, the space-budget
 fixtures and both insufficient-space guards (with fake CLI scripts), the
 **version surfaces** (window title, status bar, About, GitHub header,
@@ -683,7 +790,24 @@ dialog (remote URL, target, sources, conflict/no-force), cancel, no-source
 guard, `--merge-remote TARGET --merge SRC ...` argv order, success
 log/status + refresh + kept target/ticks + updated remote tip, and a conflict
 failure (exit 4: remote branch unchanged, nothing was pushed, local target
-restored, no refresh).  The Build
+restored, no refresh).  The v0.0030 **branch descriptions** are covered too,
+with the enriched fake-launcher fixtures (offline): local table
+`Name | Commit | Description` with the primary description per source
+(note / file / commit), full-detail tooltips and the **Branch details** area
+(description + source, description file, raw note, commit summary with
+author/date/full SHA), remote list items with short + description and
+tooltips/details for PR-marker, PR-title and file descriptions and for PR info
+(`#n (STATE[, draft]) title — url`, PR branch description, merged PR without a
+marker), the details area following local/remote selection (including clicking
+the already-selected row), `pr_error` (remote status + log, descriptions still
+shown, no PR lines), the legacy v0.0029 payload fallback to the commit subject,
+and note editing: dialog prefill with the raw note (empty remote note), no
+remote-write confirmation for notes, cancel as a no-op, save argv
+`--set-branch-description NAME TEXT` / `--set-remote-branch-description NAME
+TEXT`, refresh + status + details after save, clear with an empty/whitespace
+text (argv empty argument; description falls back to the commit subject / PR
+marker), failure (exit 2) leaving the description and views unchanged with no
+refresh, and the no-selection guards.  The Build
 tab refresh is checked both for `--branch-list --json` (local branches with
 exact names + local tooltips, `M2TW_BRANCH_REPO` pass-through) and for the
 `git ls-remote --heads` fallback (older launcher rejects the option, or the
@@ -743,6 +867,26 @@ network is the 127.0.0.1 mock server.
   wording changes, that detection in `window.py` (`_create_push_failed`) must
   be updated.  A push that fails after the local create (exit 4) still exits
   non-zero, and the local branch is kept by the launcher.
+- Branch descriptions (v0.0030) are computed by the launcher and are optional:
+  a missing PR lookup (`gh` missing/unauthenticated) shows `PR info
+  unavailable: …` and simply omits PR info; metadata problems never hide local
+  branches or block actions.  The GUI displays the resolved `description` and
+  `description_source`; it does not compute the precedence itself.  The
+  **note** is the raw manual local note (`branch.<name>.description` for local
+  branches, `m2tw-remote.<name>.description` for remote branches); the GUI
+  edits it only through `--set-branch-description` /
+  `--set-remote-branch-description` (never direct git config) and never pushes
+  or writes the note to the remote — a GitHub PR body `Branch-Description:`
+  marker and `.github/branch-description.md` are edited on GitHub/in the
+  branch, not by the GUI.  Clearing a note restores the next source in the
+  precedence chain (file/PR marker/PR title/commit subject as reported by the
+  launcher after refresh).  Note editing asks no remote-write confirmation
+  (it is local-only) but still confirms nothing on cancel; the edit dialogs
+  are non-modal in testing mode (`last_description_dialog`).  With an older
+  launcher payload without description fields the GUI falls back to the commit
+  subject as the description and shows no PR info.  A remote branch without
+  any metadata shows `(no description)` and the commit subject line may be
+  empty; descriptions are never required.
 - The **Push selected local branch to remote** button needs a selected row in
   the local branches table (the first row is selected by default after a
   refresh; clearing the selection disables the button and a click reports

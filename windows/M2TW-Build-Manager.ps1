@@ -188,7 +188,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:WindowsDir = $PSScriptRoot
 $script:ManagerName = 'M2TW Build Manager'
-$script:ManagerVersion = '1.2.0'
+$script:ManagerVersion = '1.3.0'
 
 # ---------------------------------------------------------------------------
 # Module loading (order matters only for the comment blocks; PowerShell
@@ -251,9 +251,11 @@ $script:LastRunId = ''
 $script:ApplyingSettings = $false
 $script:LastPrereqSummary = $null
 $script:LastSpacePlan = $null
-$script:BranchCatalog = @{ Local = @(); Remote = @(); RemoteError = ''; Loaded = $false }
+$script:BranchCatalog = @{ Local = @(); Remote = @(); RemoteError = ''; PrError = ''; Loaded = $false }
 $script:PendingSelectBranch = ''
 $script:BranchLocalNames = @()
+$script:BranchRemoteNames = @()
+$script:BranchDetailsWhich = 'local'
 $script:SpaceDialogForm = $null
 $script:SpaceDialogChoice = 'cancel'
 $script:VsProfileDialogForm = $null
@@ -344,7 +346,7 @@ function Set-ManagerRunningUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         try { $progress.MarqueeAnimationSpeed = 60 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnEditLocalDescription', 'btnEditRemoteDescription', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $false }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $true }
@@ -357,7 +359,7 @@ function Set-ManagerIdleUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Blocks
         try { $progress.Value = 0 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnEditLocalDescription', 'btnEditRemoteDescription', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $true }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $false }
@@ -628,7 +630,7 @@ function Apply-SettingsToUiCore {
     Update-VsProfileUiState
     Update-EngineInfoUi
     Update-BranchTabLocalOnly
-    if ($script:Ui['lblBranchCatalogInfo']) { $script:Ui['lblBranchCatalogInfo'].Text = 'Local branches loaded from the branch repository; press "Refresh branches" to list remote branches too.' }
+    if ($script:Ui['lblBranchCatalogInfo']) { $script:Ui['lblBranchCatalogInfo'].Text = 'Local branches loaded from the branch repository; press "Refresh branches" to list remote branches and descriptions too.' }
     if ($script:Ui['lblBranchTabStatus']) { $script:Ui['lblBranchTabStatus'].Text = 'Press "Refresh branches" to list local and remote branches.' }
     Update-AllSpaceUi
 }
@@ -1817,6 +1819,11 @@ function Get-ManagerBranchRepoPath {
     return ''
 }
 
+function Get-ManagerGhExe {
+    # GitHub CLI is optional: only used for PR titles/markers in descriptions.
+    return (Find-PrereqCommandPath -Name 'gh.exe' -Fallbacks @('C:\Program Files\GitHub CLI\gh.exe', 'C:\Program Files (x86)\GitHub CLI\gh.exe'))
+}
+
 function Test-BranchValueInList {
     param([string]$Value, [string[]]$Values = @())
     foreach ($item in @($Values)) {
@@ -1925,26 +1932,106 @@ function Update-BranchSourceChecklists {
     }
 }
 
+function Get-BranchDescriptionForDisplay {
+    param($Entry)
+    $description = ''
+    if ($Entry) { $description = ([string]$Entry.Description).Trim() }
+    if (-not $description -and $Entry) { $description = ([string]$Entry.Subject).Trim() }
+    if (-not $description) { $description = '(no description)' }
+    $single = ($description -replace '\s+', ' ').Trim()
+    if ($single.Length -gt 90) { $single = $single.Substring(0, 87) + '...' }
+    return $single
+}
+
+function Get-BranchEntryByIndex {
+    param([string]$Kind, [int]$Index)
+    $catalog = $script:BranchCatalog
+    if (-not $catalog -or $Index -lt 0) { return $null }
+    if ($Kind -eq 'remote') { $list = @($catalog.Remote) } else { $list = @($catalog.Local) }
+    if ($Index -ge $list.Count) { return $null }
+    return $list[$Index]
+}
+
+function Update-BranchDetailsLabel {
+    <#
+    .SYNOPSIS
+      Shows the selected branch's full description (with source), automatic
+      commit summary, local note and GitHub PR info (remote branches).
+    #>
+    if (-not $script:Ui['lblBranchDetails']) { return }
+    $label = $script:Ui['lblBranchDetails']
+    $kind = [string]$script:BranchDetailsWhich
+    if ($kind -ne 'remote') { $kind = 'local' }
+    $index = -1
+    if ($kind -eq 'remote' -and $script:Ui['lstRemoteBranches']) { $index = [int]$script:Ui['lstRemoteBranches'].SelectedIndex }
+    elseif ($script:Ui['lstLocalBranches']) { $index = [int]$script:Ui['lstLocalBranches'].SelectedIndex }
+    $entry = Get-BranchEntryByIndex -Kind $kind -Index $index
+    if (-not $entry) {
+        if ($script:Ui['lstLocalBranches'] -and [int]$script:Ui['lstLocalBranches'].SelectedIndex -ge 0) {
+            $kind = 'local'
+            $entry = Get-BranchEntryByIndex -Kind 'local' -Index ([int]$script:Ui['lstLocalBranches'].SelectedIndex)
+        }
+        if (-not $entry -and $script:Ui['lstRemoteBranches'] -and [int]$script:Ui['lstRemoteBranches'].SelectedIndex -ge 0) {
+            $kind = 'remote'
+            $entry = Get-BranchEntryByIndex -Kind 'remote' -Index ([int]$script:Ui['lstRemoteBranches'].SelectedIndex)
+        }
+    }
+    if (-not $entry) {
+        $label.Text = 'Select a local or remote branch to see its description, commit summary and GitHub PR info.'
+        return
+    }
+    $source = [string]$entry.DescriptionSource
+    if (-not $source) { $source = 'none' }
+    $description = ([string]$entry.Description -replace "`r?`n", ' ').Trim()
+    if (-not $description) { $description = '(no description)' }
+    $lines = @()
+    if ($kind -eq 'remote') {
+        $lines += ('Remote branch ''{0}'' — description ({1}): {2}' -f [string]$entry.Name, $source, $description)
+        if ([string]$entry.DescriptionFile) { $lines += ('Description file: ' + [string]$entry.DescriptionFile) }
+        if ([string]$entry.Note) { $lines += ('Local note: ' + [string]$entry.Note) }
+        if ([string]$entry.Subject) { $lines += ('Commit: {0} — {1} ({2})' -f [string]$entry.Short, [string]$entry.Subject, [string]$entry.Author) }
+        else { $lines += ('Commit: {0} (summary unavailable)' -f [string]$entry.Short) }
+        if ($entry.Pr) {
+            $draft = ''
+            if ([bool]$entry.Pr.is_draft) { $draft = ' draft' }
+            $lines += ('GitHub PR #{0} ({1}{2}): {3}' -f [int]$entry.Pr.number, [string]$entry.Pr.state, $draft, [string]$entry.Pr.title)
+            $lines += ('  ' + [string]$entry.Pr.url)
+        } elseif ($script:BranchCatalog -and [string]$script:BranchCatalog['PrError']) {
+            $lines += ('GitHub PR: unavailable (' + [string]$script:BranchCatalog['PrError'] + ')')
+        } else {
+            $lines += 'GitHub PR: none found for this branch.'
+        }
+    } else {
+        $lines += ('Local branch ''{0}'' — description ({1}): {2}' -f [string]$entry.Name, $source, $description)
+        if ([string]$entry.DescriptionFile) { $lines += ('Description file: ' + [string]$entry.DescriptionFile) }
+        if ([string]$entry.Note) { $lines += ('Local note: ' + [string]$entry.Note) }
+        if ([string]$entry.Subject) { $lines += ('Commit: {0} — {1} ({2})' -f [string]$entry.Short, [string]$entry.Subject, [string]$entry.Author) }
+        else { $lines += ('Commit: {0}' -f [string]$entry.Short) }
+    }
+    $label.Text = ($lines -join "`r`n")
+}
+
 function Set-BranchTabLists {
     param([object[]]$Local = @(), [object[]]$Remote = @())
     $localNames = @()
     foreach ($entry in @($Local)) { $localNames += [string]$entry.Name }
     $remoteNames = @()
     foreach ($entry in @($Remote)) { $remoteNames += [string]$entry.Name }
-    # Index used by "Push selected local branch" (ListBox items are display text).
+    # Indexes used by the selection actions (ListBox items are display text).
     $script:BranchLocalNames = @($localNames)
+    $script:BranchRemoteNames = @($remoteNames)
     if ($script:Ui['lstLocalBranches']) {
         $list = $script:Ui['lstLocalBranches']
         $list.Items.Clear()
         foreach ($entry in @($Local)) {
-            [void]$list.Items.Add(('{0}  {1}  {2}' -f [string]$entry.Name, [string]$entry.Short, [string]$entry.Subject))
+            [void]$list.Items.Add(('{0}  {1}  {2}' -f [string]$entry.Name, [string]$entry.Short, (Get-BranchDescriptionForDisplay -Entry $entry)))
         }
     }
     if ($script:Ui['lstRemoteBranches']) {
         $list = $script:Ui['lstRemoteBranches']
         $list.Items.Clear()
         foreach ($entry in @($Remote)) {
-            [void]$list.Items.Add(('{0}  {1}' -f [string]$entry.Name, [string]$entry.Short))
+            [void]$list.Items.Add(('{0}  {1}  {2}' -f [string]$entry.Name, [string]$entry.Short, (Get-BranchDescriptionForDisplay -Entry $entry)))
         }
     }
     $baseValues = @()
@@ -1964,36 +2051,36 @@ function Set-BranchTabLists {
         Set-BranchComboBoxValues -ComboBox $script:Ui['cmbRemoteMergeTarget'] -Values $remoteNames -Preferred ''
     }
     Update-BranchSourceChecklists
+    Update-BranchDetailsLabel
 }
 
 function Update-BranchTabLocalOnly {
     $local = @(Get-ManagerLocalBranches)
     $remote = @()
     if ($script:BranchCatalog -and $script:BranchCatalog.ContainsKey('Remote')) { $remote = @($script:BranchCatalog.Remote) }
-    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = ''; Loaded = $false }
+    $prError = ''
+    if ($script:BranchCatalog -and $script:BranchCatalog.ContainsKey('PrError')) { $prError = [string]$script:BranchCatalog['PrError'] }
+    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = ''; PrError = $prError; Loaded = $false }
     Set-BranchTabLists -Local @($local) -Remote @($remote)
 }
 
 function Update-ManagerBranchCatalog {
     param(
-        [string]$RemoteText = '',
-        [int]$RemoteExitCode = 0,
-        [string]$RemoteErrorText = ''
+        [object[]]$Local = @(),
+        [object[]]$Remote = @(),
+        [string]$RemoteErrorText = '',
+        [string]$PrErrorText = '',
+        [bool]$Loaded = $true
     )
-    $local = @(Get-ManagerLocalBranches)
+    $local = @($Local)
+    $remote = @($Remote)
+    $remoteError = [string]$RemoteErrorText
+    $prError = [string]$PrErrorText
     $localNames = @()
     foreach ($entry in @($local)) { $localNames += [string]$entry.Name }
-    $remote = @()
-    $remoteError = ''
-    if ($RemoteExitCode -eq 0) {
-        $remote = @(ConvertFrom-BranchLsRemoteText -Text $RemoteText)
-    } else {
-        $remoteError = $RemoteErrorText
-        if (-not $remoteError) { $remoteError = ('git ls-remote failed (exit ' + $RemoteExitCode + ')') }
-    }
     $remoteNames = @()
     foreach ($entry in @($remote)) { $remoteNames += [string]$entry.Name }
-    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = $remoteError; Loaded = $true }
+    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = $remoteError; PrError = $prError; Loaded = $Loaded }
     $names = @(Get-BranchCatalogNames -LocalNames $localNames -RemoteNames $remoteNames)
     if ($script:Settings) {
         $script:Settings['BranchList'] = $names
@@ -2009,21 +2096,38 @@ function Update-ManagerBranchCatalog {
         Set-BranchComboBoxValues -ComboBox $script:Ui['cmbBranch'] -Values $names -Preferred $preferred
     }
     Set-BranchTabLists -Local @($local) -Remote @($remote)
+    $described = 0
+    foreach ($entry in @($local)) { if ([string]$entry.Description) { $described++ } }
+    foreach ($entry in @($remote)) { if ([string]$entry.Description) { $described++ } }
+    $prCount = 0
+    foreach ($entry in @($remote)) { if ($entry.Pr) { $prCount++ } }
     if ($script:Ui['lblBranchCatalogInfo']) {
+        $info = ('Local branches in {0}; {1} remote branch(es) from {2}; {3} described; {4} with GitHub PR info.' -f (Get-ManagerBranchRepoPath), @($remote).Count, [string]$script:Settings['SourceRepoUrl'], $described, $prCount)
         if ($remoteError) {
-            $script:Ui['lblBranchCatalogInfo'].Text = ('Local branches in {0}; remote branches unavailable: {1}' -f (Get-ManagerBranchRepoPath), $remoteError)
-        } else {
-            $script:Ui['lblBranchCatalogInfo'].Text = ('Local branches in {0}; {1} remote branch(es) from {2}.' -f (Get-ManagerBranchRepoPath), @($remote).Count, [string]$script:Settings['SourceRepoUrl'])
+            $detail = $remoteError
+            if ($detail.Length -gt 140) { $detail = $detail.Substring(0, 137) + '...' }
+            $info += (' Remote warning: ' + $detail)
         }
+        if ($prError) {
+            $detail = $prError
+            if ($detail.Length -gt 120) { $detail = $detail.Substring(0, 117) + '...' }
+            $info += (' PR warning: ' + $detail)
+        }
+        $script:Ui['lblBranchCatalogInfo'].Text = $info
     }
-    $summary = ('{0} local, {1} remote branch(es).' -f @($local).Count, @($remote).Count)
+    $summary = ('{0} local, {1} remote branch(es); {2} described.' -f @($local).Count, @($remote).Count, $described)
+    if ($prCount -gt 0) { $summary += (' {0} GitHub PR(s).' -f $prCount) }
     if ($remoteError) { $summary = 'Remote branches unavailable; ' + $summary }
+    if ($prError) { $summary += ' PR info unavailable.' }
     if ($script:Ui['lblBranchTabStatus']) { $script:Ui['lblBranchTabStatus'].Text = $summary }
     return [pscustomobject]@{
         Local = @($local)
         Remote = @($remote)
         RemoteError = $remoteError
+        PrError = $prError
         Names = @($names)
+        Described = $described
+        PrCount = $prCount
     }
 }
 
@@ -2208,6 +2312,103 @@ function Start-BranchRemoteMergeAction {
     Set-ActiveRunner -Runner $runner -StatusText ('Merging remote branches into ' + $target + ' and pushing only that branch...')
 }
 
+function Show-ManagerDescriptionPrompt {
+    <#
+    .SYNOPSIS
+      Small single-line text prompt for branch description notes. Returns the
+      text on OK ('' = clear), or $null when cancelled.
+    #>
+    param([string]$Title = 'Edit description', [string]$Initial = '')
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = $Title
+    $dialog.ClientSize = New-Object System.Drawing.Size(560, 132)
+    $dialog.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dialog.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = 'Description note for this branch (optional; shown in the branch lists and the details panel). Leave empty and press OK to clear it. Notes are stored locally in the branch repository: nothing is pushed.'
+    $label.Location = New-Object System.Drawing.Point(12, 10)
+    $label.Size = New-Object System.Drawing.Size(536, 40)
+    [void]$dialog.Controls.Add($label)
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Location = New-Object System.Drawing.Point(12, 54)
+    $box.Size = New-Object System.Drawing.Size(536, 24)
+    $box.MaxLength = 4000
+    $box.Text = [string]$Initial
+    [void]$dialog.Controls.Add($box)
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'OK'
+    $ok.Location = New-Object System.Drawing.Point(356, 92)
+    $ok.Size = New-Object System.Drawing.Size(90, 28)
+    $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    [void]$dialog.Controls.Add($ok)
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'
+    $cancel.Location = New-Object System.Drawing.Point(458, 92)
+    $cancel.Size = New-Object System.Drawing.Size(90, 28)
+    $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    [void]$dialog.Controls.Add($cancel)
+    $dialog.AcceptButton = $ok
+    $dialog.CancelButton = $cancel
+    $outcome = $dialog.ShowDialog()
+    $result = $null
+    if ($outcome -eq [System.Windows.Forms.DialogResult]::OK) { $result = [string]$box.Text }
+    $dialog.Dispose()
+    return $result
+}
+
+function Start-BranchEditDescriptionAction {
+    param([switch]$Remote)
+    if ($script:ActiveRunner) { Show-ManagerInfo 'A build, installation or branch operation is already running.'; return }
+    if (-not $script:Settings) { return }
+    $kind = 'local'
+    $listKey = 'lstLocalBranches'
+    $names = $script:BranchLocalNames
+    if ($Remote) { $kind = 'remote'; $listKey = 'lstRemoteBranches'; $names = $script:BranchRemoteNames }
+    $index = -1
+    if ($script:Ui[$listKey]) { $index = [int]$script:Ui[$listKey].SelectedIndex }
+    $name = ''
+    if ($index -ge 0 -and $index -lt @($names).Count) { $name = [string]@($names)[$index] }
+    if (-not $name) {
+        Show-ManagerError ('Select a ' + $kind + ' branch in the list first, then press "Edit ' + $kind + ' description...".')
+        return
+    }
+    $entry = $null
+    if ($script:BranchCatalog) {
+        if ($Remote) { $entries = @($script:BranchCatalog.Remote) } else { $entries = @($script:BranchCatalog.Local) }
+        $match = @($entries | Where-Object { [string]::Equals([string]$_.Name, $name, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+        if ($match.Count -gt 0) { $entry = $match[0] }
+    }
+    $initial = ''
+    if ($entry) { $initial = [string]$entry.Note }
+    $text = Show-ManagerDescriptionPrompt -Title ('Edit ' + $kind + ' branch description — ' + $name) -Initial $initial
+    if ($null -eq $text) { return }   # cancelled: nothing changes
+    $text = (([string]$text) -replace "`r?`n", ' ').Trim()
+    $git = Get-ManagerGitExe
+    if (-not $git) { Show-ManagerError 'Git is not installed, so description notes cannot be saved.'; return }
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path is empty.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $logDirectory = Get-ManagerLogDirectory
+    $logPaths = New-ManagedProcessLogPaths -Name 'branch-set-description' -LogDirectory $logDirectory
+    $arguments = @('-Operation', 'set-description', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-Name', $name, '-Description', $text)
+    if ($Remote) { $arguments += '-Remote' }
+    try {
+        $runner = Start-EngineScriptProcess -Name 'branch-set-description' -ScriptPath $branchOps -ScriptArguments $arguments `
+            -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
+            -Environment @{ GIT_TERMINAL_PROMPT = '0' } -Tag @{ Kind = 'branchop'; Operation = 'set-description'; Name = $name; Remote = [bool]$Remote; BranchRepo = $branchRepo }
+    } catch {
+        Show-ManagerError ('Could not save the description: ' + $_.Exception.Message)
+        return
+    }
+    $verb = 'set'
+    if (-not $text) { $verb = 'cleared' }
+    Write-ManagerEvent ('description ' + $verb + ' for ' + $kind + ' branch ' + $name + ' (local note only; nothing is pushed)')
+    Set-ActiveRunner -Runner $runner -StatusText ('Saving the ' + $kind + ' branch description (local note)...')
+}
+
 function Complete-BranchOpRun {
     param($Runner, $ExitCode)
     $tag = $Runner.Tag
@@ -2238,6 +2439,11 @@ function Complete-BranchOpRun {
         } elseif ($operation -eq 'merge-remote') {
             Write-ManagerEvent ('remote branch ' + $target + ' merged and pushed; refreshing the branch lists')
             Set-ManagerStatus ('Remote branch ' + $target + ' merged and pushed.')
+        } elseif ($operation -eq 'set-description') {
+            $kind = 'local'
+            if ($tag -and $tag.ContainsKey('Remote') -and [bool]$tag['Remote']) { $kind = 'remote' }
+            Write-ManagerEvent ('description note saved for ' + $kind + ' branch ' + $name + '; refreshing the branch lists')
+            Set-ManagerStatus ('Description for ' + $kind + ' branch ' + $name + ' saved (local note; nothing was pushed).')
         } else {
             Write-ManagerEvent ('merged into local branch ' + $target + '; refreshing the branch lists')
             Set-ManagerStatus ('Local branch ' + $target + ' updated.')
@@ -2252,6 +2458,8 @@ function Complete-BranchOpRun {
         $hint = 'The remote branch is unchanged (nothing was pushed). Your local branch is unchanged too.'
     } elseif ($operation -eq 'merge-remote') {
         $hint = 'The remote branch is unchanged (nothing was pushed); the local branch named like the target was restored, or removed if it had just been created.'
+    } elseif ($operation -eq 'set-description') {
+        $hint = 'The description note was not changed (the branch and the remote are unchanged).'
     } elseif ($operation -eq 'create' -and $pushed) {
         $hint = 'If the local branch was created it is still local; the remote branch was NOT created. See the log for whether the local create succeeded.'
     } elseif ($operation -eq 'create') {
@@ -2268,25 +2476,35 @@ function Complete-BranchOpRun {
 
 function Start-BranchRefresh {
     if ($script:ActiveRunner) { Show-ManagerInfo 'A build or installation is already running.'; return }
-    $git = Find-PrereqCommandPath -Name 'git.exe' -Fallbacks @('C:\Program Files\Git\cmd\git.exe')
+    $git = Get-ManagerGitExe
     if (-not $git) {
         if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'Git is not installed: use the zip/folder source mode.' }
         return
     }
     $url = [string]$script:Settings['SourceRepoUrl']
     if (-not $url) { Show-ManagerError 'The repository URL is empty.'; return }
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path is empty.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $gh = Get-ManagerGhExe
+    # v0.0030: BranchOps list -Json returns local + remote branches with commit
+    # summaries, descriptions (notes / branch file / PR marker / PR title) and
+    # GitHub PR info.  It runs asynchronously like any other branch operation.
+    $arguments = @('-Operation', 'list', '-Json', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', $url)
+    if ($gh) { $arguments += @('-GhExe', $gh) }
     $logDirectory = Get-ManagerLogDirectory
     $logPaths = New-ManagedProcessLogPaths -Name 'branches' -LogDirectory $logDirectory
     try {
-        $runner = Start-ManagedProcess -Name 'branches' -FilePath $git -Arguments @('ls-remote', '--heads', $url) `
+        $runner = Start-EngineScriptProcess -Name 'branches' -ScriptPath $branchOps -ScriptArguments $arguments `
             -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
             -Environment @{ GIT_TERMINAL_PROMPT = '0' } -Tag @{ Kind = 'branches'; RepoUrl = $url }
     } catch {
         Show-ManagerError ('Could not query the repository: ' + $_.Exception.Message)
         return
     }
-    Write-ManagerEvent ('listing branches: ' + $url)
-    Set-ActiveRunner -Runner $runner -StatusText 'Listing remote branches...'
+    Write-ManagerEvent ('listing branches with descriptions: ' + $url + ' (commit summaries' + $(if ($gh) { ', GitHub PR info' } else { '' }) + ')')
+    Set-ActiveRunner -Runner $runner -StatusText 'Listing branches and descriptions...'
 }
 
 function Start-AutoBranchRefresh {
@@ -2322,18 +2540,86 @@ function Start-StopActiveRun {
 # ---------------------------------------------------------------------------
 function Complete-BranchRefresh {
     param($Runner, $ExitCode)
-    $text = ''
-    if ($ExitCode -eq 0) { $text = Get-RunnerCapturedText -Runner $Runner -IncludeStdErr }
-    $remoteError = ''
-    if ($ExitCode -ne 0) { $remoteError = ('git ls-remote failed (exit ' + $ExitCode + ')') }
-    $result = Update-ManagerBranchCatalog -RemoteText $text -RemoteExitCode $ExitCode -RemoteErrorText $remoteError
-    $names = @($result.Names)
-    if ($ExitCode -ne 0 -and $names.Count -eq 0) {
-        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'Could not list branches (auth/network?). Use zip/folder or a local clone, or check GitHub access.' }
-        Write-ManagerEvent ('branch list refresh failed (exit ' + $ExitCode + '); see the log above')
-        Set-ManagerStatus 'Branch list refresh failed.'
+    $payload = $null
+    if ($ExitCode -eq 0) {
+        # Parse stdout only (stderr may contain git warnings); tolerate leading/
+        # trailing noise by taking the outermost JSON object.
+        $text = Get-RunnerCapturedText -Runner $Runner
+        if ($text) {
+            $startJson = $text.IndexOf('{')
+            $endJson = $text.LastIndexOf('}')
+            if ($startJson -ge 0 -and $endJson -gt $startJson) {
+                try { $payload = ($text.Substring($startJson, $endJson - $startJson + 1) | ConvertFrom-Json) } catch { $payload = $null }
+            }
+        }
+    }
+    if ($null -eq $payload) {
+        # Fallback: show local branches only (from the branch repo) and report
+        # the failed refresh; local descriptions still work.
+        $local = @(Get-ManagerLocalBranches)
+        $remoteError = ('branch list refresh failed (exit ' + $ExitCode + ')')
+        $result = Update-ManagerBranchCatalog -Local @($local) -Remote @() -RemoteErrorText $remoteError -PrErrorText '' -Loaded $false
+        if (@($local).Count -eq 0) {
+            if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'Could not list branches (auth/network?). Use zip/folder or a local clone, or check GitHub access.' }
+            Write-ManagerEvent ('branch list refresh failed (exit ' + $ExitCode + '); see the log above')
+            Set-ManagerStatus 'Branch list refresh failed.'
+            return
+        }
+        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('Local branches only ({0}); remote branches unavailable.' -f @($local).Count) }
+        Write-ManagerEvent ('branch list refresh failed (exit ' + $ExitCode + '); showing ' + @($local).Count + ' local branch(es) only; see the log above')
+        Set-ManagerStatus 'Branch list refresh failed (showing local branches only).'
         return
     }
+    $local = @()
+    foreach ($entry in @($payload.local)) {
+        $local += [pscustomobject]@{
+            Name = [string]$entry.name
+            Commit = [string]$entry.commit
+            Short = [string]$entry.short
+            Subject = [string]$entry.subject
+            Author = [string]$entry.author
+            Date = [string]$entry.date
+            Note = [string]$entry.note
+            Description = [string]$entry.description
+            DescriptionSource = [string]$entry.description_source
+            DescriptionFile = [string]$entry.description_file
+        }
+    }
+    $remote = @()
+    foreach ($entry in @($payload.remote)) {
+        $pr = $null
+        if ($entry.pr) {
+            $pr = [pscustomobject]@{
+                number = [int]$entry.pr.number
+                title = [string]$entry.pr.title
+                state = [string]$entry.pr.state
+                is_draft = [bool]$entry.pr.is_draft
+                url = [string]$entry.pr.url
+                branch_description = [string]$entry.pr.branch_description
+            }
+        }
+        $remote += [pscustomobject]@{
+            Name = [string]$entry.name
+            Commit = [string]$entry.commit
+            Short = [string]$entry.short
+            Subject = [string]$entry.subject
+            Author = [string]$entry.author
+            Date = [string]$entry.date
+            Note = [string]$entry.note
+            Description = [string]$entry.description
+            DescriptionSource = [string]$entry.description_source
+            DescriptionFile = [string]$entry.description_file
+            Pr = $pr
+        }
+    }
+    $remoteError = [string]$payload.remote_error
+    $prError = [string]$payload.pr_error
+    $result = Update-ManagerBranchCatalog -Local @($local) -Remote @($remote) -RemoteErrorText $remoteError -PrErrorText $prError -Loaded $true
+    $names = @($result.Names)
+    $localCount = @($local).Count
+    $remoteCount = @($remote).Count
+    $described = [int]$result.Described
+    $prCount = [int]$result.PrCount
     if ($names.Count -eq 0) {
         if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'No branches found (local or remote).' }
         Write-ManagerEvent 'branch list refreshed: no branches found (local or remote)'
@@ -2342,15 +2628,13 @@ function Complete-BranchRefresh {
     }
     $selection = ''
     if ($script:Ui['cmbBranch']) { $selection = ([string]$script:Ui['cmbBranch'].Text).Trim() }
-    $localCount = @($result.Local).Count
-    $remoteCount = @($result.Remote).Count
-    if ($result.RemoteError) {
+    if ($remoteError) {
         if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} local branch(es); remote branches unavailable.' -f $localCount) }
-        Write-ManagerEvent ('branch list refreshed (local only: ' + $localCount + ' local; remote failed: ' + $result.RemoteError + '); selected ' + $selection)
+        Write-ManagerEvent ('branch list refreshed (local only: ' + $localCount + ' local; remote/metadata failed: ' + $remoteError + '); selected ' + $selection)
         Set-ManagerStatus 'Branch list refreshed (local branches only; remote failed).'
     } else {
-        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} local, {1} remote branch(es) found.' -f $localCount, $remoteCount) }
-        Write-ManagerEvent ('branch list refreshed (' + $localCount + ' local, ' + $remoteCount + ' remote); selected ' + $selection)
+        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} local, {1} remote branch(es) found; {2} described.' -f $localCount, $remoteCount, $described) }
+        Write-ManagerEvent ('branch list refreshed (' + $localCount + ' local, ' + $remoteCount + ' remote, ' + $described + ' described, ' + $prCount + ' PR(s)' + $(if ($prError) { '; PR info unavailable: ' + $prError } else { '' }) + '); selected ' + $selection)
         Set-ManagerStatus 'Branch list refreshed.'
     }
 }
@@ -3148,25 +3432,25 @@ function Build-BranchesTab {
     $script:Ui['txtBranchRepoPath'] = Add-UiTextBox -Parent $Page -X 182 -Y 47 -Width 600
     $script:Ui['btnBrowseBranchRepo'] = Add-UiButton -Parent $Page -Text 'Browse...' -X 792 -Y 46 -Width 100
     $script:Ui['btnRefreshBranchCatalog'] = Add-UiButton -Parent $Page -Text 'Refresh branches' -X 902 -Y 46 -Width 150
-    $script:Ui['lblBranchCatalogInfo'] = Add-UiLabel -Parent $Page -Text 'Press "Refresh branches" to list local and remote branches.' -X 12 -Y 78 -Width 1044 -Height 32
+    $script:Ui['lblBranchCatalogInfo'] = Add-UiLabel -Parent $Page -Text 'Press "Refresh branches" to list local and remote branches and their descriptions (latest commit, note, .github/branch-description.md, GitHub PR info).' -X 12 -Y 78 -Width 1044 -Height 32
     $script:Ui['lblBranchCatalogInfo'].ForeColor = [System.Drawing.Color]::DimGray
 
-    $localGroup = Add-UiGroupBox -Parent $Page -Text 'Local branches (local only)' -X 12 -Y 114 -Width 510 -Height 188
+    $localGroup = Add-UiGroupBox -Parent $Page -Text 'Local branches (local only; description shown)' -X 12 -Y 114 -Width 510 -Height 188
     $localList = New-Object System.Windows.Forms.ListBox
     $localList.Location = New-Object System.Drawing.Point(12, 22)
     $localList.Size = New-Object System.Drawing.Size(486, 118)
     [void]$localGroup.Controls.Add($localList)
     $script:Ui['lstLocalBranches'] = $localList
-    $script:Ui['btnPushLocalBranch'] = Add-UiButton -Parent $localGroup -Text 'Push selected local branch to remote...' -X 12 -Y 148 -Width 300 -Height 28
-    $pushHint = Add-UiLabel -Parent $localGroup -Text 'Select a local branch, then upload it to the remote repository (fast-forward only; never force-pushed).' -X 320 -Y 146 -Width 180 -Height 34
-    $pushHint.ForeColor = [System.Drawing.Color]::DimGray
-    $remoteGroup = Add-UiGroupBox -Parent $Page -Text 'Remote branches (source repository)' -X 530 -Y 114 -Width 526 -Height 188
+    $script:Ui['btnPushLocalBranch'] = Add-UiButton -Parent $localGroup -Text 'Push selected local branch to remote...' -X 12 -Y 148 -Width 230 -Height 28
+    $script:Ui['btnEditLocalDescription'] = Add-UiButton -Parent $localGroup -Text 'Edit local description...' -X 248 -Y 148 -Width 220 -Height 28
+    $remoteGroup = Add-UiGroupBox -Parent $Page -Text 'Remote branches (source repository; description shown)' -X 530 -Y 114 -Width 526 -Height 188
     $remoteList = New-Object System.Windows.Forms.ListBox
     $remoteList.Location = New-Object System.Drawing.Point(12, 22)
     $remoteList.Size = New-Object System.Drawing.Size(502, 118)
     [void]$remoteGroup.Controls.Add($remoteList)
     $script:Ui['lstRemoteBranches'] = $remoteList
-    $remoteHint = Add-UiLabel -Parent $remoteGroup -Text 'Remote branches are used as bases/sources and are only written by the confirmed push / remote-merge actions (fast-forward only).' -X 12 -Y 146 -Width 502 -Height 34
+    $script:Ui['btnEditRemoteDescription'] = Add-UiButton -Parent $remoteGroup -Text 'Edit remote description...' -X 12 -Y 148 -Width 200 -Height 28
+    $remoteHint = Add-UiLabel -Parent $remoteGroup -Text 'Remote branches are used as bases/sources and are only written by the confirmed push / remote-merge actions (fast-forward only). Descriptions come from your note, the branch file, or a GitHub PR.' -X 222 -Y 146 -Width 292 -Height 34
     $remoteHint.ForeColor = [System.Drawing.Color]::DimGray
 
     $createGroup = Add-UiGroupBox -Parent $Page -Text 'Create local branch (from a base; optional auto-merge of sources into the new branch; optional push)' -X 12 -Y 314 -Width 1044 -Height 198
@@ -3217,7 +3501,10 @@ function Build-BranchesTab {
     $remoteMergeHint = Add-UiLabel -Parent $remoteMergeGroup -Text 'Confirmed first. Fetches the remote target and sources, merges (auto-merge only, fast-forward allowed) and pushes ONLY the target branch (never force). A conflict or push failure leaves the remote branch unchanged and restores (or removes) the local target. The local branch named like the target is created or fast-forwarded to match; a local target ahead of the remote is refused.' -X 470 -Y 114 -Width 556 -Height 90
     $remoteMergeHint.ForeColor = [System.Drawing.Color]::DimGray
 
-    $script:Ui['lblBranchTabStatus'] = Add-UiLabel -Parent $Page -Text 'Branches not loaded yet — press "Refresh branches".' -X 12 -Y 966 -Width 1044 -Height 34
+    $script:Ui['lblBranchDetails'] = Add-UiLabel -Parent $Page -Text 'Select a local or remote branch to see its description, commit summary and GitHub PR info.' -X 12 -Y 958 -Width 1044 -Height 68
+    $script:Ui['lblBranchDetails'].ForeColor = [System.Drawing.Color]::DimGray
+    $script:Ui['lblBranchDetails'].Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+    $script:Ui['lblBranchTabStatus'] = Add-UiLabel -Parent $Page -Text 'Branches not loaded yet — press "Refresh branches".' -X 12 -Y 1032 -Width 1044 -Height 34
     $script:Ui['lblBranchTabStatus'].ForeColor = [System.Drawing.Color]::DimGray
 }
 
@@ -3544,6 +3831,10 @@ function New-ManagerForm {
     $script:Ui['btnPushLocalBranch'].Add_Click({ Invoke-UiAction -Context 'Push local branch to remote' -Action { Start-BranchPushAction } })
     $script:Ui['cmbRemoteMergeTarget'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { Update-BranchSourceChecklists } } })
     $script:Ui['btnMergeRemoteBranches'].Add_Click({ Invoke-UiAction -Context 'Merge remote branches' -Action { Start-BranchRemoteMergeAction } })
+    $script:Ui['lstLocalBranches'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { $script:BranchDetailsWhich = 'local'; Update-BranchDetailsLabel } } })
+    $script:Ui['lstRemoteBranches'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { $script:BranchDetailsWhich = 'remote'; Update-BranchDetailsLabel } } })
+    $script:Ui['btnEditLocalDescription'].Add_Click({ Invoke-UiAction -Context 'Edit local branch description' -Action { Start-BranchEditDescriptionAction } })
+    $script:Ui['btnEditRemoteDescription'].Add_Click({ Invoke-UiAction -Context 'Edit remote branch description' -Action { Start-BranchEditDescriptionAction -Remote } })
     $script:Ui['btnBuild'].Add_Click({ Invoke-UiAction -Context 'Build' -Action { Start-BuildUiRun } })
     $script:Ui['btnDryRun'].Add_Click({ Invoke-UiAction -Context 'Dry run' -Action { Start-BuildUiRun -CheckOnly } })
     $script:Ui['btnStop'].Add_Click({ Invoke-UiAction -Context 'Stop' -Action { Start-StopActiveRun } })
@@ -3757,8 +4048,8 @@ function Update-AboutText {
         'cross-platform suite (windows/tests/validate.ps1) was extended for the five-configuration matrix, the',
         'removed fake Fast-to-Release mapping and its unused engine flag, the autocrlf-safe managed clone, the',
         'tracked guest build engine package-mode/stale-unity helper checks and the updated README; it passed',
-        '376/376 checks on Linux PowerShell 7 (v0.0013 run). The fixed self-test now defines 17 checks, including the new',
-        'configuration-matrix check.',
+        '376/376 checks on Linux PowerShell 7 (v0.0013 run). The fixed self-test now defines 18 checks (v0.0030 adds a',
+        'branch-description precedence check), including the configuration-matrix check.',
         'The real Windows-VM validation build runs separately through the Linux host pipeline; a WinForms run on a',
         'real Windows machine remains the end-to-end validation step for the manager GUI.',
         '',
@@ -3825,7 +4116,19 @@ function Invoke-ManagerSelfTest {
     $branchCatalogOk = (($branchCatalogNames -join ',') -eq '2022,Foo')
     $checks += [pscustomobject]@{ Name = 'branch name rules'; Ok = $branchNameOk; Detail = '' }
     $checks += [pscustomobject]@{ Name = 'branch hierarchy + catalog'; Ok = ($hierarchyOk -and $branchCatalogOk); Detail = ($branchCatalogNames -join ',') }
-    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 6 -and $script:Ui.ContainsKey('btnCreateLocalBranch') -and $script:Ui.ContainsKey('btnMergeBranches') -and $script:Ui.ContainsKey('txtBranchRepoPath') -and $script:Ui.ContainsKey('chkPushNewBranch') -and $script:Ui.ContainsKey('btnPushLocalBranch') -and $script:Ui.ContainsKey('cmbRemoteMergeTarget') -and $script:Ui.ContainsKey('clbRemoteMergeSources') -and $script:Ui.ContainsKey('btnMergeRemoteBranches')); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
+    $descriptionOk = (@(
+            (Select-BranchDescription -Note 'n' -PrMarker 'm' -File 'f' -PrTitle 't' -Subject 's').Source -eq 'note',
+            (Select-BranchDescription -PrMarker 'm' -File 'f' -PrTitle 't' -Subject 's').Source -eq 'pr-marker',
+            (Select-BranchDescription -File 'f' -PrTitle 't' -Subject 's').Source -eq 'file',
+            (Select-BranchDescription -PrTitle 't' -Subject 's').Source -eq 'pr-title',
+            (Select-BranchDescription -Subject 's').Source -eq 'commit',
+            (Select-BranchDescription).Source -eq '',
+            (Select-BranchDescription -Note 'n' -PrMarker 'm' -File 'f' -PrTitle 't' -Subject 's' -Local).Source -eq 'note',
+            (Select-BranchDescription -PrMarker 'm' -File 'f' -PrTitle 't' -Subject 's' -Local).Source -eq 'file',
+            (Select-BranchDescription -Subject 's' -Local).Source -eq 'commit'
+        ) -notcontains $false)
+    $checks += [pscustomobject]@{ Name = 'branch description precedence'; Ok = $descriptionOk; Detail = 'note > pr-marker > file > pr-title > commit; local: note > file > commit' }
+    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 6 -and $script:Ui.ContainsKey('btnCreateLocalBranch') -and $script:Ui.ContainsKey('btnMergeBranches') -and $script:Ui.ContainsKey('txtBranchRepoPath') -and $script:Ui.ContainsKey('chkPushNewBranch') -and $script:Ui.ContainsKey('btnPushLocalBranch') -and $script:Ui.ContainsKey('cmbRemoteMergeTarget') -and $script:Ui.ContainsKey('clbRemoteMergeSources') -and $script:Ui.ContainsKey('btnMergeRemoteBranches') -and $script:Ui.ContainsKey('btnEditLocalDescription') -and $script:Ui.ContainsKey('btnEditRemoteDescription') -and $script:Ui.ContainsKey('lblBranchDetails')); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
     $configItems = @()
     if ($script:Ui['cmbConfig']) { $configItems = @($script:Ui['cmbConfig'].Items | ForEach-Object { [string]$_ }) }
     $checks += [pscustomobject]@{ Name = 'five build configurations'; Ok = (($configItems -join ',') -eq 'Fast,Debug,Release,Bench,Retail'); Detail = ($configItems -join ',') }

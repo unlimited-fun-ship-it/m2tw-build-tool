@@ -69,6 +69,21 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     failure leaving the remote branch unchanged); all confirmations recorded
     in testing mode and no process started before a button is pressed — fake
     launcher only, no real git push/network;
+  * the v0.0030 **branch descriptions** in the Branches tab: enriched
+    ``--branch-list --json`` fields (``author``/``date``/``note``/
+    ``description``/``description_source``/``description_file``/``pr`` and
+    top-level ``pr_error``), the local table's ``Description`` column and
+    remote list items with short + description, full-detail tooltips and the
+    **Branch details** area (description + source, description file, PR
+    ``#n (STATE[, draft]) title — url`` + PR branch description, commit
+    summary with author/date/full SHA, raw note), selection-driven details,
+    ``pr_error`` handling (warning shown, descriptions kept, no PR lines), the
+    legacy payload fallback to the commit subject, and the note editor
+    (prefilled with the raw ``note``; cancel is a no-op; save/clear via
+    ``--set-branch-description NAME TEXT`` / ``--set-remote-branch-description
+    NAME TEXT`` with an empty text argument; refresh + status + details after
+    save; failure exit 2 leaves everything unchanged; no remote-write
+    confirmation for notes; no-selection guards) — offline fake launcher only;
   * the GitHub tab: repository/branch/tool-version display, the ``github.py``
     pure parsers, the credential-helper/access-check handlers, and —
     v0.0016 — a **purely in-window sign-in**: ``github_auth.py`` token
@@ -248,7 +263,8 @@ def _fake_calls(log_path: Path, build_only: bool = False) -> list:
 def _write_fake_branch_launcher(work: Path, log_path: Path, list_path: Path,
                                 create_rc_path: Path | None = None,
                                 merge_rc_path: Path | None = None,
-                                push_rc_path: Path | None = None) -> Path:
+                                push_rc_path: Path | None = None,
+                                description_rc_path: Path | None = None) -> Path:
     """Fake launcher for the branch commands (no git, no network).
 
     * ``--branch-list --json`` prints *list_path* (the current fixture payload);
@@ -272,6 +288,11 @@ def _write_fake_branch_launcher(work: Path, log_path: Path, list_path: Path,
     * ``--merge-remote TARGET --merge SRC ...`` updates the remote TARGET entry
       on success; *merge_rc_path* non-zero simulates the atomic failure
       ("NOTHING was pushed", exit 4).
+    * ``--set-branch-description NAME TEXT`` / ``--set-remote-branch-description
+      NAME TEXT`` update the local/remote entry's ``note`` and the resolved
+      ``description``/``description_source`` (empty TEXT clears; the previous
+      non-note description is restored); *description_rc_path* non-zero
+      simulates a failure (exit code from the file, no change).
 
     Every call, plus the ``M2TW_BRANCH_REPO`` / ``M2TW_REPO_URL`` env values,
     is appended to *log_path*.
@@ -287,6 +308,7 @@ LIST = @LIST@
 CREATE_RC = @CREATE_RC@
 MERGE_RC = @MERGE_RC@
 PUSH_RC = @PUSH_RC@
+DESC_RC = @DESC_RC@
 
 args = sys.argv[1:]
 with open(LOG, 'a', encoding='utf-8') as handle:
@@ -359,6 +381,12 @@ if '--create-branch' in args:
         'commit': 'dddddddddddddddddddddddddddddddddddddddd',
         'short': 'dddddddd',
         'subject': 'Created from ' + base,
+        'author': 'Branch Tests',
+        'date': '2026-12-15T00:00:00+00:00',
+        'note': '',
+        'description': 'Created from ' + base,
+        'description_source': 'commit',
+        'description_file': '',
     })
     entries.sort(key=lambda entry: entry.get('name', ''))
     payload['local'] = entries
@@ -382,10 +410,12 @@ if '--create-branch' in args:
             sys.exit(4)
         remote_entries = [entry for entry in payload.get('remote', [])
                           if entry.get('name') != name]
-        remote_entries.append({
-            'name': name,
-            'commit': 'dddddddddddddddddddddddddddddddddddddddd',
-        })
+        new_local = next(entry for entry in entries
+                         if entry.get('name') == name)
+        remote_entry = dict(new_local)
+        remote_entry['note'] = ''
+        remote_entry['pr'] = None
+        remote_entries.append(remote_entry)
         remote_entries.sort(key=lambda entry: entry.get('name', ''))
         payload['remote'] = remote_entries
         with open(LIST, 'w', encoding='utf-8') as handle:
@@ -420,11 +450,16 @@ if '--push-branch' in args:
     short = local_entry.get('short') or commit[:8]
     old = next((entry for entry in payload.get('remote', [])
                 if entry.get('name') == name), None)
-    remote_entries = [entry for entry in payload.get('remote', [])
-                      if entry.get('name') != name]
-    remote_entries.append({'name': name, 'commit': commit})
-    remote_entries.sort(key=lambda entry: entry.get('name', ''))
-    payload['remote'] = remote_entries
+    old_short = old.get('commit', '')[:8] if old is not None else ''
+    if old is not None:
+        old['commit'] = commit
+        old['short'] = short
+    else:
+        new_remote = dict(local_entry)
+        new_remote['note'] = ''
+        new_remote['pr'] = None
+        payload.setdefault('remote', []).append(new_remote)
+    payload['remote'].sort(key=lambda entry: entry.get('name', ''))
     with open(LIST, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle)
     if old is None:
@@ -432,7 +467,7 @@ if '--push-branch' in args:
               % (name, short, name))
     else:
         print("pushed local branch '%s' to remote: %s -> %s"
-              % (name, old.get('commit', '')[:8], short))
+              % (name, old_short, short))
     sys.exit(0)
 
 if '--merge-into' in args:
@@ -470,6 +505,7 @@ if '--merge-remote' in args:
         sys.exit(4)
     old_short = target_entry.get('commit', '')[:12]
     target_entry['commit'] = 'e' * 40
+    target_entry['short'] = 'eeeeeeee'
     with open(LIST, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle)
     for source in sources:
@@ -483,6 +519,64 @@ if '--merge-remote' in args:
           "changed" % target)
     sys.exit(0)
 
+if ('--set-branch-description' in args
+        or '--set-remote-branch-description' in args):
+    remote_note = '--set-remote-branch-description' in args
+    flag = ('--set-remote-branch-description' if remote_note
+            else '--set-branch-description')
+    idx = args.index(flag)
+    name = args[idx + 1]
+    text = args[idx + 2] if len(args) > idx + 2 else ''
+    rc = read_rc(DESC_RC)
+    kind = 'remote' if remote_note else 'local'
+    if rc != 0:
+        print("error: cannot %s the description for %s branch '%s' "
+              "(fake failure exit %d)"
+              % ('set' if text else 'clear', kind, name, rc),
+              file=sys.stderr)
+        sys.exit(rc)
+    with open(LIST, encoding='utf-8') as handle:
+        payload = json.load(handle)
+    entry = next((item for item in payload.get(kind, [])
+                  if item.get('name') == name), None)
+    if entry is None:
+        print("error: %s branch '%s' was not found" % (kind, name),
+              file=sys.stderr)
+        sys.exit(2)
+    pr = entry.get('pr') if isinstance(entry.get('pr'), dict) else None
+    if text:
+        if entry.get('description_source') != 'note':
+            entry['_fallback_description'] = entry.get('description', '')
+            entry['_fallback_source'] = entry.get('description_source', '')
+            entry['_fallback_file'] = entry.get('description_file', '')
+        entry['note'] = text
+        entry['description'] = text
+        entry['description_source'] = 'note'
+        entry['description_file'] = ''
+    else:
+        entry['note'] = ''
+        if entry.get('_fallback_source'):
+            entry['description'] = entry.pop('_fallback_description', '')
+            entry['description_source'] = entry.pop('_fallback_source', '')
+            entry['description_file'] = entry.pop('_fallback_file', '')
+        elif remote_note and pr and pr.get('branch_description'):
+            entry['description'] = pr['branch_description']
+            entry['description_source'] = 'pr-marker'
+            entry['description_file'] = ''
+        elif remote_note and pr and pr.get('title'):
+            entry['description'] = pr['title']
+            entry['description_source'] = 'pr-title'
+            entry['description_file'] = ''
+        else:
+            entry['description'] = entry.get('subject') or ''
+            entry['description_source'] = 'commit'
+            entry['description_file'] = ''
+    with open(LIST, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    print("description %s for %s branch '%s'"
+          % ('set' if text else 'cleared', kind, name))
+    sys.exit(0)
+
 print('unexpected arguments: ' + ' '.join(args), file=sys.stderr)
 sys.exit(2)
 """
@@ -490,7 +584,8 @@ sys.exit(2)
             .replace('@LIST@', repr(str(list_path)))
             .replace('@CREATE_RC@', repr(str(create_rc_path or '')))
             .replace('@MERGE_RC@', repr(str(merge_rc_path or '')))
-            .replace('@PUSH_RC@', repr(str(push_rc_path or ''))))
+            .replace('@PUSH_RC@', repr(str(push_rc_path or '')))
+            .replace('@DESC_RC@', repr(str(description_rc_path or ''))))
     return _make_script(script, body)
 
 
@@ -688,8 +783,8 @@ def _sync_run_task(func, on_done) -> None:
 @_check('package imports and version')
 def test_imports():
     _expect(__version__, 'package version is empty')
-    _expect(__version__ == '1.6',
-            'GUI program version should be 1.6 (v0.0029): %r' % __version__)
+    _expect(__version__ == '1.7',
+            'GUI program version should be 1.7 (v0.0030): %r' % __version__)
     _expect('M2TW_BRANCH_REPO' in config.MANAGED_KEYS,
             'M2TW_BRANCH_REPO is not a managed setting (v0.0027)')
     _expect(config.DEFAULTS.get('M2TW_BRANCH_REPO') == '',
@@ -3447,7 +3542,7 @@ def test_branches_tab_refresh():
                     'M2TW_BRANCH_REPO is not in the managed block keys')
             headers = [tab.local_table.horizontalHeaderItem(index).text()
                        for index in range(tab.local_table.columnCount())]
-            _expect(headers == ['Name', 'Commit', 'Subject'],
+            _expect(headers == ['Name', 'Commit', 'Description'],
                     'local branch table headers mismatch: %r' % headers)
 
             # Editable M2TW_BRANCH_REPO: managed-block round-trip + launch_env.
@@ -3491,18 +3586,27 @@ def test_branches_tab_refresh():
 
             rows = [[tab.local_table.item(row, col).text() for col in range(3)]
                     for row in range(tab.local_table.rowCount())]
-            _expect(rows == [['2022', '11111111', 'Local 2022 tip'],
-                             ['feature/local', '22222222', 'Local feature work']],
-                    'local branches table mismatch: %r' % rows)
-            _expect(tab.local_table.item(0, 1).toolTip() == '1' * 40,
+            _expect(rows == [['2022', '11111111', 'Release branch note'],
+                             ['feature/local', '22222222',
+                              'Feature description from file']],
+                    'local branches table mismatch (Description column): %r'
+                    % rows)
+            commit_tip = tab.local_table.item(0, 1).toolTip()
+            _expect('1' * 40 in commit_tip,
                     'commit cell tooltip should carry the full SHA: %r'
-                    % tab.local_table.item(0, 1).toolTip())
+                    % commit_tip)
+            _expect('Description: Release branch note' in commit_tip
+                    and 'Local Author' in commit_tip,
+                    'local cell tooltip should carry description + summary: %r'
+                    % commit_tip)
             _expect(tab.local_empty_label.isHidden(),
                     'empty-local hint should be hidden when local branches exist')
             remote_texts = [tab.remote_list.item(index).text()
                             for index in range(tab.remote_list.count())]
-            _expect(remote_texts == ['2022  (aaaaaaaa)', 'beta  (bbbbbbbb)',
-                                     'feature/local  (cccccccc)'],
+            _expect(remote_texts == [
+                '2022  (aaaaaaaa)  PR body description for 2022',
+                'beta  (bbbbbbbb)  Beta feature title',
+                'feature/local  (cccccccc)  Remote feature description'],
                     'remote branch list mismatch: %r' % remote_texts)
 
             # Base combo: local + remote (origin/NAME forces the remote side).
@@ -4704,7 +4808,8 @@ def test_branches_tab_remote_push():
                 % tab.selected_local_branch())
         remote_texts = [tab.remote_list.item(index).text()
                         for index in range(tab.remote_list.count())]
-        _expect('2022  (11111111)' in remote_texts,
+        _expect('2022  (11111111)  PR body description for 2022'
+                in remote_texts,
                 'remote list should show the pushed local tip: %r'
                 % remote_texts)
         _expect(not win._dirty,
@@ -4928,7 +5033,8 @@ def test_branches_tab_merge_remote():
                 % tab._selected_remote_sources())
         remote_texts = [tab.remote_list.item(index).text()
                         for index in range(tab.remote_list.count())]
-        _expect('2022  (eeeeeeee)' in remote_texts,
+        _expect('2022  (eeeeeeee)  PR body description for 2022'
+                in remote_texts,
                 'remote list should show the updated remote tip: %r'
                 % remote_texts)
         _expect(tab.local_table.rowCount() == 2,
@@ -4992,6 +5098,627 @@ def test_branches_tab_merge_remote():
                 'failed remote merge changed the target selection')
         _expect(tab._selected_remote_sources() == ['feature/local'],
                 'failed remote merge changed the source ticks')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: descriptions, details, PR info and pr_error (v0.0030)')
+def test_branches_tab_descriptions():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-descriptions')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    fake = _write_fake_branch_launcher(work, log_path, list_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.self_check() == [],
+                'self_check problems: %r' % (win.self_check(),))
+        # Inert: descriptions are loaded only on refresh; construction and
+        # displaying them start no process.
+        _expect(win._calls == [] and win._streams == [],
+                'Branches tab construction started a process')
+        _expect(not log_path.exists(),
+                'the fake launcher ran before any button was pressed')
+        _expect('Select a local or remote branch'
+                in tab.details_label.text(),
+                'details placeholder missing: %r' % tab.details_label.text())
+
+        def select_local(name: str) -> None:
+            for row in range(tab.local_table.rowCount()):
+                if tab.local_table.item(row, 0).text() == name:
+                    tab.local_table.selectRow(row)
+                    return
+            raise AssertionError('local branch %r not in table' % name)
+
+        def select_remote(name: str) -> None:
+            for row in range(tab.remote_list.count()):
+                item = tab.remote_list.item(row)
+                if item.data(Qt.UserRole) == name:
+                    tab.remote_list.setCurrentRow(row)
+                    return
+            raise AssertionError('remote branch %r not in list' % name)
+
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+
+        # Local table third column = primary description (header renamed).
+        headers = [tab.local_table.horizontalHeaderItem(index).text()
+                   for index in range(tab.local_table.columnCount())]
+        _expect(headers == ['Name', 'Commit', 'Description'],
+                'local branch table headers mismatch: %r' % headers)
+        rows = [[tab.local_table.item(row, col).text() for col in range(3)]
+                for row in range(tab.local_table.rowCount())]
+        _expect(rows == [['2022', '11111111', 'Release branch note'],
+                         ['feature/local', '22222222',
+                          'Feature description from file']],
+                'local descriptions not shown in the table: %r' % rows)
+
+        # Local details/tooltips: description + source + commit summary.
+        details = tab.details_label.text()
+        _expect('Local branch: 2022' in details,
+                'local details missing branch: %r' % details)
+        _expect('Description: Release branch note  [source: note (manual)]'
+                in details, 'local note description/source missing: %r' % details)
+        _expect('Commit: 11111111 — Local 2022 tip' in details,
+                'local commit summary missing: %r' % details)
+        _expect('Commit SHA: ' + '1' * 40 in details,
+                'local full commit SHA missing from details: %r' % details)
+        _expect('Author: Local Author' in details
+                and 'Date: 2026-12-14T10:00:00+00:00' in details,
+                'local author/date missing from details: %r' % details)
+        _expect('Note: Release branch note' in details,
+                'raw local note missing from details: %r' % details)
+        _expect('PR:' not in details,
+                'local branch details must not show PR info: %r' % details)
+        tip = tab.local_table.item(0, 2).toolTip()
+        _expect('Description: Release branch note' in tip
+                and 'source: note (manual)' in tip
+                and 'Local Author' in tip and '1' * 40 in tip,
+                'local cell tooltip lacks full details: %r' % tip)
+
+        # Selecting another local branch updates the details area.
+        select_local('feature/local')
+        details = tab.details_label.text()
+        _expect('Local branch: feature/local' in details,
+                'details did not follow the local selection: %r' % details)
+        _expect('Description: Feature description from file  [source: '
+                '.github/branch-description.md]' in details,
+                'file description/source missing: %r' % details)
+        _expect('Description file: .github/branch-description.md' in details,
+                'description file missing from details: %r' % details)
+        _expect('Author: Feature Author' in details
+                and 'Local feature work' in details,
+                'feature commit summary missing: %r' % details)
+        _expect('Note:' not in details,
+                'empty note should not be shown as a Note line: %r' % details)
+        _expect('PR:' not in details,
+                'local branch details must not show PR info')
+        _expect(tab.edit_local_button.isEnabled(),
+                'Edit local description should be enabled for a selected local '
+                'branch')
+
+        # Remote list items include short + description.
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect(remote_texts == [
+            '2022  (aaaaaaaa)  PR body description for 2022',
+            'beta  (bbbbbbbb)  Beta feature title',
+            'feature/local  (cccccccc)  Remote feature description'],
+                'remote branch list mismatch: %r' % remote_texts)
+
+        # Remote 2022: PR-marker description + PR details in the tooltip.
+        item = tab.remote_list.item(0)
+        remote_tip = item.toolTip()
+        _expect('Remote branch: 2022' in remote_tip,
+                'remote tooltip missing branch: %r' % remote_tip)
+        _expect('Description: PR body description for 2022  [source: GitHub PR '
+                'body Branch-Description]' in remote_tip,
+                'remote description/source missing: %r' % remote_tip)
+        _expect('PR: #101 (OPEN) Prepare 2022 release — '
+                'https://github.com/<owner>/<game-repo>/pull/101'
+                in remote_tip, 'PR details missing from the remote tooltip: %r'
+                % remote_tip)
+        _expect('PR branch description: PR body description for 2022'
+                in remote_tip,
+                'PR branch description missing from the remote tooltip: %r'
+                % remote_tip)
+        _expect('Commit: aaaaaaaa — Remote 2022 tip' in remote_tip
+                and 'Author: Remote Author' in remote_tip
+                and 'Date: 2026-12-14T11:00:00+00:00' in remote_tip,
+                'remote commit summary missing from the tooltip: %r'
+                % remote_tip)
+        _expect('Remote branch: 2022' not in tab.details_label.text(),
+                'remote details should not appear before selecting a remote row')
+
+        # Selecting a remote row shows its details area and enables the edit
+        # button; local selection is unaffected.
+        select_remote('2022')
+        _expect(tab.selected_remote_branch() == '2022',
+                'selected remote branch mismatch: %r'
+                % tab.selected_remote_branch())
+        _expect(tab.edit_remote_button.isEnabled(),
+                'Edit remote description should be enabled for a selected '
+                'remote branch')
+        details = tab.details_label.text()
+        _expect('Remote branch: 2022' in details
+                and 'PR: #101 (OPEN) Prepare 2022 release — '
+                'https://github.com/<owner>/<game-repo>/pull/101' in details
+                and 'PR branch description: PR body description for 2022'
+                in details,
+                'remote details area mismatch: %r' % details)
+        _expect('Description: PR body description for 2022  [source: GitHub PR '
+                'body Branch-Description]' in details,
+                'remote details description/source mismatch: %r' % details)
+
+        # Remote beta: PR-title description/source; PR state MERGED; no
+        # branch-description marker line.
+        select_remote('beta')
+        details = tab.details_label.text()
+        _expect('Remote branch: beta' in details,
+                'details did not follow the remote selection: %r' % details)
+        _expect('Description: Beta feature title  [source: GitHub PR title]'
+                in details, 'PR-title description/source missing: %r' % details)
+        _expect('PR: #102 (MERGED) Beta feature title — '
+                'https://github.com/<owner>/<game-repo>/pull/102' in details,
+                'merged PR details missing: %r' % details)
+        _expect('PR branch description:' not in details,
+                'empty PR branch_description must not be shown: %r' % details)
+
+        # Remote feature/local: file description, no PR.
+        select_remote('feature/local')
+        details = tab.details_label.text()
+        _expect('Description: Remote feature description  [source: '
+                '.github/branch-description.md]' in details,
+                'remote file description/source missing: %r' % details)
+        _expect('Description file: .github/branch-description.md' in details,
+                'remote description file missing: %r' % details)
+        _expect('PR:' not in details,
+                'branch without PR must not show PR details: %r' % details)
+
+        # Selecting a local branch switches the details back to local.
+        select_local('2022')
+        _expect('Local branch: 2022' in tab.details_label.text()
+                and 'PR:' not in tab.details_label.text(),
+                'local selection did not switch the details back: %r'
+                % tab.details_label.text())
+        # Notes/descriptions never block the other actions.
+        _expect(tab.create_button.isEnabled()
+                and tab.push_button.isEnabled()
+                and tab.remote_merge_button.isEnabled()
+                and tab.merge_button.isEnabled(),
+                'descriptions/PR info must not block the branch actions')
+
+        # pr_error: descriptions remain, PR info is reported as unavailable.
+        shutil.copyfile(_fixture('branch_list_pr_error.json'), list_path)
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'preparing' not in tab.status_label.text().lower()
+            and 'PR info unavailable' in tab.remote_status.text(),
+            60.0, app), 'pr_error refresh did not complete: %r'
+            % tab.remote_status.text())
+        _expect('gh CLI is not available or not authenticated'
+                in tab.remote_status.text(),
+                'pr_error text missing from the remote status: %r'
+                % tab.remote_status.text())
+        _expect('[gui] PR info unavailable: gh CLI is not available'
+                in tab.log.toPlainText(),
+                'pr_error not written to the log')
+        _expect(tab.local_table.rowCount() == 2
+                and tab.local_table.item(0, 2).text() == 'Release branch note',
+                'local descriptions should survive a pr_error')
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect(remote_texts == [
+            '2022  (aaaaaaaa)  Remote 2022 tip',
+            'beta  (bbbbbbbb)  Beta tip',
+            'feature/local  (cccccccc)  Remote feature description'],
+                'remote descriptions with pr_error mismatch: %r' % remote_texts)
+        select_remote('2022')
+        details = tab.details_label.text()
+        _expect('Description: Remote 2022 tip  [source: commit subject]'
+                in details and 'PR:' not in details,
+                'pr_error details should fall back to the commit subject: %r'
+                % details)
+        _expect('2 local' in tab.status_label.text()
+                and '3 remote' in tab.status_label.text(),
+                'branch summary changed by pr_error: %r'
+                % tab.status_label.text())
+
+        # Legacy v0.0029 payload (no description/PR fields): falls back to the
+        # commit subject, so the tab keeps working with an older launcher.
+        legacy = {
+            'repo_url': 'https://github.com/<owner>/<game-repo>.git',
+            'branch_repo': '/tmp/m2tw-clones/branch-repo',
+            'branch_repo_exists': True,
+            'local': [{'name': '2022', 'commit': '1' * 40,
+                       'short': '11111111', 'subject': 'Legacy local subject'}],
+            'remote': [{'name': 'beta', 'commit': 'b' * 40,
+                        'short': 'bbbbbbbb', 'subject': 'Legacy remote subject'}],
+            'remote_error': '',
+        }
+        list_path.write_text(json.dumps(legacy), encoding='utf-8')
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 1,
+            60.0, app), 'legacy payload refresh did not complete')
+        _expect(tab.local_table.item(0, 2).text() == 'Legacy local subject',
+                'legacy payload should fall back to the commit subject: %r'
+                % tab.local_table.item(0, 2).text())
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect(remote_texts == ['beta  (bbbbbbbb)  Legacy remote subject'],
+                'legacy remote description fallback mismatch: %r' % remote_texts)
+        details = tab.details_label.text()
+        _expect('Description: Legacy local subject  [source: commit subject]'
+                in details,
+                'legacy details should show the commit fallback: %r' % details)
+        _expect(not tab._pr_error,
+                'legacy payload should have no pr_error: %r' % tab._pr_error)
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: edit local/remote descriptions (prefill, save, clear, cancel, failure)')
+def test_branches_tab_edit_descriptions():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-edit-descriptions')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    description_rc_path = work / 'description-rc'
+    fake = _write_fake_branch_launcher(
+        work, log_path, list_path, description_rc_path=description_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.self_check() == [],
+                'self_check problems: %r' % (win.self_check(),))
+        _expect(win._calls == [] and win._streams == [],
+                'Branches tab construction started a process')
+        _expect(not log_path.exists(),
+                'the fake launcher ran before any button was pressed')
+        _expect(not tab.edit_local_button.isEnabled()
+                and not tab.edit_remote_button.isEnabled(),
+                'edit buttons should be disabled before a refresh/selection')
+
+        def select_local(name: str) -> None:
+            for row in range(tab.local_table.rowCount()):
+                if tab.local_table.item(row, 0).text() == name:
+                    tab.local_table.selectRow(row)
+                    return
+            raise AssertionError('local branch %r not in table' % name)
+
+        def select_remote(name: str) -> None:
+            for row in range(tab.remote_list.count()):
+                item = tab.remote_list.item(row)
+                if item.data(Qt.UserRole) == name:
+                    tab.remote_list.setCurrentRow(row)
+                    return
+            raise AssertionError('remote branch %r not in list' % name)
+
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+        _expect(tab.edit_local_button.isEnabled(),
+                'Edit local description should be enabled with a selected local '
+                'branch')
+        _expect(not tab.edit_remote_button.isEnabled(),
+                'Edit remote description should be disabled with no selected '
+                'remote branch')
+
+        # --- local edit: prefill with the raw note; cancel changes nothing ---
+        select_local('2022')
+        calls_before = len(_fake_calls(log_path))
+        tab.edit_local_description()
+        dialog = tab.last_description_dialog
+        _expect(dialog is not None, 'edit local description opened no dialog')
+        _expect(dialog.windowTitle() == 'Edit local description',
+                'local dialog title mismatch: %r' % dialog.windowTitle())
+        _expect(dialog.kind == 'local' and dialog.name == '2022',
+                'local dialog target mismatch: %r %r'
+                % (dialog.kind, dialog.name))
+        _expect(dialog.text_edit.toPlainText() == 'Release branch note',
+                'local dialog should be prefilled with the raw note: %r'
+                % dialog.text_edit.toPlainText())
+        _expect(dialog.initial_text == 'Release branch note',
+                'local dialog initial_text mismatch: %r' % dialog.initial_text)
+        _expect('--set-branch-description' in dialog.intro_label.text()
+                and 'local-only write' in dialog.intro_label.text()
+                and 'nothing is pushed' in dialog.intro_label.text(),
+                'local dialog intro mismatch: %r' % dialog.intro_label.text())
+        _expect(win.last_testing_dialog('confirm') is None,
+                'a local note edit must not ask for remote-write confirmation')
+        _expect(len(_fake_calls(log_path)) == calls_before
+                and win._calls == [] and win._streams == [],
+                'opening the local description dialog started a process')
+        dialog.reject()
+        _expect(len(_fake_calls(log_path)) == calls_before
+                and win._calls == [] and win._streams == [],
+                'cancelling the local description dialog started a process')
+        _expect(not tab.is_running(), 'cancel left the tab busy')
+        _expect('cancelled — nothing was changed' in tab.log.toPlainText(),
+                'cancel should be logged as a no-op')
+        _expect(tab.local_table.item(0, 2).text() == 'Release branch note',
+                'cancel changed the local description: %r'
+                % tab.local_table.item(0, 2).text())
+        _expect(tab.edit_local_button.isEnabled(),
+                'cancel should leave the edit button enabled')
+
+        # --- local edit: save a new note, then refresh shows it ------------
+        tab.edit_local_description()
+        dialog = tab.last_description_dialog
+        dialog.text_edit.setPlainText('Updated local note')
+        _expect(dialog.text() == 'Updated local note',
+                'dialog.text() mismatch: %r' % dialog.text())
+        dialog.accept()
+        _expect(tab.is_running(), 'saving a local note did not mark the tab busy')
+        _expect(not tab.edit_local_button.isEnabled()
+                and not tab.edit_remote_button.isEnabled()
+                and not tab.push_button.isEnabled()
+                and not tab.create_button.isEnabled()
+                and not tab.refresh_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.remote_merge_button.isEnabled(),
+                'all branch action/edit buttons must be disabled while saving a '
+                'note')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and tab.local_table.item(0, 2).text() == 'Updated local note',
+            60.0, app), 'local note save + refresh did not complete: %r'
+            % tab.local_table.item(0, 2).text())
+        calls = _fake_calls(log_path)
+        _expect('CALL: --set-branch-description 2022 Updated local note' in calls,
+                'local description argv mismatch: %r' % calls)
+        set_index = calls.index(
+            'CALL: --set-branch-description 2022 Updated local note')
+        _expect('CALL: --branch-list --json' in calls[set_index + 1:],
+                'saving a local note did not refresh the branch list: %r'
+                % calls)
+        log_text = tab.log.toPlainText()
+        _expect("description set for local branch '2022'" in log_text,
+                'launcher set-description output missing from the log')
+        _expect('[gui] local branch description:' in log_text,
+                'local description command not logged')
+        _expect('Description set for local branch 2022.'
+                in tab.status_label.text(),
+                'local note save status missing: %r' % tab.status_label.text())
+        _expect(win.last_testing_dialog('confirm') is None,
+                'saving a local note must not ask for remote-write confirmation')
+        details = tab.details_label.text()
+        _expect('Description: Updated local note  [source: note (manual)]'
+                in details and 'Note: Updated local note' in details,
+                'details did not update after saving the note: %r' % details)
+        _expect(tab.selected_local_branch() == '2022',
+                'selected local branch lost after saving a note: %r'
+                % tab.selected_local_branch())
+        _expect(tab.edit_local_button.isEnabled(),
+                'edit button should be re-enabled after saving a note')
+        _expect(not win._dirty,
+                'note save + refresh should have saved the settings')
+
+        # --- local edit: empty (whitespace) clears the note ----------------
+        tab.edit_local_description()
+        dialog = tab.last_description_dialog
+        _expect(dialog.text_edit.toPlainText() == 'Updated local note',
+                'reopened dialog should be prefilled with the saved note: %r'
+                % dialog.text_edit.toPlainText())
+        dialog.text_edit.setPlainText('   ')
+        _expect(dialog.text() == '',
+                'whitespace-only text should mean clear: %r' % dialog.text())
+        dialog.accept()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and tab.local_table.item(0, 2).text() == 'Local 2022 tip',
+            60.0, app), 'local note clear + refresh did not complete: %r'
+            % tab.local_table.item(0, 2).text())
+        local_calls = [call for call in _fake_calls(log_path)
+                       if call.startswith('CALL: --set-branch-description 2022')]
+        _expect(len(local_calls) == 2,
+                'expected two local set-description calls: %r' % local_calls)
+        _expect(local_calls[-1].rstrip()
+                == 'CALL: --set-branch-description 2022',
+                'clear argv should pass an empty text argument: %r'
+                % local_calls[-1])
+        _expect("description cleared for local branch '2022'"
+                in tab.log.toPlainText(),
+                'launcher clear output missing from the log')
+        _expect('Description cleared for local branch 2022.'
+                in tab.status_label.text(),
+                'local note clear status missing: %r' % tab.status_label.text())
+        details = tab.details_label.text()
+        _expect('Description: Local 2022 tip  [source: commit subject]'
+                in details and 'Note:' not in details,
+                'details after clearing the note should fall back to the '
+                'commit subject: %r' % details)
+
+        # --- remote edit: prefill with the raw remote note; no confirmation --
+        select_remote('2022')
+        _expect(tab.selected_remote_branch() == '2022',
+                'remote selection mismatch: %r' % tab.selected_remote_branch())
+        _expect(tab.edit_remote_button.isEnabled(),
+                'Edit remote description should be enabled with a selected '
+                'remote branch')
+        tab.edit_remote_description()
+        dialog = tab.last_description_dialog
+        _expect(dialog is not None, 'edit remote description opened no dialog')
+        _expect(dialog.windowTitle() == 'Edit remote description',
+                'remote dialog title mismatch: %r' % dialog.windowTitle())
+        _expect(dialog.kind == 'remote' and dialog.name == '2022',
+                'remote dialog target mismatch: %r %r'
+                % (dialog.kind, dialog.name))
+        _expect(dialog.text_edit.toPlainText() == '',
+                'remote 2022 has no note, so the dialog should start empty: %r'
+                % dialog.text_edit.toPlainText())
+        _expect('--set-remote-branch-description' in dialog.intro_label.text()
+                and 'never writes to the remote' in dialog.intro_label.text(),
+                'remote dialog intro mismatch: %r' % dialog.intro_label.text())
+        _expect(win.last_testing_dialog('confirm') is None,
+                'a remote note edit must not ask for remote-write confirmation')
+        dialog.text_edit.setPlainText('Remote note for 2022')
+        dialog.accept()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and '2022  (aaaaaaaa)  Remote note for 2022' in [
+                tab.remote_list.item(index).text()
+                for index in range(tab.remote_list.count())],
+            60.0, app), 'remote note save + refresh did not complete: %r'
+            % [tab.remote_list.item(index).text()
+               for index in range(tab.remote_list.count())])
+        local_calls = [call for call in _fake_calls(log_path)
+                       if call == ('CALL: --set-remote-branch-description 2022 '
+                                   'Remote note for 2022')]
+        _expect(local_calls, 'remote description argv mismatch: %r'
+                % _fake_calls(log_path))
+        _expect("description set for remote branch '2022'"
+                in tab.log.toPlainText(),
+                'launcher remote set output missing from the log')
+        _expect('Description set for remote branch 2022.'
+                in tab.status_label.text(),
+                'remote note save status missing: %r' % tab.status_label.text())
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect('2022  (aaaaaaaa)  Remote note for 2022' in remote_texts,
+                'remote list did not show the saved note: %r' % remote_texts)
+        _expect(tab.selected_remote_branch() == '2022',
+                'selected remote branch lost after saving a note: %r'
+                % tab.selected_remote_branch())
+        details = tab.details_label.text()
+        _expect('Remote branch: 2022' in details
+                and 'Description: Remote note for 2022  [source: note (manual)]'
+                in details and 'Note: Remote note for 2022' in details
+                and 'PR: #101 (OPEN) Prepare 2022 release' in details,
+                'remote details after saving the note mismatch: %r' % details)
+        _expect(win.last_testing_dialog('confirm') is None,
+                'saving a remote note must not ask for remote-write '
+                'confirmation')
+
+        # --- remote edit: clear the note -> PR-marker description returns ----
+        tab.edit_remote_description()
+        dialog = tab.last_description_dialog
+        _expect(dialog.text_edit.toPlainText() == 'Remote note for 2022',
+                'reopened remote dialog should be prefilled with the note: %r'
+                % dialog.text_edit.toPlainText())
+        dialog.text_edit.setPlainText('')
+        dialog.accept()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and '2022  (aaaaaaaa)  PR body description for 2022' in [
+                tab.remote_list.item(index).text()
+                for index in range(tab.remote_list.count())],
+            60.0, app), 'remote note clear + refresh did not complete: %r'
+            % [tab.remote_list.item(index).text()
+               for index in range(tab.remote_list.count())])
+        remote_calls = [call for call in _fake_calls(log_path)
+                        if call.startswith(
+                            'CALL: --set-remote-branch-description 2022')]
+        _expect(len(remote_calls) == 2,
+                'expected two remote set-description calls: %r' % remote_calls)
+        _expect(remote_calls[-1].rstrip()
+                == 'CALL: --set-remote-branch-description 2022',
+                'remote clear argv should pass an empty text argument: %r'
+                % remote_calls[-1])
+        _expect("description cleared for remote branch '2022'"
+                in tab.log.toPlainText(),
+                'launcher remote clear output missing from the log')
+        _expect('Description cleared for remote branch 2022.'
+                in tab.status_label.text(),
+                'remote note clear status missing: %r' % tab.status_label.text())
+        details = tab.details_label.text()
+        _expect('Description: PR body description for 2022  [source: GitHub PR '
+                'body Branch-Description]' in details
+                and 'PR: #101 (OPEN) Prepare 2022 release' in details
+                and 'Note:' not in details,
+                'remote details after clearing should fall back to the PR '
+                'marker: %r' % details)
+
+        # --- failure: exit 2 leaves the description and views unchanged ----
+        description_rc_path.write_text('2', encoding='utf-8')
+        select_local('feature/local')
+        select_local('2022')
+        _expect(tab._details_kind == 'local'
+                and 'Local branch: 2022' in tab.details_label.text(),
+                'selecting the local row should show local details again: %r'
+                % tab.details_label.text())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        tab.edit_local_description()
+        dialog = tab.last_description_dialog
+        dialog.text_edit.setPlainText('Should not save')
+        dialog.accept()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'description update failed' in tab.status_label.text().lower(),
+            60.0, app), 'description failure status missing: %r'
+            % tab.status_label.text())
+        _expect('CALL: --set-branch-description 2022 Should not save'
+                in _fake_calls(log_path),
+                'failed description argv mismatch: %r' % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('description update failed (exit 2)' in status.lower()
+                and 'not changed' in status.lower(),
+                'description failure status mismatch: %r' % status)
+        _expect('#a04000' in tab.status_label.styleSheet(),
+                'description failure status should be an error')
+        _expect('cannot set the description for local branch' in
+                tab.log.toPlainText(),
+                'launcher description failure output missing from the log')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a failed description update must not refresh')
+        _expect(tab.local_table.item(0, 2).text() == 'Local 2022 tip',
+                'failed description update changed the local description: %r'
+                % tab.local_table.item(0, 2).text())
+        _expect('Description: Local 2022 tip' in tab.details_label.text(),
+                'failed description update changed the details: %r'
+                % tab.details_label.text())
+        description_rc_path.write_text('0', encoding='utf-8')
+
+        # --- no-selection guards (nothing is started) -----------------------
+        tab.local_table.clearSelection()
+        tab.local_table.selectionModel().clearCurrentIndex()
+        tab.remote_list.clearSelection()
+        tab.remote_list.selectionModel().clearCurrentIndex()
+        _expect(tab.selected_local_branch() == ''
+                and tab.selected_remote_branch() == '',
+                'selections were not cleared')
+        _expect(not tab.edit_local_button.isEnabled()
+                and not tab.edit_remote_button.isEnabled(),
+                'edit buttons should be disabled without a selection')
+        calls_before = len(_fake_calls(log_path))
+        tab.edit_local_description()
+        _expect(len(_fake_calls(log_path)) == calls_before
+                and tab.last_description_dialog is not None,
+                'edit local without a selection started the launcher')
+        _expect('select a local branch' in tab.status_label.text().lower(),
+                'no-local-selection error missing: %r'
+                % tab.status_label.text())
+        tab.edit_remote_description()
+        _expect(len(_fake_calls(log_path)) == calls_before
+                and win._calls == [] and win._streams == [],
+                'edit remote without a selection started the launcher')
+        _expect('select a remote branch' in tab.status_label.text().lower(),
+                'no-remote-selection error missing: %r'
+                % tab.status_label.text())
     finally:
         win.close()
         win.deleteLater()

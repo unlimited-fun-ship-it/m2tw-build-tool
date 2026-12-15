@@ -1,0 +1,74 @@
+{
+  "repo_url": "https://github.com/<owner>/<game-repo>.git",
+  "branch_repo": "/tmp/m2tw-clones/branch-repo",
+  "branch_repo_exists": true,
+  "local": [
+    {
+      "name": "2022",
+      "commit": "1111111111111111111111111111111111111111",
+      "short": "11111111",
+      "subject": "Local 2022 tip",
+      "author": "Local Author",
+      "date": "2026-12-14T10:00:00+00:00",
+      "note": "Release branch note",
+      "description": "Release branch note",
+      "description_source": "note",
+      "description_file": ""
+    },
+    {
+      "name": "feature/local",
+      "commit": "2222222222222222222222222222222222222222",
+      "short": "22222222",
+      "subject": "Local feature work",
+      "author": "Feature Author",
+      "date": "2026-12-13T09:00:00+00:00",
+      "note": "",
+      "description": "Feature description from file",
+      "description_source": "file",
+      "description_file": ".github/branch-description.md"
+    }
+  ],
+  "remote": [
+    {
+      "name": "2022",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "short": "aaaaaaaa",
+      "subject": "Remote 2022 tip",
+      "author": "Remote Author",
+      "date": "2026-12-14T11:00:00+00:00",
+      "note": "",
+      "description": "Remote 2022 tip",
+      "description_source": "commit",
+      "description_file": "",
+      "pr": null
+    },
+    {
+      "name": "beta",
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "short": "bbbbbbbb",
+      "subject": "Beta tip",
+      "author": "Beta Author",
+      "date": "2026-12-13T12:00:00+00:00",
+      "note": "",
+      "description": "Beta tip",
+      "description_source": "commit",
+      "description_file": "",
+      "pr": null
+    },
+    {
+      "name": "feature/local",
+      "commit": "cccccccccccccccccccccccccccccccccccccccc",
+      "short": "cccccccc",
+      "subject": "Remote feature tip",
+      "author": "Feature Author",
+      "date": "2026-12-13T13:00:00+00:00",
+      "note": "",
+      "description": "Remote feature description",
+      "description_source": "file",
+      "description_file": ".github/branch-description.md",
+      "pr": null
+    }
+  ],
+  "remote_error": "",
+  "pr_error": "gh CLI is not available or not authenticated (smoke fixture)"
+}

@@ -822,6 +822,92 @@ drift without changing anything.
     `windows/tests/validate.ps1`, `windows/tests/branch-tests.ps1`, `windows/README.md`,
     `VERSION` (`v0.0029`), and the root docs `README.md`, `START-HERE.md`, `TLDR.md`,
     `VERSIONING.md`.
+- `v0.0030` (2026-12-15): branch descriptions — automatic summaries, editable local notes,
+  optional description file, GitHub PR info.
+  - User request answered: "Can we get descriptions of the branches? is that feasible?"
+    v0.0030 adds an **optional**, best-effort description for every local and remote
+    branch. Descriptions never block branch actions; missing metadata, missing `gh` or a
+    failed PR lookup only warn. The tool **never publishes** descriptions to the remote:
+    notes are local git config, and the description file / PR-body marker are read-only
+    for the tool (users or an AI commit/edit them with normal git/GitHub).
+  - **Model (both platforms):** an automatic **commit summary** (latest commit subject,
+    author, date; always exposed separately and never hidden by a description), an
+    editable **local note**, an optional **description file** `.github/branch-description.md`
+    at the branch tip (plain text/Markdown, trimmed, max 4000 characters, never required;
+    read via `git show`; works with any remote), **GitHub PR info** for remote branches
+    (number, title, state `OPEN`/`CLOSED`/`MERGED`, draft flag, URL; OPEN wins when several
+    PRs share a head branch, else the most recently updated; no PR lookup for local
+    branches), and a **PR-body marker** `Branch-Description: <text>` (case-insensitive key;
+    HTML-comment form accepted; first non-empty match; edited on GitHub, not by the tool).
+    Precedence: local note -> description file -> commit subject (`note`, `file`,
+    `commit`); remote note -> PR marker -> description file -> PR title -> commit subject
+    (`note`, `pr-marker`, `file`, `pr-title`, `commit`; `''` when none). `description_file`
+    is `.github/branch-description.md` when that description file was found at the branch
+    tip — even when a higher-precedence note/PR marker/PR title wins — else empty.
+  - **Editable notes (local-only; nothing is pushed):** `branch.<name>.description` for a
+    local branch (git-native; `git branch --edit-description` compatible) and
+    `m2tw-remote.<name>.description` for a remote branch in the branch repository's git
+    config; an empty note clears it. Linux launcher: `--set-branch-description NAME TEXT`
+    and `--set-remote-branch-description NAME TEXT` (standalone; empty TEXT clears; remote
+    note accepts/strips an `origin/` prefix; no remote lookup; branch-repo lock busy ->
+    exit `75`; invalid name or missing local branch -> exit `2`), printing `description
+    set/cleared for local|remote branch '<name>'`. Windows: `Set-BranchDescriptionNote` and
+    BranchOps `-Operation set-description -Name <branch> -Description "<text>" [-Remote]`
+    (`-Description ""` clears; `-Json` returns `{operation:'set_description', name, remote,
+    description, cleared}`; exit `0`/`2`/`75`). Linux GUI 1.7 and Windows manager 1.3.0
+    edit buttons/prompts prefill the current note; empty clears; cancel does nothing; no
+    remote confirmation is needed because it is a local config write.
+  - **GitHub PR info / marker:** read-only `gh pr list` when the source repository is a
+    GitHub repository and `gh` is installed/authenticated; skipped gracefully otherwise.
+    The PR-body marker overrides the description file and the PR title; the PR title is
+    the fallback when there is no higher-precedence source. Linux slug comes from the
+    GitHub URL or `M2TW_PR_REPO_SLUG`; Windows uses `-PrRepoSlug` / `-GhExe` (default
+    `gh`).
+  - **Metadata:** a local-path remote is read directly (no fetch); a network remote uses a
+    temporary bare cache repo with a shallow, blobless fetch of all heads (`git fetch
+    --force --no-tags --prune --depth=1 --filter=blob:none origin
+    '+refs/heads/*:refs/remotes/origin/*'`), metadata from `for-each-ref` and the
+    description file lazily via `git show`; the cache is removed afterwards. A metadata
+    failure sets `remote_error` and keeps names+hashes (local branches still list; notes
+    and PR info still work). A real-repository check (209 remote branches, 130 with PR
+    info) resolved descriptions as designed; the metadata fetch took about 5.5 s and a
+    full Windows manager refresh about 17 s (PR list + per-branch file checks). Refresh is
+    asynchronous in both GUIs; `--branch-list` writes nothing to the branch repository or
+    state (temp metadata cache only).
+  - **Listing:** Linux `--branch-list [--json]`, Windows `BranchOps.ps1 -Operation list
+    [-Json]` (the manager's *Refresh branches* uses it). JSON keeps existing keys and adds,
+    per local branch: `subject`, `author`, `date`, `note`, `description`,
+    `description_source`, `description_file`; per remote branch the same plus `pr`
+    (`{number, title, state, is_draft, url, branch_description}` or `null`); top-level
+    `pr_error` alongside `remote_error`. Plain text shows `name  short  description`
+    (multi-line collapsed; `(no description)` fallback).
+  - **Linux GUI 1.7:** local table `Name | Commit | Description`, remote list with
+    descriptions; a details area/tooltips with description and source, commit summary and
+    GitHub PR info; **Edit local description...** / **Edit remote description...** dialogs
+    prefill the note (empty clears; cancel does nothing), save through the launcher and
+    refresh the lists.
+  - **Windows manager 1.3.0:** local/remote lists show descriptions; a details label shows
+    the full description and source, commit summary, local note and PR info; **Edit local
+    description...** / **Edit remote description...** prompts run BranchOps
+    `set-description` and refresh; *Refresh branches* runs BranchOps `list -Json`
+    asynchronously with gh when available (the old local-branch fallback stays if the JSON
+    refresh fails); the self-test now defines **18 checks** (adds description precedence).
+  - **Tests:** Linux `launcher/tests/run-tests.sh` **406 pass**; `branch-tests.sh`
+    **1752 pass**; GUI smoke **45 pass** (was 43; GUI 1.7);
+    `pipeline/tests/linux-only.sh` **126 pass**; Windows `windows/tests/branch-tests.ps1`
+    **1279 pass**; `windows/tests/validate.ps1` **410/410 checks**; Windows self-test
+    **18 checks**.
+    Offline tests use local bare git repos and a fake `gh` (no network); a real-repository
+    smoke check verified the PR title/commit-subject fallbacks and the refresh cost. The
+    Windows branch helpers/BranchOps wrapper were exercised cross-platform on PowerShell 7
+    on Linux; the WinForms description controls are validated statically/self-test, so a
+    real-Windows manager run remains the end-to-end validation step.
+  - **Files**: `launcher/m2tw-latest-build`, `launcher/m2tw-latest-build.env`, `gui/**`
+    (description display/details/edit buttons, smoke tests, `gui/README.md`),
+    `windows/lib/Branches.ps1`, `windows/lib/BranchOps.ps1`,
+    `windows/M2TW-Build-Manager.ps1`, `windows/tests/validate.ps1`,
+    `windows/tests/branch-tests.ps1`, `windows/README.md`, `VERSION` (`v0.0030`), and the
+    root docs `README.md`, `START-HERE.md`, `TLDR.md`, `VERSIONING.md`.
 - v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
   REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
   by the real Release/all build listed above (run `20261111T234813Z-245544`).

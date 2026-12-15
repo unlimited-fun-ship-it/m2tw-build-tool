@@ -87,6 +87,13 @@ platform; everything is in the repository root.
    `--merge-into TARGET --merge SOURCE ...`, `--push-branch NAME`,
    `--merge-remote TARGET --merge SOURCE ...`. Details: `README.md` §"Local branches:
    create and auto-merge" and §"Remote branch operations (v0.0029)".
+   Since v0.0030 (GUI 1.7) the Branches tab also shows **branch descriptions**: the
+   automatic commit summary and an editable local note (the note stays local — nothing is
+   pushed), an optional `.github/branch-description.md` committed on the branch, and
+   GitHub PR info plus a `Branch-Description:` PR-body line when `gh` is available. Select
+   a branch and press **Edit local description...** / **Edit remote description...**;
+   terminal: `--set-branch-description NAME TEXT` / `--set-remote-branch-description NAME
+   TEXT` (empty clears). Details: `README.md` §"Branch descriptions (v0.0030)".
 7. **Games** tab: detect game folders and (optionally) install finished builds automatically.
    **"Per-branch install folders (auto-install)"** lets each built branch go to its own REX/M2EX
    game folder after every build (settings keys `M2TW_BRANCH_REX_DIRS` /
@@ -134,6 +141,12 @@ Read next (in order): `gui/README.md` → `launcher/VM-SETUP.md` → `pipeline/R
    tab's Repository URL to push elsewhere), and a conflict or failed push leaves the remote
    unchanged and restores/removes the local target. Details:
    `windows\README.md` §"Remote branch operations".
+   Since v0.0030 (manager 1.3.0) the lists show **branch descriptions** — the automatic
+   commit summary, a local-only note you can edit with **Edit local description...** /
+   **Edit remote description...**, an optional `.github/branch-description.md` committed on
+   the branch, and GitHub PR info / a `Branch-Description:` PR-body marker when `gh` is
+   available. Press **Refresh branches** to update them (it can take a few seconds on a big
+   repository). Details: `windows\README.md` §"Branch descriptions".
 
 Read next (in order): `windows\README.md` → `pipeline\PROVISION-BUILD.md`.
 

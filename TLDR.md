@@ -31,7 +31,7 @@ Then open **M2TW Build Manager** from the menu/Desktop (or run
 Read next: `gui/README.md`, `launcher/VM-SETUP.md`, then `pipeline/RUNBOOK.md`.
 
 **Local branches (Linux, v0.0027; one-step create+merge in v0.0028; remote writes in
-v0.0029):** branch creation/merging was not in the tool before. The Build Manager's
+v0.0029; descriptions in v0.0030):** branch creation/merging was not in the tool before. The Build Manager's
 **Branches** tab creates a local branch from a local/remote base — optionally
 auto-merging selected branches into the new branch in one step — and auto-merges branches
 into an existing local branch (`--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
@@ -42,9 +42,13 @@ any other branch (`--branch NAME`). Since v0.0029 the tab can also do **explicit
 writes** — upload a local branch, create a remote branch and merge remote branches into a
 remote branch (`--push-branch NAME`, `--create-branch ... --push`,
 `--merge-remote TARGET --merge SOURCE ...`): every write is confirmed, fast-forward only,
-never force-pushed, and only the configured remote repository is used. Details in
-`README.md` §"Local branches: create and auto-merge" and §"Remote branch operations
-(v0.0029)".
+never force-pushed, and only the configured remote repository is used. Since v0.0030 the
+Branches tab (GUI 1.7) also shows **branch descriptions** — automatic commit summary, an
+editable local note (local only; nothing pushed), an optional `.github/branch-description.md`
+committed on the branch, and GitHub PR info / a `Branch-Description:` PR-body line when
+`gh` is available (`--set-branch-description` / `--set-remote-branch-description` on the
+command line; empty clears). Details in `README.md` §"Local branches: create and
+auto-merge", §"Remote branch operations (v0.0029)" and §"Branch descriptions (v0.0030)".
 
 ## Windows-only package (no VM, no Linux)
 
@@ -71,6 +75,11 @@ never force-pushed, and only the configured remote repository is used. Details i
    branches into a remote branch — fast-forward only, never force-pushed, only the named
    branch, only the configured remote (`SourceRepoUrl`); a conflict or failed push leaves
    the remote unchanged and restores/removes the local target.
+   Since v0.0030 (manager 1.3.0) the lists show **branch descriptions** (automatic commit
+   summary, a local-only note you edit with **Edit local description...** / **Edit remote
+   description...**, an optional `.github/branch-description.md`, and GitHub PR info when
+   `gh` is available); **Refresh branches** updates them (can take a few seconds on a big
+   repository). Descriptions are optional and never block branch actions.
    Read next: `windows\README.md`, then `pipeline\PROVISION-BUILD.md`.
 
 ## Both cases

@@ -7,9 +7,16 @@
       "name": "2022",
       "commit": "1111111111111111111111111111111111111111",
       "short": "11111111",
-      "subject": "Local 2022 tip"
+      "subject": "Local 2022 tip",
+      "author": "Local Author",
+      "date": "2026-12-14T10:00:00+00:00",
+      "note": "Release branch note",
+      "description": "Release branch note",
+      "description_source": "note",
+      "description_file": ""
     }
   ],
   "remote": [],
-  "remote_error": "fatal: could not read from remote repository (smoke fixture)"
+  "remote_error": "fatal: could not read from remote repository (smoke fixture)",
+  "pr_error": ""
 }

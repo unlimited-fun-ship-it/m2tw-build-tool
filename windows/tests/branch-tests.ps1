@@ -139,6 +139,65 @@
       to the shared fixture remote; push rejection is simulated portably with
       the remote's `receive.maxInputSize=1` config (no hooks, no network).
 
+  v0.0030 branch-description coverage (SPEC "Tests" / win-tests):
+    * Select-BranchDescription: pure precedence - local note > file > commit
+      (PR inputs ignored), remote note > pr-marker > file > pr-title > commit,
+      all-empty -> ''/'', whitespace-only treated as empty, all inputs trimmed;
+    * Get-LocalBranches enrichment: Author/Date (authorname +
+      committerdate:iso8601), Subject, Note (branch.<name>.description),
+      Description/DescriptionSource (note/file/commit), DescriptionFile
+      (`.github/branch-description.md` at the local tip; still reported when a
+      note wins) and subject fallback; existing Name/Commit/Short/Subject kept;
+    * Set-BranchDescriptionNote: local set/clear (branch.<name>.description),
+      case-insensitive local-name match using the actual name, newline ->
+      space + trim + 4000 cap, clearing an absent note, remote set/clear
+      (m2tw-remote.<name>.description, no remote lookup, typed name kept),
+      remote note on a fresh branch repo initialises it without an origin,
+      invalid name / missing local branch / missing branch repo -> ExitCode 2,
+      no remote writes, lock busy -> ExitCode 75 then succeeds after release;
+    * Get-RemoteBranchMetadata: local-path direct read of subject/author/date
+      and `.github/branch-description.md` per branch (trimmed, 4000 cap,
+      absent file -> ''), missing local path -> Error + empty map, empty
+      RepoUrl -> Error, `file://` URL exercises the temp-bare fetch path and
+      its temp dir is removed, unreachable file:// URL -> fetch-failure Error
+      (never throws);
+    * Get-GitHubPullRequestMap via a fake gh script (M2TW_FAKE_GH_MODE
+      ok/fail/garbage/badjson/empty, fixture from ConvertTo-Json): OPEN wins
+      over newer CLOSED/MERGED, newest OPEN among multiple OPENs, newest among
+      CLOSED only, headRefName keys case-sensitive, marker first non-empty
+      line (case-insensitive key, `Branch-Description:` and HTML-comment
+      forms), absent marker -> '', updated_at normalised to a UTC ISO string,
+      empty slug -> no call/no error, gh failure -> `gh pr list failed: ...`,
+      non-JSON -> `gh returned no pull-request JSON`, malformed JSON ->
+      `could not parse the gh pull-request JSON`, `[]` -> empty/no error,
+      missing gh -> `gh is not available for pull-request descriptions
+      (install the GitHub CLI: gh)`, empty GhExe -> no-gh error;
+    * Get-BranchListing + BranchOps list: enriched local/remote fields and
+      descriptions in JSON and human text (`name  short  description`, PR
+      marker/PR title/file/note/commit fallbacks), pr object fields
+      (number/title/state/is_draft/url/branch_description) and pr null, local
+      entries have no pr, pr_error / remote_error, PR failure and missing gh
+      tolerated (exit 0, pr null, warning line in text), missing branch repo
+      still lists remote+PR without creating it, unreachable remote still
+      lists local, no-slug local-path remote does no PR lookup, metadata
+      failure (fake git shim, Unix only) keeps remote names with empty
+      summary and still resolves notes/PR/file/commit fallbacks, human
+      `(no description)` fallback;
+    * BranchOps set-description: local/remote set + clear, output wording
+      (`description set|cleared for local|remote branch '<name>'`), config
+      keys, case-insensitive local name (actual name) and typed remote name
+      applied case-insensitively, -Json {operation:'set_description', name,
+      remote, description, cleared}, missing -Name / missing -Description /
+      invalid name / missing local branch -> exit 2 with ERROR + hints,
+      lock busy -> exit 75, no remote writes;
+    * unknown -Operation hint now lists set-description;
+    * fixtures: fake gh script (Unix sh + Windows .cmd) and a fake git shim
+      (Unix only) that fails only `git -C <remote>` metadata reads; the
+      metadata-failure-with-remote-names checks are skipped on Windows
+      (unreachable-remote tolerance is covered everywhere); description
+      remotes add `.github/branch-description.md` branches and PRs to their
+      own local bare remote, never the shared fixture remote.
+
   No network, no VM, no WinForms and no real build: every "remote" is a local
   bare git repository created under one temporary directory, which is deleted
   afterwards.  Git identities are tests@example.invalid.  Runs on PowerShell 7
@@ -263,7 +322,7 @@ $script:SavedEnv = @{}
 $script:EmptyGitConfig = ''
 
 function Save-TestEnvironment {
-    foreach ($name in @('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'EMAIL', 'GIT_TERMINAL_PROMPT')) {
+    foreach ($name in @('GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'EMAIL', 'GIT_TERMINAL_PROMPT', 'M2TW_FAKE_GH_JSON', 'M2TW_FAKE_GH_MODE', 'M2TW_TEST_FAIL_METADATA')) {
         $script:SavedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
     }
 }
@@ -844,6 +903,112 @@ function Get-RefsTextExcept {
     return ($kept -join "`n")
 }
 
+# --- v0.0030 description fixtures: fake gh, fake git shim, extra branches ----
+$script:FakeGhPath = ''
+$script:FakeGitPath = ''
+$script:FakeGhJsonPath = ''
+$script:CanShimGit = $false
+
+function Initialize-FakeDrivers {
+    $isUnix = ([IO.Path]::DirectorySeparatorChar -eq '/')
+    $script:FakeGhJsonPath = Join-Path $script:FixtureRoot 'fake-gh-prs.json'
+    $realGit = [string]$script:GitExe
+    $chmod = Get-Command chmod -ErrorAction SilentlyContinue
+    if ($isUnix) {
+        $ghPath = Join-Path $script:FixtureRoot 'fake-gh.sh'
+        $ghTemplate = @'
+#!/bin/sh
+mode="${M2TW_FAKE_GH_MODE:-ok}"
+if [ "$mode" = "fail" ]; then echo "fake gh: not logged in" >&2; exit 1; fi
+if [ "$mode" = "garbage" ]; then printf 'not json at all\n'; exit 0; fi
+if [ "$mode" = "badjson" ]; then printf '[not json]\n'; exit 0; fi
+if [ "$mode" = "empty" ]; then printf '[]\n'; exit 0; fi
+if [ -n "$M2TW_FAKE_GH_JSON" ] && [ -f "$M2TW_FAKE_GH_JSON" ]; then cat "$M2TW_FAKE_GH_JSON"; fi
+exit 0
+'@
+        [IO.File]::WriteAllText($ghPath, (($ghTemplate -replace "`r`n", "`n") + "`n"))
+        if ($chmod) { & $chmod.Source +x $ghPath 2>$null | Out-Null }
+        $script:FakeGhPath = $ghPath
+        $script:CanShimGit = $true
+        $gitPath = Join-Path $script:FixtureRoot 'fake-git.sh'
+        $gitTemplate = @'
+#!/bin/sh
+if [ -n "$M2TW_TEST_FAIL_METADATA" ]; then
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-C" ] && [ "$a" = "$M2TW_TEST_FAIL_METADATA" ]; then echo "fake git: metadata disabled" >&2; exit 1; fi
+    prev="$a"
+  done
+fi
+exec __REALGIT__ "$@"
+'@
+        $gitText = $gitTemplate.Replace('__REALGIT__', ("'" + $realGit.Replace("'", "'\''") + "'"))
+        [IO.File]::WriteAllText($gitPath, (($gitText -replace "`r`n", "`n") + "`n"))
+        if ($chmod) { & $chmod.Source +x $gitPath 2>$null | Out-Null }
+        $script:FakeGitPath = $gitPath
+    } else {
+        $ghPath = Join-Path $script:FixtureRoot 'fake-gh.cmd'
+        $ghTemplate = @'
+@echo off
+if "%M2TW_FAKE_GH_MODE%"=="fail" ( echo fake gh: not logged in 1>&2 & exit /b 1 )
+if "%M2TW_FAKE_GH_MODE%"=="garbage" ( echo not json at all & exit /b 0 )
+if "%M2TW_FAKE_GH_MODE%"=="badjson" ( echo [not json] & exit /b 0 )
+if "%M2TW_FAKE_GH_MODE%"=="empty" ( echo [] & exit /b 0 )
+if defined M2TW_FAKE_GH_JSON type "%M2TW_FAKE_GH_JSON%"
+exit /b 0
+'@
+        [IO.File]::WriteAllText($ghPath, (($ghTemplate -replace "`r?`n", "`r`n") + "`r`n"))
+        $script:FakeGhPath = $ghPath
+    }
+}
+
+function Get-FakePullRequestData {
+    return @(
+        [pscustomobject]@{ number = 10; title = 'Beta open PR'; body = "Intro line`nBranch-Description: Marker for beta`nMore text"; headRefName = 'beta'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/10'; updatedAt = '2026-01-01T00:00:00Z' },
+        [pscustomobject]@{ number = 11; title = 'Beta closed newer PR'; body = 'Branch-Description: Closed marker for beta'; headRefName = 'beta'; state = 'CLOSED'; isDraft = $false; url = 'https://example.invalid/pr/11'; updatedAt = '2026-02-01T00:00:00Z' },
+        [pscustomobject]@{ number = 12; title = 'Gamma closed newer PR'; body = 'Branch-Description: Closed marker for gamma'; headRefName = 'gamma'; state = 'CLOSED'; isDraft = $false; url = 'https://example.invalid/pr/12'; updatedAt = '2026-03-01T00:00:00Z' },
+        [pscustomobject]@{ number = 13; title = 'Gamma open draft PR'; body = 'No marker in this body.'; headRefName = 'gamma'; state = 'OPEN'; isDraft = $true; url = 'https://example.invalid/pr/13'; updatedAt = '2025-01-01T00:00:00Z' },
+        [pscustomobject]@{ number = 14; title = 'Delta closed newer PR'; body = 'Branch-Description: Delta closed marker'; headRefName = 'delta'; state = 'CLOSED'; isDraft = $false; url = 'https://example.invalid/pr/14'; updatedAt = '2026-01-05T00:00:00Z' },
+        [pscustomobject]@{ number = 15; title = 'Delta closed older PR'; body = 'Branch-Description: Older delta marker'; headRefName = 'delta'; state = 'CLOSED'; isDraft = $false; url = 'https://example.invalid/pr/15'; updatedAt = '2025-12-15T00:00:00Z' },
+        [pscustomobject]@{ number = 16; title = 'Title only PR'; body = 'No marker in this body.'; headRefName = 'title-only'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/16'; updatedAt = '2026-01-02T00:00:00Z' },
+        [pscustomobject]@{ number = 17; title = 'Marker file PR'; body = 'Branch-Description: Marker wins over file'; headRefName = 'marker-file'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/17'; updatedAt = '2026-01-03T00:00:00Z' },
+        [pscustomobject]@{ number = 18; title = 'Title file PR'; body = 'No marker.'; headRefName = 'title-file'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/18'; updatedAt = '2026-01-04T00:00:00Z' },
+        [pscustomobject]@{ number = 19; title = 'Wrong case PR'; body = 'Branch-Description: Wrong case marker'; headRefName = 'BETA'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/19'; updatedAt = '2026-01-05T00:00:00Z' },
+        [pscustomobject]@{ number = 20; title = 'HTML marker PR'; body = "Branch description follows:`n<!-- Branch-Description: HTML comment marker -->`nOutro"; headRefName = 'html-marker'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/20'; updatedAt = '2026-01-06T00:00:00Z' },
+        [pscustomobject]@{ number = 21; title = 'Marker order PR'; body = "Branch-Description:`n`nbranch-description: First non-empty marker`nBranch-Description: Second marker"; headRefName = 'marker-order'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/21'; updatedAt = '2026-01-07T00:00:00Z' },
+        [pscustomobject]@{ number = 22; title = 'Older open feature PR'; body = 'Branch-Description: Older open marker'; headRefName = 'feature/x'; state = 'OPEN'; isDraft = $false; url = 'https://example.invalid/pr/22'; updatedAt = '2025-06-01T00:00:00Z' },
+        [pscustomobject]@{ number = 23; title = 'Newer open draft feature PR'; body = 'Branch-Description: Newer open marker'; headRefName = 'feature/x'; state = 'OPEN'; isDraft = $true; url = 'https://example.invalid/pr/23'; updatedAt = '2026-01-10T00:00:00Z' },
+        [pscustomobject]@{ number = 24; title = 'Merged feature PR'; body = 'Branch-Description: Merged marker'; headRefName = 'feature/x'; state = 'MERGED'; isDraft = $false; url = 'https://example.invalid/pr/24'; updatedAt = '2026-03-01T00:00:00Z' }
+    )
+}
+
+function Set-FakeGhFixture {
+    param([object[]]$PullRequests = @(), [string]$Mode = 'ok')
+    $env:M2TW_FAKE_GH_JSON = $script:FakeGhJsonPath
+    $env:M2TW_FAKE_GH_MODE = $Mode
+    if ($Mode -eq 'ok') {
+        $json = ConvertTo-Json -InputObject @($PullRequests) -Depth 8
+        [IO.File]::WriteAllText($script:FakeGhJsonPath, $json)
+    }
+}
+
+function Clear-FakeGhFixture {
+    $env:M2TW_FAKE_GH_MODE = 'ok'
+    Remove-Item -Path 'Env:M2TW_FAKE_GH_JSON' -ErrorAction SilentlyContinue
+}
+
+function Add-DescriptionRemoteBranches {
+    param($Case)
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'file-desc' -Base '2022' -FilePath '.github/branch-description.md' -Content 'File description for file-desc' -Message 'file-desc commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'marker-file' -Base '2022' -FilePath '.github/branch-description.md' -Content 'File description for marker-file' -Message 'marker-file commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'title-file' -Base '2022' -FilePath '.github/branch-description.md' -Content 'File description for title-file' -Message 'title-file commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'title-only' -Base '2022' -FilePath 'title-only.txt' -Content 'title only content' -Message 'title-only commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'html-marker' -Base '2022' -FilePath 'html-marker.txt' -Content 'html marker content' -Message 'html-marker commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'marker-order' -Base '2022' -FilePath '.github/branch-description.md' -Content 'File description for marker-order' -Message 'marker-order commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'note-file' -Base '2022' -FilePath '.github/branch-description.md' -Content 'File description for note-file' -Message 'note-file commit'
+    Add-RemoteCommit -RemotePath $Case.Remote -Branch 'file-long' -Base '2022' -FilePath '.github/branch-description.md' -Content ('x' * 4100) -Message 'file-long commit'
+}
+
 function Assert-MergeCleanup {
     param([string]$Label, $Case)
     $leftovers = @(Get-TempMergeDirs -BranchRepoPath $Case.BranchRepo)
@@ -881,6 +1046,7 @@ try {
     [IO.File]::WriteAllText($script:EmptyGitConfig, '')
     Set-TestIdentity
     Initialize-MainRemote
+    Initialize-FakeDrivers
 
     # =======================================================================
     Test-Section 'Pure helpers: branch-name validity'
@@ -2684,7 +2850,7 @@ try {
 
     # unknown/missing -Operation still exit 2 (not a PowerShell binding error)
     $opbUnknown = Invoke-Ops -Case $opbCase -Operation 'bogus'
-    Test-Check 'ops unknown -Operation: exits 2 with ERROR and the operation-list hint' ($opbUnknown.ExitCode -eq 2 -and $opbUnknown.Output -match '(?m)^ERROR: ' -and $opbUnknown.Output -match "unknown -Operation: 'bogus'" -and $opbUnknown.Output -match '  - Use -Operation list, create, merge, push or merge-remote') ('exit=' + $opbUnknown.ExitCode + ' output=' + (Get-ShortText $opbUnknown.Output))
+    Test-Check 'ops unknown -Operation: exits 2 with ERROR and the operation-list hint' ($opbUnknown.ExitCode -eq 2 -and $opbUnknown.Output -match '(?m)^ERROR: ' -and $opbUnknown.Output -match "unknown -Operation: 'bogus'" -and $opbUnknown.Output -match '  - Use -Operation list, create, merge, push, merge-remote or set-description') ('exit=' + $opbUnknown.ExitCode + ' output=' + (Get-ShortText $opbUnknown.Output))
     $opbMissingOp = Invoke-PwshFile -ScriptPath $script:BranchOpsPath -Arguments @('-BranchRepoPath', $opbCase.BranchRepo, '-RepoUrl', $opbCase.RemoteUrl)
     Test-Check "ops missing -Operation: exits 2 with ERROR unknown -Operation: ''" ($opbMissingOp.ExitCode -eq 2 -and $opbMissingOp.Output -match '(?m)^ERROR: ' -and $opbMissingOp.Output -match "unknown -Operation: ''") ('exit=' + $opbMissingOp.ExitCode + ' output=' + (Get-ShortText $opbMissingOp.Output))
     Test-OriginUnchanged -Label 'ops push on the shared fixture remote'
@@ -2923,6 +3089,528 @@ try {
     Test-Check 'lock released: BranchOps merge-remote succeeds and updates remote + local ctarget' ($rlAfterMerge.ExitCode -eq 0 -and $rlCtargetNew -ne $rlCtargetTip -and (Get-BranchTip -RepoPath $rlCase.BranchRepo -Branch 'ctarget') -eq $rlCtargetNew) ('exit=' + $rlAfterMerge.ExitCode + ' output=' + (Get-ShortText $rlAfterMerge.Output))
     Assert-MergeCleanup -Label 'remote lock' -Case $rlCase
     Test-OriginUnchanged -Label 'remote lock on the shared fixture remote'
+
+    # =======================================================================
+    Test-Section 'v0.0030 Select-BranchDescription: pure precedence (local + remote)'
+    # =======================================================================
+    $sel = Select-BranchDescription -Note 'Note text' -PrMarker 'Marker text' -File 'File text' -PrTitle 'Title text' -Subject 'Subject text' -Local
+    Test-Check 'select local: note wins over file and subject (and ignores PR inputs)' ([string]$sel.Description -eq 'Note text' -and [string]$sel.Source -eq 'note') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker 'Marker text' -File 'File text' -PrTitle 'Title text' -Subject 'Subject text' -Local
+    Test-Check 'select local: file wins over subject' ([string]$sel.Description -eq 'File text' -and [string]$sel.Source -eq 'file') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -File '' -PrMarker 'Marker text' -PrTitle 'Title text' -Subject 'Subject text' -Local
+    Test-Check 'select local: commit subject is the fallback (PR marker/title are ignored for local branches)' ([string]$sel.Description -eq 'Subject text' -and [string]$sel.Source -eq 'commit') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -File '' -PrMarker 'Marker text' -PrTitle 'Title text' -Subject '' -Local
+    Test-Check "select local: no note/file/subject yields ''/'' (PR inputs ignored)" ([string]$sel.Description -eq '' -and [string]$sel.Source -eq '') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+
+    $sel = Select-BranchDescription -Note 'Note text' -PrMarker 'Marker text' -File 'File text' -PrTitle 'Title text' -Subject 'Subject text'
+    Test-Check 'select remote: note wins over PR marker, file, PR title and subject' ([string]$sel.Description -eq 'Note text' -and [string]$sel.Source -eq 'note') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker 'Marker text' -File 'File text' -PrTitle 'Title text' -Subject 'Subject text'
+    Test-Check 'select remote: PR-body marker wins over file, PR title and subject' ([string]$sel.Description -eq 'Marker text' -and [string]$sel.Source -eq 'pr-marker') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File 'File text' -PrTitle 'Title text' -Subject 'Subject text'
+    Test-Check 'select remote: file wins over PR title and subject' ([string]$sel.Description -eq 'File text' -and [string]$sel.Source -eq 'file') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File '' -PrTitle 'Title text' -Subject 'Subject text'
+    Test-Check 'select remote: PR title wins over the commit subject' ([string]$sel.Description -eq 'Title text' -and [string]$sel.Source -eq 'pr-title') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File '' -PrTitle '' -Subject 'Subject text'
+    Test-Check 'select remote: commit subject is the last fallback' ([string]$sel.Description -eq 'Subject text' -and [string]$sel.Source -eq 'commit') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File '' -PrTitle '' -Subject ''
+    Test-Check "select remote: no metadata and no other source yields ''/''" ([string]$sel.Description -eq '' -and [string]$sel.Source -eq '') ('desc=[' + [string]$sel.Description + '] source=' + [string]$sel.Source)
+    $sel = Select-BranchDescription -Note '   ' -PrMarker '   ' -File '   ' -PrTitle '   ' -Subject '   '
+    Test-Check "select: whitespace-only inputs count as empty -> ''/''" ([string]$sel.Description -eq '' -and [string]$sel.Source -eq '')
+    $sel = Select-BranchDescription -Note '  Trimmed note  ' -PrMarker '' -File '' -PrTitle '' -Subject 'S'
+    Test-Check 'select: note is trimmed' ([string]$sel.Description -eq 'Trimmed note' -and [string]$sel.Source -eq 'note')
+    $sel = Select-BranchDescription -Note '' -PrMarker '  Trimmed marker  ' -File '' -PrTitle '' -Subject 'S'
+    Test-Check 'select: PR marker is trimmed' ([string]$sel.Description -eq 'Trimmed marker' -and [string]$sel.Source -eq 'pr-marker')
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File "  Trimmed file`n" -PrTitle '' -Subject 'S'
+    Test-Check 'select: file text is trimmed' ([string]$sel.Description -eq 'Trimmed file' -and [string]$sel.Source -eq 'file')
+    $sel = Select-BranchDescription -Note '' -PrMarker '' -File '' -PrTitle '  Trimmed title  ' -Subject 'S'
+    Test-Check 'select: PR title is trimmed' ([string]$sel.Description -eq 'Trimmed title' -and [string]$sel.Source -eq 'pr-title')
+
+    # =======================================================================
+    Test-Section 'v0.0030 Get-LocalBranches enrichment: summary, note, description file, precedence'
+    # =======================================================================
+    $dlCase = New-WriteCase 'desc-local'
+    $dlBaseTip = Get-RefCommit -RepoPath $dlCase.Remote -Ref 'refs/heads/2022'
+    [void](Invoke-LibCreate -Case $dlCase -Name 'l-plain' -From '2022')
+    Add-LocalCommit -BranchRepo $dlCase.BranchRepo -Branch 'l-plain' -FilePath 'l-plain.txt' -Content 'l plain content' -Message 'l plain commit'
+    Add-LocalBranchAt -BranchRepo $dlCase.BranchRepo -Branch 'l-file' -Ref $dlBaseTip
+    Add-LocalCommit -BranchRepo $dlCase.BranchRepo -Branch 'l-file' -FilePath '.github/branch-description.md' -Content 'Local file description' -Message 'l file commit'
+    Add-LocalBranchAt -BranchRepo $dlCase.BranchRepo -Branch 'l-note' -Ref $dlBaseTip
+    Add-LocalCommit -BranchRepo $dlCase.BranchRepo -Branch 'l-note' -FilePath 'l-note.txt' -Content 'l note content' -Message 'l note commit'
+    Add-LocalBranchAt -BranchRepo $dlCase.BranchRepo -Branch 'l-note-file' -Ref $dlBaseTip
+    Add-LocalCommit -BranchRepo $dlCase.BranchRepo -Branch 'l-note-file' -FilePath '.github/branch-description.md' -Content 'Local file description for l-note-file' -Message 'l note file commit'
+    $dlSetNote = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $dlCase.BranchRepo -Name 'l-note' -Description 'Local note text'
+    [void](Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $dlCase.BranchRepo -Name 'l-note-file' -Description 'Local note over file')
+    $dlBranches = @(Get-LocalBranches -GitExe $script:GitExe -BranchRepoPath $dlCase.BranchRepo)
+    $dlMap = @{}
+    foreach ($entry in $dlBranches) { $dlMap[[string]$entry.Name] = $entry }
+    Test-Check 'local enrichment: all branches returned with the existing fields kept' ($dlBranches.Count -eq 4 -and $dlMap['l-plain'].PSObject.Properties.Name -contains 'Name' -and $dlMap['l-plain'].PSObject.Properties.Name -contains 'Commit' -and $dlMap['l-plain'].PSObject.Properties.Name -contains 'Short' -and $dlMap['l-plain'].PSObject.Properties.Name -contains 'Subject') (($dlBranches | ForEach-Object { $_.Name }) -join ',')
+    $dlPlain = $dlMap['l-plain']
+    Test-Check 'local enrichment: no note/file -> description = commit subject, source commit, note empty, description_file empty' ([string]$dlPlain.Description -eq 'l plain commit' -and [string]$dlPlain.DescriptionSource -eq 'commit' -and [string]$dlPlain.Note -eq '' -and [string]$dlPlain.DescriptionFile -eq '' -and [string]$dlPlain.Subject -eq 'l plain commit') ('desc=[' + [string]$dlPlain.Description + '] source=' + [string]$dlPlain.DescriptionSource + ' note=[' + [string]$dlPlain.Note + '] file=[' + [string]$dlPlain.DescriptionFile + ']')
+    Test-Check 'local enrichment: author is tests and date is an ISO 8601 datetime' ([string]$dlPlain.Author -eq 'tests' -and [string]$dlPlain.Date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$') ('author=' + [string]$dlPlain.Author + ' date=' + [string]$dlPlain.Date)
+    $dlFile = $dlMap['l-file']
+    Test-Check 'local file: description file wins over the commit subject; source file; description_file set' ([string]$dlFile.Description -eq 'Local file description' -and [string]$dlFile.DescriptionSource -eq 'file' -and [string]$dlFile.DescriptionFile -eq '.github/branch-description.md' -and [string]$dlFile.Note -eq '' -and [string]$dlFile.Subject -eq 'l file commit') ('desc=[' + [string]$dlFile.Description + '] source=' + [string]$dlFile.DescriptionSource + ' file=[' + [string]$dlFile.DescriptionFile + ']')
+    $dlNote = $dlMap['l-note']
+    Test-Check 'local note: note wins over the commit subject; source note; note exposed raw; no description file' ([string]$dlNote.Note -eq 'Local note text' -and [string]$dlNote.Description -eq 'Local note text' -and [string]$dlNote.DescriptionSource -eq 'note' -and [string]$dlNote.DescriptionFile -eq '' -and [string]$dlNote.Subject -eq 'l note commit') ('note=[' + [string]$dlNote.Note + '] desc=[' + [string]$dlNote.Description + '] source=' + [string]$dlNote.DescriptionSource)
+    Test-Check 'local note: stored as git config branch.<name>.description (git-native)' ((Get-GitText -RepoPath $dlCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq 'Local note text')
+    $dlNoteFile = $dlMap['l-note-file']
+    Test-Check 'local note+file: note wins but description_file still reports the file found' ([string]$dlNoteFile.Note -eq 'Local note over file' -and [string]$dlNoteFile.Description -eq 'Local note over file' -and [string]$dlNoteFile.DescriptionSource -eq 'note' -and [string]$dlNoteFile.DescriptionFile -eq '.github/branch-description.md') ('note=[' + [string]$dlNoteFile.Note + '] desc=[' + [string]$dlNoteFile.Description + '] source=' + [string]$dlNoteFile.DescriptionSource + ' file=[' + [string]$dlNoteFile.DescriptionFile + ']')
+
+    # =======================================================================
+    Test-Section 'v0.0030 Get-RemoteBranchMetadata: local-path direct read + description file'
+    # =======================================================================
+    $dmCase = New-WriteCase 'desc-meta'
+    Add-DescriptionRemoteBranches -Case $dmCase
+    $dmResult = Get-RemoteBranchMetadata -GitExe $script:GitExe -RepoUrl $dmCase.Remote
+    Test-Check 'remote metadata (local path): no error and a map with the remote branches' ([string]$dmResult.Error -eq '' -and $dmResult.Map.ContainsKey('beta') -and $dmResult.Map.ContainsKey('file-desc') -and $dmResult.Map.ContainsKey('feature/x')) ('error=[' + [string]$dmResult.Error + '] keys=' + $dmResult.Map.Count)
+    $dmBeta = $dmResult.Map['beta']
+    Test-Check 'remote metadata: beta subject/author/date read from the local remote' ([string]$dmBeta.Subject -eq 'beta commit' -and [string]$dmBeta.Author -eq 'tests' -and [string]$dmBeta.Date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$') ('subject=[' + [string]$dmBeta.Subject + '] author=[' + [string]$dmBeta.Author + '] date=[' + [string]$dmBeta.Date + ']')
+    Test-Check 'remote metadata: branch without a description file has an empty FileDescription' ([string]$dmBeta.FileDescription -eq '')
+    $dmFileDesc = $dmResult.Map['file-desc']
+    Test-Check 'remote metadata: .github/branch-description.md at the remote tip is read and trimmed' ([string]$dmFileDesc.FileDescription -eq 'File description for file-desc' -and [string]$dmFileDesc.Subject -eq 'file-desc commit') ('file=[' + [string]$dmFileDesc.FileDescription + '] subject=[' + [string]$dmFileDesc.Subject + ']')
+    $dmFileLong = $dmResult.Map['file-long']
+    Test-Check 'remote metadata: description file is capped at 4000 characters' (([string]$dmFileLong.FileDescription).Length -eq 4000 -and ([string]$dmFileLong.FileDescription) -eq ('x' * 4000)) ('length=' + ([string]$dmFileLong.FileDescription).Length)
+    Test-Check 'remote metadata: slash branch feature/x is in the map with its subject' ($dmResult.Map.ContainsKey('feature/x') -and [string]$dmResult.Map['feature/x'].Subject -eq 'feature x commit')
+
+    $dmMissing = Get-RemoteBranchMetadata -GitExe $script:GitExe -RepoUrl (Join-Path $dmCase.Dir 'no-such-remote')
+    Test-Check 'remote metadata: a missing local path returns an Error (never throws), empty map' ([string]$dmMissing.Error -ne '' -and $dmMissing.Map.Count -eq 0) ('error=[' + [string]$dmMissing.Error + ']')
+    $dmEmpty = Get-RemoteBranchMetadata -GitExe $script:GitExe -RepoUrl ''
+    Test-Check 'remote metadata: empty RepoUrl returns Error "the source repository URL is empty"' ([string]$dmEmpty.Error -eq 'the source repository URL is empty' -and $dmEmpty.Map.Count -eq 0)
+
+    # Non-filesystem URL (file:// still needs no network): temp bare repo fetch path.
+    $dmRemoteNormalised = ([string]$dmCase.Remote) -replace '\\', '/'
+    if ($dmRemoteNormalised.StartsWith('/')) { $dmFileUrl = 'file://' + $dmRemoteNormalised } else { $dmFileUrl = 'file:///' + $dmRemoteNormalised }
+    $dmTmpBefore = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'm2tw-remote-meta-*' -Directory -ErrorAction SilentlyContinue).Count
+    $dmUrlResult = Get-RemoteBranchMetadata -GitExe $script:GitExe -RepoUrl $dmFileUrl
+    $dmTmpAfter = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'm2tw-remote-meta-*' -Directory -ErrorAction SilentlyContinue).Count
+    Test-Check 'remote metadata (file:// URL): temp-repo fetch path returns the same metadata' ([string]$dmUrlResult.Error -eq '' -and $dmUrlResult.Map.ContainsKey('beta') -and [string]$dmUrlResult.Map['beta'].Subject -eq 'beta commit' -and [string]$dmUrlResult.Map['file-desc'].FileDescription -eq 'File description for file-desc' -and ([string]$dmUrlResult.Map['file-long'].FileDescription).Length -eq 4000) ('error=[' + [string]$dmUrlResult.Error + '] keys=' + $dmUrlResult.Map.Count)
+    Test-Check 'remote metadata: the temporary metadata repository is removed afterwards' ($dmTmpAfter -le $dmTmpBefore) ('before=' + $dmTmpBefore + ' after=' + $dmTmpAfter)
+    $dmOfflinePath = Join-Path $dmCase.Dir 'no-such-remote'
+    $dmOfflineNorm = ([string]$dmOfflinePath) -replace '\\', '/'
+    if ($dmOfflineNorm.StartsWith('/')) { $dmOfflineUrl = 'file://' + $dmOfflineNorm } else { $dmOfflineUrl = 'file:///' + $dmOfflineNorm }
+    $dmFetchFail = Get-RemoteBranchMetadata -GitExe $script:GitExe -RepoUrl $dmOfflineUrl
+    Test-Check 'remote metadata (unreachable file:// URL): fetch failure -> Error, empty map, never throws' ([string]$dmFetchFail.Error -match 'remote metadata fetch failed' -and $dmFetchFail.Map.Count -eq 0) ('error=[' + [string]$dmFetchFail.Error + ']')
+
+    # =======================================================================
+    Test-Section 'v0.0030 Get-GitHubPullRequestMap: fake gh, selection rules, marker extraction, errors'
+    # =======================================================================
+    $prData = Get-FakePullRequestData
+    Set-FakeGhFixture -PullRequests $prData
+    $prResult = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug 'owner/repo'
+    Test-Check 'PR map: no error and one entry per headRefName' ([string]$prResult.Error -eq '' -and $prResult.Map.Count -eq 10) ('error=[' + [string]$prResult.Error + '] count=' + $prResult.Map.Count)
+    $prBeta = $prResult.Map['beta']
+    Test-Check 'PR selection: OPEN wins over a newer CLOSED PR (beta -> #10, OPEN)' ([int]$prBeta.number -eq 10 -and [string]$prBeta.title -eq 'Beta open PR' -and [string]$prBeta.state -eq 'OPEN' -and [bool]$prBeta.is_draft -eq $false -and [string]$prBeta.url -eq 'https://example.invalid/pr/10') ('number=' + [string]$prBeta.number + ' state=' + [string]$prBeta.state + ' title=[' + [string]$prBeta.title + ']')
+    Test-Check 'PR marker: "Branch-Description: <text>" line is extracted and trimmed' ([string]$prBeta.branch_description -eq 'Marker for beta') ('marker=[' + [string]$prBeta.branch_description + ']')
+    $prGamma = $prResult.Map['gamma']
+    Test-Check 'PR selection: an OPEN (draft) PR wins over a newer CLOSED PR (gamma -> #13, draft, no marker)' ([int]$prGamma.number -eq 13 -and [string]$prGamma.state -eq 'OPEN' -and [bool]$prGamma.is_draft -eq $true -and [string]$prGamma.title -eq 'Gamma open draft PR' -and [string]$prGamma.branch_description -eq '') ('number=' + [string]$prGamma.number + ' draft=' + [string]$prGamma.is_draft + ' marker=[' + [string]$prGamma.branch_description + ']')
+    $prDelta = $prResult.Map['delta']
+    Test-Check 'PR selection: with only CLOSED PRs the most recently updated wins (delta -> #14, newer 2026-01-05 beats older 2025-12-15)' ([int]$prDelta.number -eq 14 -and [string]$prDelta.state -eq 'CLOSED' -and [string]$prDelta.branch_description -eq 'Delta closed marker') ('number=' + [string]$prDelta.number + ' state=' + [string]$prDelta.state + ' marker=[' + [string]$prDelta.branch_description + ']')
+    Test-Check 'PR selection: newest OPEN wins among multiple OPENs and beats a newer MERGED PR (feature/x -> #23, draft)' ([int]$prResult.Map['feature/x'].number -eq 23 -and [string]$prResult.Map['feature/x'].state -eq 'OPEN' -and [bool]$prResult.Map['feature/x'].is_draft -eq $true -and [string]$prResult.Map['feature/x'].branch_description -eq 'Newer open marker') ('number=' + [int]$prResult.Map['feature/x'].number + ' state=' + [string]$prResult.Map['feature/x'].state + ' draft=' + [string]$prResult.Map['feature/x'].is_draft + ' marker=[' + [string]$prResult.Map['feature/x'].branch_description + ']')
+    Test-Check 'PR map: updated_at is normalised to a UTC ISO string ending in Z' ([string]$prResult.Map['feature/x'].updated_at -match 'Z$') ('updated_at=[' + [string]$prResult.Map['feature/x'].updated_at + ']')
+    Test-Check 'PR marker: absent marker -> empty branch_description' ([string]$prResult.Map['title-only'].branch_description -eq '')
+    Test-Check 'PR marker: first non-empty marker line wins, key is case-insensitive' ([string]$prResult.Map['marker-order'].branch_description -eq 'First non-empty marker') ('marker=[' + [string]$prResult.Map['marker-order'].branch_description + ']')
+    Test-Check 'PR marker: HTML-comment form "<!-- Branch-Description: ... -->" is accepted' ([string]$prResult.Map['html-marker'].branch_description -eq 'HTML comment marker') ('marker=[' + [string]$prResult.Map['html-marker'].branch_description + ']')
+    Test-Check 'PR map: headRefName keys are case-sensitive (BETA and beta are distinct keys)' ($prResult.Map.ContainsKey('BETA') -and $prResult.Map.ContainsKey('beta') -and [string]$prResult.Map['BETA'].branch_description -eq 'Wrong case marker' -and [int]$prResult.Map['beta'].number -eq 10) ('BETA=' + [int]$prResult.Map['BETA'].number + ' beta=' + [int]$prResult.Map['beta'].number)
+
+    Set-FakeGhFixture -Mode 'fail'
+    $prEmptySlug = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug ''
+    Test-Check 'PR map: empty slug -> no gh call, empty map and no error' ([string]$prEmptySlug.Error -eq '' -and $prEmptySlug.Map.Count -eq 0)
+    $prFail = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug 'owner/repo'
+    Test-Check 'PR map: gh failure -> empty map and an error containing gh output' ([string]$prFail.Error -match 'gh pr list failed' -and [string]$prFail.Error -match 'fake gh: not logged in' -and $prFail.Map.Count -eq 0) ('error=[' + [string]$prFail.Error + ']')
+    Set-FakeGhFixture -Mode 'garbage'
+    $prGarbage = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug 'owner/repo'
+    Test-Check 'PR map: non-JSON gh output -> empty map and a clear error' ([string]$prGarbage.Error -eq 'gh returned no pull-request JSON' -and $prGarbage.Map.Count -eq 0) ('error=[' + [string]$prGarbage.Error + ']')
+    Set-FakeGhFixture -Mode 'badjson'
+    $prBadJson = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug 'owner/repo'
+    Test-Check 'PR map: malformed JSON -> empty map and a clear error' ([string]$prBadJson.Error -eq 'could not parse the gh pull-request JSON' -and $prBadJson.Map.Count -eq 0) ('error=[' + [string]$prBadJson.Error + ']')
+    Set-FakeGhFixture -Mode 'empty'
+    $prEmptyList = Get-GitHubPullRequestMap -GhExe $script:FakeGhPath -Slug 'owner/repo'
+    Test-Check "PR map: gh returns [] -> empty map and no error" ([string]$prEmptyList.Error -eq '' -and $prEmptyList.Map.Count -eq 0)
+    Set-FakeGhFixture -PullRequests $prData
+    $prMissingGh = Get-GitHubPullRequestMap -GhExe (Join-Path $dmCase.Dir 'no-such-gh') -Slug 'owner/repo'
+    Test-Check 'PR map: missing gh executable -> empty map and an error' ([string]$prMissingGh.Error -ne '' -and $prMissingGh.Map.Count -eq 0) ('error=[' + [string]$prMissingGh.Error + ']')
+    $prNoGh = Get-GitHubPullRequestMap -GhExe '' -Slug 'owner/repo'
+    Test-Check 'PR map: empty GhExe -> empty map and the gh-not-available error' ([string]$prNoGh.Error -eq 'gh is not available for pull-request descriptions' -and $prNoGh.Map.Count -eq 0) ('error=[' + [string]$prNoGh.Error + ']')
+
+    # =======================================================================
+    Test-Section 'v0.0030 Get-BranchListing: enriched local + remote, PR info, notes, failure tolerance'
+    # =======================================================================
+    $blCase = New-WriteCase 'desc-listing'
+    Add-DescriptionRemoteBranches -Case $blCase
+    $blBaseTip = Get-RefCommit -RepoPath $blCase.Remote -Ref 'refs/heads/2022'
+    [void](Invoke-LibCreate -Case $blCase -Name 'l-plain' -From '2022')
+    Add-LocalCommit -BranchRepo $blCase.BranchRepo -Branch 'l-plain' -FilePath 'l-plain.txt' -Content 'l plain content' -Message 'l plain commit'
+    Add-LocalBranchAt -BranchRepo $blCase.BranchRepo -Branch 'l-file' -Ref $blBaseTip
+    Add-LocalCommit -BranchRepo $blCase.BranchRepo -Branch 'l-file' -FilePath '.github/branch-description.md' -Content 'Local file description' -Message 'l file commit'
+    Add-LocalBranchAt -BranchRepo $blCase.BranchRepo -Branch 'l-note' -Ref $blBaseTip
+    Add-LocalCommit -BranchRepo $blCase.BranchRepo -Branch 'l-note' -FilePath 'l-note.txt' -Content 'l note content' -Message 'l note commit'
+    [void](Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -Name 'l-note' -Description 'Local note text')
+    [void](Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -Name 'note-file' -Description 'Remote note over file' -Remote)
+    Set-FakeGhFixture -PullRequests (Get-FakePullRequestData)
+    $bl = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe $script:FakeGhPath -PrRepoSlug 'owner/repo'
+    $blLocal = @{}
+    foreach ($entry in @($bl.Local)) { $blLocal[[string]$entry.Name] = $entry }
+    $blRemote = @{}
+    foreach ($entry in @($bl.Remote)) { $blRemote[[string]$entry.Name] = $entry }
+    Test-Check 'listing: top-level fields (repo url, branch repo, exists, counts, no errors)' ([string]$bl.RepoUrl -eq $blCase.RemoteUrl -and [string]$bl.BranchRepo -eq $blCase.BranchRepo -and [bool]$bl.BranchRepoExists -eq $true -and @($bl.Local).Count -eq 3 -and @($bl.Remote).Count -eq 25 -and [string]$bl.RemoteError -eq '' -and [string]$bl.PrError -eq '') ('local=' + @($bl.Local).Count + ' remote=' + @($bl.Remote).Count + ' remoteError=[' + [string]$bl.RemoteError + '] prError=[' + [string]$bl.PrError + ']')
+    Test-Check 'listing local: plain branch -> commit subject, source commit, no Pr property' ([string]$blLocal['l-plain'].Description -eq 'l plain commit' -and [string]$blLocal['l-plain'].DescriptionSource -eq 'commit' -and [string]$blLocal['l-plain'].Author -eq 'tests' -and [string]$blLocal['l-plain'].Date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$' -and $blLocal['l-plain'].PSObject.Properties.Name -notcontains 'Pr') ('desc=[' + [string]$blLocal['l-plain'].Description + '] source=' + [string]$blLocal['l-plain'].DescriptionSource)
+    Test-Check 'listing local: description file branch -> file source + description_file' ([string]$blLocal['l-file'].Description -eq 'Local file description' -and [string]$blLocal['l-file'].DescriptionSource -eq 'file' -and [string]$blLocal['l-file'].DescriptionFile -eq '.github/branch-description.md' -and [string]$blLocal['l-file'].Subject -eq 'l file commit')
+    Test-Check 'listing local: note branch -> note source, raw note exposed' ([string]$blLocal['l-note'].Note -eq 'Local note text' -and [string]$blLocal['l-note'].Description -eq 'Local note text' -and [string]$blLocal['l-note'].DescriptionSource -eq 'note' -and [string]$blLocal['l-note'].DescriptionFile -eq '')
+
+    $blBeta = $blRemote['beta']
+    Test-Check 'listing remote beta: PR marker description wins; PR object attached; automatic summary kept' ([string]$blBeta.Description -eq 'Marker for beta' -and [string]$blBeta.DescriptionSource -eq 'pr-marker' -and [string]$blBeta.Subject -eq 'beta commit' -and [string]$blBeta.Author -eq 'tests' -and [string]$blBeta.Date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$' -and [string]$blBeta.Note -eq '' -and [string]$blBeta.DescriptionFile -eq '') ('desc=[' + [string]$blBeta.Description + '] source=' + [string]$blBeta.DescriptionSource + ' subject=[' + [string]$blBeta.Subject + ']')
+    Test-Check 'listing remote beta: PR object fields (number/title/state/is_draft/url/branch_description)' ($null -ne $blBeta.Pr -and [int]$blBeta.Pr.number -eq 10 -and [string]$blBeta.Pr.title -eq 'Beta open PR' -and [string]$blBeta.Pr.state -eq 'OPEN' -and [bool]$blBeta.Pr.is_draft -eq $false -and [string]$blBeta.Pr.url -eq 'https://example.invalid/pr/10' -and [string]$blBeta.Pr.branch_description -eq 'Marker for beta')
+    $blGamma = $blRemote['gamma']
+    Test-Check 'listing remote gamma: OPEN draft PR chosen, description falls back to the PR title (source pr-title)' ([string]$blGamma.Description -eq 'Gamma open draft PR' -and [string]$blGamma.DescriptionSource -eq 'pr-title' -and $null -ne $blGamma.Pr -and [int]$blGamma.Pr.number -eq 13 -and [string]$blGamma.Pr.state -eq 'OPEN' -and [bool]$blGamma.Pr.is_draft -eq $true) ('desc=[' + [string]$blGamma.Description + '] source=' + [string]$blGamma.DescriptionSource)
+    $blDelta = $blRemote['delta']
+    Test-Check 'listing remote delta: newest CLOSED PR chosen (#14), marker description (pr-marker)' ([int]$blDelta.Pr.number -eq 14 -and [string]$blDelta.Pr.state -eq 'CLOSED' -and [string]$blDelta.Description -eq 'Delta closed marker' -and [string]$blDelta.DescriptionSource -eq 'pr-marker') ('pr=' + [int]$blDelta.Pr.number + ' desc=[' + [string]$blDelta.Description + ']')
+    Test-Check 'listing remote feature/x: newest OPEN PR wins among multiple OPENs and beats a newer MERGED PR (pr-marker)' ([string]$blRemote['feature/x'].Description -eq 'Newer open marker' -and [string]$blRemote['feature/x'].DescriptionSource -eq 'pr-marker' -and $null -ne $blRemote['feature/x'].Pr -and [int]$blRemote['feature/x'].Pr.number -eq 23 -and [string]$blRemote['feature/x'].Pr.state -eq 'OPEN' -and [bool]$blRemote['feature/x'].Pr.is_draft -eq $true -and [string]$blRemote['feature/x'].Subject -eq 'feature x commit') ('desc=[' + [string]$blRemote['feature/x'].Description + '] pr=' + [int]$blRemote['feature/x'].Pr.number + ' subject=[' + [string]$blRemote['feature/x'].Subject + ']')
+    Test-Check 'listing remote title-only: PR title fallback (pr-title)' ([string]$blRemote['title-only'].Description -eq 'Title only PR' -and [string]$blRemote['title-only'].DescriptionSource -eq 'pr-title' -and [int]$blRemote['title-only'].Pr.number -eq 16)
+    Test-Check 'listing remote marker-file: PR marker beats the description file; description_file still reported' ([string]$blRemote['marker-file'].Description -eq 'Marker wins over file' -and [string]$blRemote['marker-file'].DescriptionSource -eq 'pr-marker' -and [string]$blRemote['marker-file'].DescriptionFile -eq '.github/branch-description.md') ('desc=[' + [string]$blRemote['marker-file'].Description + '] source=' + [string]$blRemote['marker-file'].DescriptionSource + ' file=[' + [string]$blRemote['marker-file'].DescriptionFile + ']')
+    Test-Check 'listing remote title-file: description file beats the PR title; description_source file' ([string]$blRemote['title-file'].Description -eq 'File description for title-file' -and [string]$blRemote['title-file'].DescriptionSource -eq 'file' -and [string]$blRemote['title-file'].DescriptionFile -eq '.github/branch-description.md' -and [int]$blRemote['title-file'].Pr.number -eq 18) ('desc=[' + [string]$blRemote['title-file'].Description + '] source=' + [string]$blRemote['title-file'].DescriptionSource)
+    Test-Check 'listing remote note-file: remote note beats the description file and PR title' ([string]$blRemote['note-file'].Note -eq 'Remote note over file' -and [string]$blRemote['note-file'].Description -eq 'Remote note over file' -and [string]$blRemote['note-file'].DescriptionSource -eq 'note' -and [string]$blRemote['note-file'].DescriptionFile -eq '.github/branch-description.md') ('note=[' + [string]$blRemote['note-file'].Note + '] source=' + [string]$blRemote['note-file'].DescriptionSource)
+    Test-Check 'listing remote html-marker: HTML-comment marker description; no description file' ([string]$blRemote['html-marker'].Description -eq 'HTML comment marker' -and [string]$blRemote['html-marker'].DescriptionSource -eq 'pr-marker' -and [string]$blRemote['html-marker'].DescriptionFile -eq '' -and [int]$blRemote['html-marker'].Pr.number -eq 20)
+    Test-Check 'listing remote marker-order: first non-empty marker line wins' ([string]$blRemote['marker-order'].Description -eq 'First non-empty marker' -and [string]$blRemote['marker-order'].DescriptionSource -eq 'pr-marker')
+    Test-Check 'listing remote file-desc: no PR -> pr is null; description file wins (source file)' ($null -eq $blRemote['file-desc'].Pr -and [string]$blRemote['file-desc'].Description -eq 'File description for file-desc' -and [string]$blRemote['file-desc'].DescriptionSource -eq 'file' -and [string]$blRemote['file-desc'].DescriptionFile -eq '.github/branch-description.md')
+    Test-Check 'listing remote file-long: 4000-char cap; source file' (([string]$blRemote['file-long'].Description).Length -eq 4000 -and ([string]$blRemote['file-long'].Description) -eq ('x' * 4000) -and [string]$blRemote['file-long'].DescriptionSource -eq 'file')
+    Test-Check 'listing remote simple: no PR, no file -> commit subject fallback; pr null' ($null -eq $blRemote['simple'].Pr -and [string]$blRemote['simple'].Description -eq 'simple commit' -and [string]$blRemote['simple'].DescriptionSource -eq 'commit' -and [string]$blRemote['simple'].DescriptionFile -eq '')
+    Test-Check 'listing remote: headRefName match is case-sensitive (PR for BETA does not attach to beta)' ([int]$blRemote['beta'].Pr.number -eq 10 -and [string]$blRemote['beta'].Pr.branch_description -eq 'Marker for beta')
+
+    # Without a slug on a local-path remote there is no PR lookup at all.
+    $blNoPr = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe $script:FakeGhPath
+    $blNoPrRemote = @{}
+    foreach ($entry in @($blNoPr.Remote)) { $blNoPrRemote[[string]$entry.Name] = $entry }
+    Test-Check 'listing with no PR slug: PrError empty, pr null, PR inputs not used (beta -> commit subject)' ([string]$blNoPr.PrError -eq '' -and $null -eq $blNoPrRemote['beta'].Pr -and [string]$blNoPrRemote['beta'].Description -eq 'beta commit' -and [string]$blNoPrRemote['beta'].DescriptionSource -eq 'commit' -and [string]$blNoPrRemote['file-desc'].Description -eq 'File description for file-desc')
+
+    # PR failures are tolerated: local + remote lists and descriptions stay, pr null, PrError set.
+    Set-FakeGhFixture -Mode 'fail'
+    $blPrFail = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe $script:FakeGhPath -PrRepoSlug 'owner/repo'
+    $blPrFailLocal = @{}
+    foreach ($entry in @($blPrFail.Local)) { $blPrFailLocal[[string]$entry.Name] = $entry }
+    $blPrFailRemote = @{}
+    foreach ($entry in @($blPrFail.Remote)) { $blPrFailRemote[[string]$entry.Name] = $entry }
+    Test-Check 'listing PR failure: PrError set, no RemoteError, local and remote still fully listed' ([string]$blPrFail.PrError -match 'gh pr list failed' -and [string]$blPrFail.RemoteError -eq '' -and @($blPrFail.Local).Count -eq 3 -and @($blPrFail.Remote).Count -eq 25 -and [string]$blPrFailLocal['l-note'].Description -eq 'Local note text') ('prError=[' + [string]$blPrFail.PrError + '] remoteError=[' + [string]$blPrFail.RemoteError + ']')
+    Test-Check 'listing PR failure: remote beta has pr null and falls back to the commit subject; file-desc keeps its file' ($null -eq $blPrFailRemote['beta'].Pr -and [string]$blPrFailRemote['beta'].Description -eq 'beta commit' -and [string]$blPrFailRemote['beta'].DescriptionSource -eq 'commit' -and [string]$blPrFailRemote['file-desc'].Description -eq 'File description for file-desc' -and [string]$blPrFailRemote['note-file'].Description -eq 'Remote note over file')
+    $blNoGh = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe (Join-Path $blCase.Dir 'no-such-gh') -PrRepoSlug 'owner/repo'
+    Test-Check 'listing with missing gh executable: PrError is the gh-not-available message, remote still listed with pr null' ([string]$blNoGh.PrError -eq 'gh is not available for pull-request descriptions (install the GitHub CLI: gh)' -and @($blNoGh.Remote).Count -eq 25 -and @($blNoGh.Local).Count -eq 3) ('prError=[' + [string]$blNoGh.PrError + ']')
+    $blEmptyGh = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe '' -PrRepoSlug 'owner/repo'
+    Test-Check 'listing with empty GhExe: PrError says gh is not available' ([string]$blEmptyGh.PrError -match 'gh is not available for pull-request descriptions')
+    Set-FakeGhFixture -PullRequests (Get-FakePullRequestData)
+
+    # Missing branch repo: local empty, remote + metadata + PR still listed, nothing created.
+    $blMissingPath = $blCase.BranchRepo + '-missing'
+    $blMissing = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blMissingPath -RepoUrl $blCase.RemoteUrl -GhExe $script:FakeGhPath -PrRepoSlug 'owner/repo'
+    $blMissingRemote = @{}
+    foreach ($entry in @($blMissing.Remote)) { $blMissingRemote[[string]$entry.Name] = $entry }
+    Test-Check 'listing with missing branch repo: BranchRepoExists false, local empty, remote enriched, repo not created' ([bool]$blMissing.BranchRepoExists -eq $false -and @($blMissing.Local).Count -eq 0 -and @($blMissing.Remote).Count -eq 25 -and [string]$blMissing.PrError -eq '' -and [string]$blMissing.RemoteError -eq '' -and -not (Test-Path -LiteralPath $blMissingPath))
+    Test-Check 'listing with missing branch repo: remote PR/description still resolved (beta pr-marker, file-desc file)' ($null -ne $blMissingRemote['beta'].Pr -and [string]$blMissingRemote['beta'].Description -eq 'Marker for beta' -and [string]$blMissingRemote['file-desc'].Description -eq 'File description for file-desc')
+
+    # Unreachable remote: local branches still listed; RemoteError set; PR lookup still attempted.
+    $blOffline = Get-BranchListing -GitExe $script:GitExe -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.OfflineUrl -GhExe $script:FakeGhPath -PrRepoSlug 'owner/repo'
+    Test-Check 'listing with unreachable remote: RemoteError set, remote empty, local branches still listed, PrError empty (fake gh works)' ([string]$blOffline.RemoteError -match 'cannot list remote branches from' -and @($blOffline.Remote).Count -eq 0 -and @($blOffline.Local).Count -eq 3 -and [string]$blOffline.PrError -eq '') ('remoteError=[' + [string]$blOffline.RemoteError + '] prError=[' + [string]$blOffline.PrError + ']')
+
+    # Metadata failure while ls-remote still works (fake git shim, Unix only): remote names kept,
+    # summary empty, notes/PR still resolved, local branches unaffected.
+    if (-not $script:CanShimGit) {
+        Write-Host '  skipped: metadata-failure-with-remote-names checks need the Unix fake git shim.'
+    } else {
+        $env:M2TW_TEST_FAIL_METADATA = $blCase.Remote
+        try {
+            $blMetaFail = Get-BranchListing -GitExe $script:FakeGitPath -BranchRepoPath $blCase.BranchRepo -RepoUrl $blCase.RemoteUrl -GhExe $script:FakeGhPath -PrRepoSlug 'owner/repo'
+        } finally {
+            Remove-Item -Path 'Env:M2TW_TEST_FAIL_METADATA' -ErrorAction SilentlyContinue
+        }
+        $blMetaFailLocal = @{}
+        foreach ($entry in @($blMetaFail.Local)) { $blMetaFailLocal[[string]$entry.Name] = $entry }
+        $blMetaFailRemote = @{}
+        foreach ($entry in @($blMetaFail.Remote)) { $blMetaFailRemote[[string]$entry.Name] = $entry }
+        Test-Check 'metadata failure: RemoteError set, PrError empty, local branches fully enriched, remote names still listed' ([string]$blMetaFail.RemoteError -ne '' -and [string]$blMetaFail.PrError -eq '' -and @($blMetaFail.Local).Count -eq 3 -and @($blMetaFail.Remote).Count -eq 25 -and [string]$blMetaFailLocal['l-file'].Description -eq 'Local file description' -and [string]$blMetaFailLocal['l-note'].Description -eq 'Local note text') ('remoteError=[' + [string]$blMetaFail.RemoteError + '] remote=' + @($blMetaFail.Remote).Count)
+        Test-Check 'metadata failure: remote summaries are empty (Subject/Author/Date) and description_file empty without metadata' ([string]$blMetaFailRemote['beta'].Subject -eq '' -and [string]$blMetaFailRemote['beta'].Author -eq '' -and [string]$blMetaFailRemote['beta'].Date -eq '' -and [string]$blMetaFailRemote['file-desc'].DescriptionFile -eq '' -and [string]$blMetaFailRemote['file-desc'].Description -eq '')
+        Test-Check 'metadata failure: PR marker still wins over the missing metadata (beta -> Marker for beta, pr-marker)' ([string]$blMetaFailRemote['beta'].Description -eq 'Marker for beta' -and [string]$blMetaFailRemote['beta'].DescriptionSource -eq 'pr-marker' -and $null -ne $blMetaFailRemote['beta'].Pr)
+        Test-Check 'metadata failure: PR title still works without metadata (gamma -> Gamma open draft PR, pr-title)' ([string]$blMetaFailRemote['gamma'].Description -eq 'Gamma open draft PR' -and [string]$blMetaFailRemote['gamma'].DescriptionSource -eq 'pr-title')
+        Test-Check 'metadata failure: remote note still works without metadata (note-file -> Remote note over file, note)' ([string]$blMetaFailRemote['note-file'].Description -eq 'Remote note over file' -and [string]$blMetaFailRemote['note-file'].DescriptionSource -eq 'note' -and [string]$blMetaFailRemote['note-file'].Note -eq 'Remote note over file')
+        Test-Check "metadata failure: remote branch with no note/PR/file/metadata yields ''/'' and pr null (simple)" ([string]$blMetaFailRemote['simple'].Description -eq '' -and [string]$blMetaFailRemote['simple'].DescriptionSource -eq '' -and $null -eq $blMetaFailRemote['simple'].Pr -and [string]$blMetaFailRemote['simple'].DescriptionFile -eq '') ('desc=[' + [string]$blMetaFailRemote['simple'].Description + '] source=[' + [string]$blMetaFailRemote['simple'].DescriptionSource + ']')
+        Test-Check 'metadata failure: remote commit/short names still come from ls-remote' ([string]$blMetaFailRemote['beta'].Commit -ne '' -and ([string]$blMetaFailRemote['beta'].Short).Length -eq 8 -and [string]$blMetaFailRemote['beta'].Name -eq 'beta')
+    }
+
+    # =======================================================================
+    Test-Section 'v0.0030 Set-BranchDescriptionNote: local/remote set + clear, validation, lock'
+    # =======================================================================
+    $sdCase = New-WriteCase 'set-desc'
+    [void](Invoke-LibCreate -Case $sdCase -Name 'seed' -From '2022')
+    Add-LocalCommit -BranchRepo $sdCase.BranchRepo -Branch 'seed' -FilePath 'seed.txt' -Content 'seed content' -Message 'seed commit'
+    Add-LocalBranchAt -BranchRepo $sdCase.BranchRepo -Branch 'other-local' -Ref (Get-RefCommit -RepoPath $sdCase.Remote -Ref 'refs/heads/2022')
+    Add-LocalCommit -BranchRepo $sdCase.BranchRepo -Branch 'other-local' -FilePath 'other-local.txt' -Content 'other local content' -Message 'other local commit'
+    $sdRemoteBefore = Get-RefsText -RepoPath $sdCase.Remote
+    $sdSet = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'seed' -Description '  Seed local note  '
+    Test-Check 'set note local: result fields (actual name, Remote false, trimmed description, not cleared)' ([string]$sdSet.Name -eq 'seed' -and [bool]$sdSet.Remote -eq $false -and [string]$sdSet.Description -eq 'Seed local note' -and [bool]$sdSet.Cleared -eq $false) ('name=' + [string]$sdSet.Name + ' desc=[' + [string]$sdSet.Description + '] cleared=' + [string]$sdSet.Cleared)
+    Test-Check 'set note local: stored in branch.<name>.description and visible via Get-LocalBranches' ((Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.seed.description')) -eq 'Seed local note' -and [string]@(Get-LocalBranches -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo | Where-Object { $_.Name -eq 'seed' })[0].Note -eq 'Seed local note' -and [string]@(Get-LocalBranches -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo | Where-Object { $_.Name -eq 'seed' })[0].DescriptionSource -eq 'note')
+    Test-Check 'set note local: no remote write and no remote note key' ((Get-RefsText -RepoPath $sdCase.Remote) -eq $sdRemoteBefore -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.seed.description')) -eq '')
+    $sdCaseName = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'SEED' -Description 'Seed note case-insensitive'
+    Test-Check 'set note local: branch name is matched case-insensitively and the actual name is used' ([string]$sdCaseName.Name -eq 'seed' -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.seed.description')) -eq 'Seed note case-insensitive')
+    $sdMultiline = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'other-local' -Description "  line one`nline two  "
+    Test-Check 'set note local: newlines collapse to spaces and text is trimmed' ([string]$sdMultiline.Description -eq 'line one line two' -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.other-local.description')) -eq 'line one line two') ('desc=[' + [string]$sdMultiline.Description + ']')
+    $sdLong = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'other-local' -Description ('y' * 4100)
+    Test-Check 'set note local: description is capped at 4000 characters' (([string]$sdLong.Description).Length -eq 4000 -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.other-local.description')).Length -eq 4000)
+    $sdClear = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'seed' -Description ''
+    Test-Check 'clear note local: result Cleared true, description empty, config key removed, description falls back to subject' ([bool]$sdClear.Cleared -eq $true -and [string]$sdClear.Description -eq '' -and [string]$sdClear.Name -eq 'seed' -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.seed.description')) -eq '' -and [string]@(Get-LocalBranches -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo | Where-Object { $_.Name -eq 'seed' })[0].DescriptionSource -eq 'commit') ('cleared=' + [string]$sdClear.Cleared + ' source=' + [string]@(Get-LocalBranches -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo | Where-Object { $_.Name -eq 'seed' })[0].DescriptionSource)
+    $sdClearAgain = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'seed' -Description ''
+    Test-Check 'clear note local: clearing an absent note is still a success (Cleared true)' ([bool]$sdClearAgain.Cleared -eq $true -and [string]$sdClearAgain.Description -eq '')
+
+    $sdRemoteSet = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'beta' -Description 'Remote beta note' -Remote
+    Test-Check 'set note remote: result fields and m2tw-remote.<name>.description key; no remote write' ([string]$sdRemoteSet.Name -eq 'beta' -and [bool]$sdRemoteSet.Remote -eq $true -and [string]$sdRemoteSet.Description -eq 'Remote beta note' -and [bool]$sdRemoteSet.Cleared -eq $false -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq 'Remote beta note' -and (Get-RefsText -RepoPath $sdCase.Remote) -eq $sdRemoteBefore)
+    $sdRemoteClear = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'beta' -Description '' -Remote
+    Test-Check 'clear note remote: Cleared true and config key removed' ([bool]$sdRemoteClear.Cleared -eq $true -and [bool]$sdRemoteClear.Remote -eq $true -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq '')
+    $sdGhost = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'ghost-branch' -Description 'Ghost note' -Remote
+    Test-Check 'set note remote: no remote lookup is needed (note for a branch not on the remote is allowed)' ([string]$sdGhost.Name -eq 'ghost-branch' -and [bool]$sdGhost.Remote -eq $true -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.ghost-branch.description')) -eq 'Ghost note' -and (Get-RefsText -RepoPath $sdCase.Remote) -eq $sdRemoteBefore)
+
+    $sdInvalid = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name '-bad' -Description 'x' }
+    Test-Check 'set note: invalid name -> ExitCode 2' ($sdInvalid.Threw -and $sdInvalid.ExitCode -eq 2 -and $sdInvalid.Message -match 'invalid branch name: -bad') (Get-ThrowDetail $sdInvalid)
+    $sdMissingLocal = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'no-such-local' -Description 'x' }
+    Test-Check 'set note local: missing local branch -> ExitCode 2 with a clear message and hint' ($sdMissingLocal.Threw -and $sdMissingLocal.ExitCode -eq 2 -and $sdMissingLocal.Message -match "local branch 'no-such-local' does not exist in" -and (Get-ThrownHintText $sdMissingLocal) -match 'Create the branch first') (Get-ThrowDetail $sdMissingLocal)
+    Test-Check 'set note: refused notes do not create config keys' ((Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get-regexp', 'description$')) -notmatch 'no-such-local' -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get-regexp', 'description$')) -notmatch 'bad')
+
+    # Local note on a missing branch repo -> ExitCode 2, repo not created.
+    $sdNoRepoPath = Join-Path $sdCase.Dir 'no-such-branch-repo'
+    $sdNoRepo = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdNoRepoPath -Name 'anything' -Description 'x' }
+    Test-Check 'set note local: missing branch repo -> ExitCode 2, nothing created' ($sdNoRepo.Threw -and $sdNoRepo.ExitCode -eq 2 -and $sdNoRepo.Message -match "local branch 'anything' does not exist \(no local branch repository at" -and -not (Test-Path -LiteralPath $sdNoRepoPath)) (Get-ThrowDetail $sdNoRepo)
+
+    # Remote note on a fresh (missing) branch repo: the repo is initialised, the note is stored.
+    $sdFresh = New-WriteCase 'set-desc-fresh'
+    $sdFreshRun = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdFresh.BranchRepo -Name 'beta' -Description 'Fresh repo note' -Remote }
+    Test-Check 'set note remote on a fresh branch repo: initialises the bare repo and stores the note (no origin needed)' (-not $sdFreshRun.Threw -and (Get-BranchRepositoryState -GitExe $script:GitExe -BranchRepoPath $sdFresh.BranchRepo) -eq 'valid' -and (Get-GitText -RepoPath $sdFresh.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq 'Fresh repo note' -and (Get-GitText -RepoPath $sdFresh.BranchRepo -GitArgs @('remote')) -eq '') (Get-ThrowDetail $sdFreshRun)
+
+    # Lock busy: both local and remote notes throw ExitCode 75 and change nothing.
+    $sdHeld = Open-HeldLock -BranchRepoPath $sdCase.BranchRepo
+    try {
+        $sdHeldBefore = Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.other-local.description')
+        $sdLockLocal = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'other-local' -Description 'Locked local note' }
+        Test-Check 'set note lock busy: local note throws ExitCode 75 with the lock message/hint' ($sdLockLocal.Threw -and $sdLockLocal.ExitCode -eq 75 -and $sdLockLocal.Message -match 'another local branch operation is running' -and (Get-ThrownHintText $sdLockLocal) -match 'Wait for it to finish') (Get-ThrowDetail $sdLockLocal)
+        $sdLockRemote = Invoke-Catch { Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'beta' -Description 'Locked remote note' -Remote }
+        Test-Check 'set note lock busy: remote note throws ExitCode 75 with the lock message/hint' ($sdLockRemote.Threw -and $sdLockRemote.ExitCode -eq 75 -and $sdLockRemote.Message -match 'another local branch operation is running') (Get-ThrowDetail $sdLockRemote)
+        Test-Check 'set note lock busy: existing notes are unchanged and no new keys are written' ((Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.other-local.description')) -eq $sdHeldBefore -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq '')
+    } finally {
+        $sdHeld.Dispose()
+    }
+    $sdAfterLock = Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $sdCase.BranchRepo -Name 'other-local' -Description 'After lock note'
+    Test-Check 'set note lock released: writing a note succeeds after the lock is released' ([string]$sdAfterLock.Description -eq 'After lock note' -and (Get-GitText -RepoPath $sdCase.BranchRepo -GitArgs @('config', '--get', 'branch.other-local.description')) -eq 'After lock note')
+
+    # =======================================================================
+    Test-Section 'v0.0030 BranchOps list: enriched JSON/human, pr/pr_error, metadata failure tolerance'
+    # =======================================================================
+    $boCase = New-WriteCase 'desc-ops'
+    Add-DescriptionRemoteBranches -Case $boCase
+    $boBaseTip = Get-RefCommit -RepoPath $boCase.Remote -Ref 'refs/heads/2022'
+    [void](Invoke-LibCreate -Case $boCase -Name 'l-plain' -From '2022')
+    Add-LocalCommit -BranchRepo $boCase.BranchRepo -Branch 'l-plain' -FilePath 'l-plain.txt' -Content 'l plain content' -Message 'l plain commit'
+    Add-LocalBranchAt -BranchRepo $boCase.BranchRepo -Branch 'l-file' -Ref $boBaseTip
+    Add-LocalCommit -BranchRepo $boCase.BranchRepo -Branch 'l-file' -FilePath '.github/branch-description.md' -Content 'Local file description' -Message 'l file commit'
+    Add-LocalBranchAt -BranchRepo $boCase.BranchRepo -Branch 'l-note' -Ref $boBaseTip
+    Add-LocalCommit -BranchRepo $boCase.BranchRepo -Branch 'l-note' -FilePath 'l-note.txt' -Content 'l note content' -Message 'l note commit'
+    [void](Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $boCase.BranchRepo -Name 'l-note' -Description 'Ops local note')
+    [void](Set-BranchDescriptionNote -GitExe $script:GitExe -BranchRepoPath $boCase.BranchRepo -Name 'note-file' -Description 'Ops remote note' -Remote)
+    $boRemoteBefore = Get-RefsText -RepoPath $boCase.Remote
+    Set-FakeGhFixture -PullRequests (Get-FakePullRequestData)
+    $boListJsonRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo') -Json
+    $boListParsed = ConvertFrom-JsonText -Text $boListJsonRun.Output
+    Test-Check 'ops list v0.0030 -Json: exits 0 with parseable JSON only' ($boListJsonRun.ExitCode -eq 0 -and $boListParsed.Ok -and -not ($boListJsonRun.Output -match 'Local branches')) ('exit=' + $boListJsonRun.ExitCode + ' error=' + $boListParsed.Error + ' output=' + (Get-ShortText $boListJsonRun.Output))
+    if ($boListParsed.Ok) {
+        $bj = $boListParsed.Value
+        $bjKeys = @($bj.PSObject.Properties.Name)
+        Test-Check 'ops list -Json: old top-level keys kept and pr_error added' (($bjKeys -contains 'repo_url') -and ($bjKeys -contains 'branch_repo') -and ($bjKeys -contains 'branch_repo_exists') -and ($bjKeys -contains 'local') -and ($bjKeys -contains 'remote') -and ($bjKeys -contains 'remote_error') -and ($bjKeys -contains 'pr_error')) (($bjKeys -join ','))
+        Test-Check 'ops list -Json: counts, repo_url/branch_repo, pr_error/remote_error empty' ([string]$bj.repo_url -eq $boCase.RemoteUrl -and [string]$bj.branch_repo -eq $boCase.BranchRepo -and [bool]$bj.branch_repo_exists -eq $true -and @($bj.local).Count -eq 3 -and @($bj.remote).Count -eq 25 -and [string]$bj.remote_error -eq '' -and [string]$bj.pr_error -eq '') ('local=' + @($bj.local).Count + ' remote=' + @($bj.remote).Count + ' pr_error=[' + [string]$bj.pr_error + '] remote_error=[' + [string]$bj.remote_error + ']')
+        $bjLocal = @{}
+        foreach ($entry in @($bj.local)) { $bjLocal[[string]$entry.name] = $entry }
+        $bjRemote = @{}
+        foreach ($entry in @($bj.remote)) { $bjRemote[[string]$entry.name] = $entry }
+        $bjLocalKeys = @($bjLocal['l-note'].PSObject.Properties.Name)
+        Test-Check 'ops list -Json: local entry keys (enriched) and no pr key' (($bjLocalKeys -contains 'name') -and ($bjLocalKeys -contains 'commit') -and ($bjLocalKeys -contains 'short') -and ($bjLocalKeys -contains 'subject') -and ($bjLocalKeys -contains 'author') -and ($bjLocalKeys -contains 'date') -and ($bjLocalKeys -contains 'note') -and ($bjLocalKeys -contains 'description') -and ($bjLocalKeys -contains 'description_source') -and ($bjLocalKeys -contains 'description_file') -and ($bjLocalKeys -notcontains 'pr')) (($bjLocalKeys -join ','))
+        Test-Check 'ops list -Json: local l-note (note source) and l-file (file source) and l-plain (commit source)' ([string]$bjLocal['l-note'].note -eq 'Ops local note' -and [string]$bjLocal['l-note'].description -eq 'Ops local note' -and [string]$bjLocal['l-note'].description_source -eq 'note' -and [string]$bjLocal['l-file'].description -eq 'Local file description' -and [string]$bjLocal['l-file'].description_source -eq 'file' -and [string]$bjLocal['l-file'].description_file -eq '.github/branch-description.md' -and [string]$bjLocal['l-plain'].description -eq 'l plain commit' -and [string]$bjLocal['l-plain'].description_source -eq 'commit' -and [string]$bjLocal['l-plain'].description_file -eq '') ('l-note=[' + [string]$bjLocal['l-note'].description + '/' + [string]$bjLocal['l-note'].description_source + '] l-file=[' + [string]$bjLocal['l-file'].description + '/' + [string]$bjLocal['l-file'].description_source + ']')
+        Test-Check 'ops list -Json: local author/date present and date is ISO-like' ([string]$bjLocal['l-plain'].author -eq 'tests' -and [string]$bjLocal['l-plain'].date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$')
+        $bjBeta = $bjRemote['beta']
+        $bjRemoteKeys = @($bjBeta.PSObject.Properties.Name)
+        Test-Check 'ops list -Json: remote entry keys (enriched + pr)' (($bjRemoteKeys -contains 'name') -and ($bjRemoteKeys -contains 'commit') -and ($bjRemoteKeys -contains 'short') -and ($bjRemoteKeys -contains 'subject') -and ($bjRemoteKeys -contains 'author') -and ($bjRemoteKeys -contains 'date') -and ($bjRemoteKeys -contains 'note') -and ($bjRemoteKeys -contains 'description') -and ($bjRemoteKeys -contains 'description_source') -and ($bjRemoteKeys -contains 'description_file') -and ($bjRemoteKeys -contains 'pr')) (($bjRemoteKeys -join ','))
+        Test-Check 'ops list -Json: remote beta has PR object + pr-marker description + summary' ([string]$bjBeta.description -eq 'Marker for beta' -and [string]$bjBeta.description_source -eq 'pr-marker' -and [string]$bjBeta.subject -eq 'beta commit' -and [string]$bjBeta.author -eq 'tests' -and [string]$bjBeta.date -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}$' -and [string]$bjBeta.note -eq '' -and [string]$bjBeta.description_file -eq '' -and $null -ne $bjBeta.pr -and [int]$bjBeta.pr.number -eq 10 -and [string]$bjBeta.pr.title -eq 'Beta open PR' -and [string]$bjBeta.pr.state -eq 'OPEN' -and [bool]$bjBeta.pr.is_draft -eq $false -and [string]$bjBeta.pr.url -eq 'https://example.invalid/pr/10' -and [string]$bjBeta.pr.branch_description -eq 'Marker for beta') ('desc=[' + [string]$bjBeta.description + '] source=' + [string]$bjBeta.description_source + ' pr=' + [string]$bjBeta.pr.number)
+        Test-Check 'ops list -Json: remote gamma (PR title fallback, draft PR) and delta (CLOSED newest, marker)' ([string]$bjRemote['gamma'].description -eq 'Gamma open draft PR' -and [string]$bjRemote['gamma'].description_source -eq 'pr-title' -and [bool]$bjRemote['gamma'].pr.is_draft -eq $true -and [int]$bjRemote['gamma'].pr.number -eq 13 -and [string]$bjRemote['delta'].description -eq 'Delta closed marker' -and [string]$bjRemote['delta'].description_source -eq 'pr-marker' -and [int]$bjRemote['delta'].pr.number -eq 14 -and [string]$bjRemote['delta'].pr.state -eq 'CLOSED')
+        Test-Check 'ops list -Json: remote title-file (file source) and note-file (note source); marker-file (pr-marker + description_file)' ([string]$bjRemote['title-file'].description -eq 'File description for title-file' -and [string]$bjRemote['title-file'].description_source -eq 'file' -and [string]$bjRemote['title-file'].description_file -eq '.github/branch-description.md' -and [int]$bjRemote['title-file'].pr.number -eq 18 -and [string]$bjRemote['note-file'].note -eq 'Ops remote note' -and [string]$bjRemote['note-file'].description -eq 'Ops remote note' -and [string]$bjRemote['note-file'].description_source -eq 'note' -and [string]$bjRemote['note-file'].description_file -eq '.github/branch-description.md' -and [string]$bjRemote['marker-file'].description -eq 'Marker wins over file' -and [string]$bjRemote['marker-file'].description_source -eq 'pr-marker' -and [string]$bjRemote['marker-file'].description_file -eq '.github/branch-description.md')
+        Test-Check 'ops list -Json: remote file-desc/simple have pr null; simple falls back to commit subject; file-desc to the file' ($null -eq $bjRemote['file-desc'].pr -and $bjRemote['file-desc'].PSObject.Properties.Name -contains 'pr' -and [string]$bjRemote['file-desc'].description -eq 'File description for file-desc' -and [string]$bjRemote['file-desc'].description_source -eq 'file' -and $null -eq $bjRemote['simple'].pr -and [string]$bjRemote['simple'].description -eq 'simple commit' -and [string]$bjRemote['simple'].description_source -eq 'commit' -and [string]$bjRemote['file-long'].description -eq ('x' * 4000) -and [string]$bjRemote['html-marker'].description -eq 'HTML comment marker' -and [string]$bjRemote['marker-order'].description -eq 'First non-empty marker')
+    } else {
+        1..9 | ForEach-Object { Test-Check ('ops list v0.0030 -Json schema check ' + $_) $false $boListParsed.Error }
+    }
+
+    $boListTextRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo')
+    Test-Check 'ops list v0.0030 (text): exits 0, headers and no warnings/ERROR' ($boListTextRun.ExitCode -eq 0 -and $boListTextRun.Output -match [regex]::Escape('Local branches (local only; in ' + $boCase.BranchRepo + '):') -and $boListTextRun.Output -match [regex]::Escape('Remote branches (' + $boCase.RemoteUrl + '):') -and -not ($boListTextRun.Output -match 'warning:') -and -not ($boListTextRun.Output -match '(?m)^ERROR: ')) ('exit=' + $boListTextRun.ExitCode + ' output=' + (Get-ShortText $boListTextRun.Output))
+    Test-Check 'ops list v0.0030 (text): local lines show description (note, file, commit subject)' ($boListTextRun.Output -match 'l-note\s+[0-9a-f]{8}\s+Ops local note' -and $boListTextRun.Output -match 'l-file\s+[0-9a-f]{8}\s+Local file description' -and $boListTextRun.Output -match 'l-plain\s+[0-9a-f]{8}\s+l plain commit') (Get-ShortText $boListTextRun.Output)
+    Test-Check 'ops list v0.0030 (text): remote lines show the resolved description (marker, PR title, file, note, commit subject)' ($boListTextRun.Output -match 'beta\s+[0-9a-f]{8}\s+Marker for beta' -and $boListTextRun.Output -match 'gamma\s+[0-9a-f]{8}\s+Gamma open draft PR' -and $boListTextRun.Output -match 'delta\s+[0-9a-f]{8}\s+Delta closed marker' -and $boListTextRun.Output -match 'file-desc\s+[0-9a-f]{8}\s+File description for file-desc' -and $boListTextRun.Output -match 'note-file\s+[0-9a-f]{8}\s+Ops remote note' -and $boListTextRun.Output -match 'simple\s+[0-9a-f]{8}\s+simple commit' -and $boListTextRun.Output -match 'title-file\s+[0-9a-f]{8}\s+File description for title-file') (Get-ShortText $boListTextRun.Output)
+
+    # PR failure: still exit 0; pr null; pr_error + human warning; descriptions fall back.
+    Set-FakeGhFixture -Mode 'fail'
+    $boPrFailRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo') -Json
+    $boPrFailParsed = ConvertFrom-JsonText -Text $boPrFailRun.Output
+    Test-Check 'ops list -Json PR failure: exits 0 with parseable JSON, pr_error set, remote_error empty' ($boPrFailRun.ExitCode -eq 0 -and $boPrFailParsed.Ok -and [string]$boPrFailParsed.Value.pr_error -match 'gh pr list failed' -and [string]$boPrFailParsed.Value.remote_error -eq '' -and @($boPrFailParsed.Value.local).Count -eq 3 -and @($boPrFailParsed.Value.remote).Count -eq 25) ('exit=' + $boPrFailRun.ExitCode + ' error=' + $boPrFailParsed.Error + ' pr_error=[' + [string]$boPrFailParsed.Value.pr_error + ']')
+    if ($boPrFailParsed.Ok) {
+        $boPF = @{}
+        foreach ($entry in @($boPrFailParsed.Value.remote)) { $boPF[[string]$entry.name] = $entry }
+        Test-Check 'ops list -Json PR failure: pr null everywhere, beta falls back to commit subject, file-desc keeps its file, note-file keeps its note' ($null -eq $boPF['beta'].pr -and [string]$boPF['beta'].description -eq 'beta commit' -and [string]$boPF['beta'].description_source -eq 'commit' -and $null -eq $boPF['gamma'].pr -and [string]$boPF['gamma'].description -eq 'gamma commit' -and [string]$boPF['file-desc'].description -eq 'File description for file-desc' -and [string]$boPF['note-file'].description -eq 'Ops remote note' -and [string]$boPF['simple'].description -eq 'simple commit') ('beta=[' + [string]$boPF['beta'].description + '/' + [string]$boPF['beta'].description_source + ']')
+    } else {
+        Test-Check 'ops list -Json PR failure: pr null everywhere, beta falls back to commit subject, file-desc keeps its file, note-file keeps its note' $false $boPrFailParsed.Error
+    }
+    $boPrFailText = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo')
+    Test-Check 'ops list (text) PR failure: exits 0, prints the PR warning, no ERROR, beta line falls back to commit subject' ($boPrFailText.ExitCode -eq 0 -and $boPrFailText.Output -match 'warning: pull-request descriptions are unavailable: gh pr list failed: fake gh: not logged in' -and -not ($boPrFailText.Output -match '(?m)^ERROR: ') -and $boPrFailText.Output -match 'beta\s+[0-9a-f]{8}\s+beta commit' -and $boPrFailText.Output -match 'l-note\s+[0-9a-f]{8}\s+Ops local note') ('exit=' + $boPrFailText.ExitCode + ' output=' + (Get-ShortText $boPrFailText.Output))
+
+    # Missing gh executable via BranchOps.
+    $boMissingGhRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', (Join-Path $boCase.Dir 'no-such-gh'), '-PrRepoSlug', 'owner/repo') -Json
+    $boMissingGhParsed = ConvertFrom-JsonText -Text $boMissingGhRun.Output
+    Test-Check 'ops list -Json with missing gh: exits 0, pr_error is the gh-not-available message, remote still listed' ($boMissingGhRun.ExitCode -eq 0 -and $boMissingGhParsed.Ok -and [string]$boMissingGhParsed.Value.pr_error -eq 'gh is not available for pull-request descriptions (install the GitHub CLI: gh)' -and @($boMissingGhParsed.Value.remote).Count -eq 25) ('exit=' + $boMissingGhRun.ExitCode + ' pr_error=[' + [string]$boMissingGhParsed.Value.pr_error + ']')
+
+    # No slug for a local-path remote: no PR call even if fake gh would fail.
+    Set-FakeGhFixture -Mode 'fail'
+    $boNoSlugRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath) -Json
+    $boNoSlugParsed = ConvertFrom-JsonText -Text $boNoSlugRun.Output
+    if ($boNoSlugParsed.Ok) {
+        $boNS = @{}
+        foreach ($entry in @($boNoSlugParsed.Value.remote)) { $boNS[[string]$entry.name] = $entry }
+        Test-Check 'ops list -Json with no slug (local path): no PR lookup, pr_error empty, pr null, beta -> commit subject' ($boNoSlugRun.ExitCode -eq 0 -and [string]$boNoSlugParsed.Value.pr_error -eq '' -and $null -eq $boNS['beta'].pr -and [string]$boNS['beta'].description -eq 'beta commit' -and [string]$boNS['beta'].description_source -eq 'commit') ('pr_error=[' + [string]$boNoSlugParsed.Value.pr_error + ']')
+    } else {
+        Test-Check 'ops list -Json with no slug (local path): no PR lookup, pr_error empty, pr null, beta -> commit subject' $false $boNoSlugParsed.Error
+    }
+    Set-FakeGhFixture -PullRequests (Get-FakePullRequestData)
+    Test-Check 'ops list: reading the listing never writes to the remote' ((Get-RefsText -RepoPath $boCase.Remote) -eq $boRemoteBefore)
+
+    # Metadata failure via the fake git shim (Unix only): remote names kept, notes/PR still resolved, human fallback.
+    if (-not $script:CanShimGit) {
+        Write-Host '  skipped: BranchOps metadata-failure checks need the Unix fake git shim.'
+    } else {
+        $env:M2TW_TEST_FAIL_METADATA = $boCase.Remote
+        try {
+            $boMetaRun = Invoke-PwshFile -ScriptPath $script:BranchOpsPath -Arguments @('-Operation', 'list', '-GitExe', $script:FakeGitPath, '-BranchRepoPath', $boCase.BranchRepo, '-RepoUrl', $boCase.RemoteUrl, '-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo', '-Json')
+            $boMetaTextRun = Invoke-PwshFile -ScriptPath $script:BranchOpsPath -Arguments @('-Operation', 'list', '-GitExe', $script:FakeGitPath, '-BranchRepoPath', $boCase.BranchRepo, '-RepoUrl', $boCase.RemoteUrl, '-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo')
+        } finally {
+            Remove-Item -Path 'Env:M2TW_TEST_FAIL_METADATA' -ErrorAction SilentlyContinue
+        }
+        $boMetaParsed = ConvertFrom-JsonText -Text $boMetaRun.Output
+        Test-Check 'ops list metadata failure: exits 0 with parseable JSON, remote_error set, pr_error empty, local+remote still listed' ($boMetaRun.ExitCode -eq 0 -and $boMetaParsed.Ok -and [string]$boMetaParsed.Value.remote_error -ne '' -and [string]$boMetaParsed.Value.pr_error -eq '' -and @($boMetaParsed.Value.local).Count -eq 3 -and @($boMetaParsed.Value.remote).Count -eq 25) ('exit=' + $boMetaRun.ExitCode + ' error=' + $boMetaParsed.Error + ' remote_error=[' + [string]$boMetaParsed.Value.remote_error + ']')
+        if ($boMetaParsed.Ok) {
+            $boMF = @{}
+            foreach ($entry in @($boMetaParsed.Value.remote)) { $boMF[[string]$entry.name] = $entry }
+            Test-Check 'ops list metadata failure: remote summary empty, PR marker/title/note still resolved, no-metadata branch -> empty' ([string]$boMF['beta'].subject -eq '' -and [string]$boMF['beta'].description -eq 'Marker for beta' -and [string]$boMF['beta'].description_source -eq 'pr-marker' -and [int]$boMF['beta'].pr.number -eq 10 -and [string]$boMF['gamma'].description -eq 'Gamma open draft PR' -and [string]$boMF['gamma'].description_source -eq 'pr-title' -and [string]$boMF['note-file'].description -eq 'Ops remote note' -and [string]$boMF['note-file'].description_source -eq 'note' -and [string]$boMF['simple'].description -eq '' -and [string]$boMF['simple'].description_source -eq '' -and $null -eq $boMF['simple'].pr -and [string]$boMF['file-desc'].description -eq '' -and [string]$boMF['file-desc'].description_file -eq '') ('beta=[' + [string]$boMF['beta'].description + '/' + [string]$boMF['beta'].description_source + '] simple=[' + [string]$boMF['simple'].description + '/' + [string]$boMF['simple'].description_source + ']')
+        } else {
+            Test-Check 'ops list metadata failure: remote summary empty, PR marker/title/note still resolved, no-metadata branch -> empty' $false $boMetaParsed.Error
+        }
+        Test-Check 'ops list (text) metadata failure: exits 0, remote warning, PR warning absent, local lines fine, (no description) fallback' ($boMetaTextRun.ExitCode -eq 0 -and $boMetaTextRun.Output -match 'warning: could not list remote branches:' -and -not ($boMetaTextRun.Output -match 'warning: pull-request descriptions') -and -not ($boMetaTextRun.Output -match '(?m)^ERROR: ') -and $boMetaTextRun.Output -match 'l-note\s+[0-9a-f]{8}\s+Ops local note' -and $boMetaTextRun.Output -match 'simple\s+[0-9a-f]{8}\s+\(no description\)' -and $boMetaTextRun.Output -match 'beta\s+[0-9a-f]{8}\s+Marker for beta') ('exit=' + $boMetaTextRun.ExitCode + ' output=' + (Get-ShortText $boMetaTextRun.Output))
+    }
+
+    # Unreachable remote via BranchOps with a slug: local still listed, remote_error set, pr_error empty (fake gh ok).
+    $boOfflineRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo') -Json -RepoUrl $boCase.OfflineUrl
+    $boOfflineParsed = ConvertFrom-JsonText -Text $boOfflineRun.Output
+    Test-Check 'ops list -Json unreachable remote: exits 0, remote_error set, remote empty, local listed, pr_error empty' ($boOfflineRun.ExitCode -eq 0 -and $boOfflineParsed.Ok -and [string]$boOfflineParsed.Value.remote_error -match 'cannot list remote branches from' -and @($boOfflineParsed.Value.remote).Count -eq 0 -and @($boOfflineParsed.Value.local).Count -eq 3 -and [string]$boOfflineParsed.Value.pr_error -eq '') ('exit=' + $boOfflineRun.ExitCode + ' remote_error=[' + [string]$boOfflineParsed.Value.remote_error + '] pr_error=[' + [string]$boOfflineParsed.Value.pr_error + ']')
+
+    # =======================================================================
+    Test-Section 'v0.0030 BranchOps set-description: local/remote, clear, -Json, exit codes 0/2/75'
+    # =======================================================================
+    $boSetRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note', '-Description', 'BranchOps local note')
+    Test-Check 'ops set-description local: exits 0, prints set line, writes branch.<name>.description' ($boSetRun.ExitCode -eq 0 -and $boSetRun.Output -match "description set for local branch 'l-note'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq 'BranchOps local note') ('exit=' + $boSetRun.ExitCode + ' output=' + (Get-ShortText $boSetRun.Output))
+    Test-Check 'ops set-description local: no remote write' ((Get-RefsText -RepoPath $boCase.Remote) -eq $boRemoteBefore)
+    $boListAfterSet = Invoke-Ops -Case $boCase -Operation 'list' -Json
+    $boAfterSetParsed = ConvertFrom-JsonText -Text $boListAfterSet.Output
+    if ($boAfterSetParsed.Ok) {
+        $boAS = @{}
+        foreach ($entry in @($boAfterSetParsed.Value.local)) { $boAS[[string]$entry.name] = $entry }
+        Test-Check 'ops set-description local: listing shows the new note as description (source note)' ([string]$boAS['l-note'].note -eq 'BranchOps local note' -and [string]$boAS['l-note'].description -eq 'BranchOps local note' -and [string]$boAS['l-note'].description_source -eq 'note') ('desc=[' + [string]$boAS['l-note'].description + '] source=' + [string]$boAS['l-note'].description_source)
+    } else {
+        Test-Check 'ops set-description local: listing shows the new note as description (source note)' $false $boAfterSetParsed.Error
+    }
+    $boClearRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note', '-Description', '')
+    Test-Check 'ops set-description local clear: exits 0, prints cleared line, removes the config key' ($boClearRun.ExitCode -eq 0 -and $boClearRun.Output -match "description cleared for local branch 'l-note'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq '') ('exit=' + $boClearRun.ExitCode + ' output=' + (Get-ShortText $boClearRun.Output))
+    $boListAfterClear = Invoke-Ops -Case $boCase -Operation 'list' -Json
+    $boAfterClearParsed = ConvertFrom-JsonText -Text $boListAfterClear.Output
+    if ($boAfterClearParsed.Ok) {
+        $boAC = @{}
+        foreach ($entry in @($boAfterClearParsed.Value.local)) { $boAC[[string]$entry.name] = $entry }
+        Test-Check 'ops set-description local clear: listing falls back to the commit subject' ([string]$boAC['l-note'].note -eq '' -and [string]$boAC['l-note'].description -eq 'l note commit' -and [string]$boAC['l-note'].description_source -eq 'commit')
+    } else {
+        Test-Check 'ops set-description local clear: listing falls back to the commit subject' $false $boAfterClearParsed.Error
+    }
+    $boCaseRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'L-NOTE', '-Description', 'Case note')
+    Test-Check 'ops set-description local case-insensitive: exits 0 and prints the actual local branch name' ($boCaseRun.ExitCode -eq 0 -and $boCaseRun.Output -match "description set for local branch 'l-note'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq 'Case note') ('exit=' + $boCaseRun.ExitCode + ' output=' + (Get-ShortText $boCaseRun.Output))
+    $boJsonSetRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'L-NOTE', '-Description', 'JSON local note') -Json
+    $boJsonSetParsed = ConvertFrom-JsonText -Text $boJsonSetRun.Output
+    Test-Check 'ops set-description local -Json: exits 0 with parseable JSON only; operation/name/remote/description/cleared' ($boJsonSetRun.ExitCode -eq 0 -and $boJsonSetParsed.Ok -and -not ($boJsonSetRun.Output -match 'description set for') -and [string]$boJsonSetParsed.Value.operation -eq 'set_description' -and [string]$boJsonSetParsed.Value.name -eq 'l-note' -and [bool]$boJsonSetParsed.Value.remote -eq $false -and [string]$boJsonSetParsed.Value.description -eq 'JSON local note' -and [bool]$boJsonSetParsed.Value.cleared -eq $false) ('exit=' + $boJsonSetRun.ExitCode + ' error=' + $boJsonSetParsed.Error + ' output=' + (Get-ShortText $boJsonSetRun.Output))
+    $boJsonClearRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note', '-Description', '') -Json
+    $boJsonClearParsed = ConvertFrom-JsonText -Text $boJsonClearRun.Output
+    Test-Check "ops set-description local -Json clear: description '', cleared true, note removed" ($boJsonClearRun.ExitCode -eq 0 -and $boJsonClearParsed.Ok -and [string]$boJsonClearParsed.Value.description -eq '' -and [bool]$boJsonClearParsed.Value.cleared -eq $true -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq '') ('exit=' + $boJsonClearRun.ExitCode + ' error=' + $boJsonClearParsed.Error + ' output=' + (Get-ShortText $boJsonClearRun.Output))
+
+    # remote notes via the CLI
+    $boRemoteSetRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'beta', '-Description', 'BranchOps remote note', '-Remote')
+    Test-Check 'ops set-description remote: exits 0, prints set line, writes m2tw-remote.<name>.description, no remote write' ($boRemoteSetRun.ExitCode -eq 0 -and $boRemoteSetRun.Output -match "description set for remote branch 'beta'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq 'BranchOps remote note' -and (Get-RefsText -RepoPath $boCase.Remote) -eq $boRemoteBefore) ('exit=' + $boRemoteSetRun.ExitCode + ' output=' + (Get-ShortText $boRemoteSetRun.Output))
+    Set-FakeGhFixture -PullRequests (Get-FakePullRequestData)
+    $boRemoteListRun = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo') -Json
+    $boRemoteListParsed = ConvertFrom-JsonText -Text $boRemoteListRun.Output
+    if ($boRemoteListParsed.Ok) {
+        $boRL = @{}
+        foreach ($entry in @($boRemoteListParsed.Value.remote)) { $boRL[[string]$entry.name] = $entry }
+        Test-Check 'ops set-description remote: note wins over the PR marker; pr still present; description_file empty' ([string]$boRL['beta'].note -eq 'BranchOps remote note' -and [string]$boRL['beta'].description -eq 'BranchOps remote note' -and [string]$boRL['beta'].description_source -eq 'note' -and [int]$boRL['beta'].pr.number -eq 10 -and [string]$boRL['beta'].description_file -eq '') ('note=[' + [string]$boRL['beta'].note + '] desc=[' + [string]$boRL['beta'].description + '] source=' + [string]$boRL['beta'].description_source)
+    } else {
+        Test-Check 'ops set-description remote: note wins over the PR marker; pr still present; description_file empty' $false $boRemoteListParsed.Error
+    }
+    $boRemoteClearRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'beta', '-Description', '', '-Remote')
+    Test-Check 'ops set-description remote clear: exits 0, prints cleared line, removes the key' ($boRemoteClearRun.ExitCode -eq 0 -and $boRemoteClearRun.Output -match "description cleared for remote branch 'beta'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.beta.description')) -eq '') ('exit=' + $boRemoteClearRun.ExitCode + ' output=' + (Get-ShortText $boRemoteClearRun.Output))
+    $boRemoteList2Run = Invoke-Ops -Case $boCase -Operation 'list' -Extra @('-GhExe', $script:FakeGhPath, '-PrRepoSlug', 'owner/repo') -Json
+    $boRemoteList2Parsed = ConvertFrom-JsonText -Text $boRemoteList2Run.Output
+    if ($boRemoteList2Parsed.Ok) {
+        $boRL2 = @{}
+        foreach ($entry in @($boRemoteList2Parsed.Value.remote)) { $boRL2[[string]$entry.name] = $entry }
+        Test-Check 'ops set-description remote clear: listing falls back to the PR marker' ([string]$boRL2['beta'].note -eq '' -and [string]$boRL2['beta'].description -eq 'Marker for beta' -and [string]$boRL2['beta'].description_source -eq 'pr-marker')
+    } else {
+        Test-Check 'ops set-description remote clear: listing falls back to the PR marker' $false $boRemoteList2Parsed.Error
+    }
+    $boRemoteJsonRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'title-only', '-Description', 'Remote JSON note', '-Remote') -Json
+    $boRemoteJsonParsed = ConvertFrom-JsonText -Text $boRemoteJsonRun.Output
+    Test-Check 'ops set-description remote -Json: set -> operation/name/remote/description/cleared' ($boRemoteJsonRun.ExitCode -eq 0 -and $boRemoteJsonParsed.Ok -and [string]$boRemoteJsonParsed.Value.operation -eq 'set_description' -and [string]$boRemoteJsonParsed.Value.name -eq 'title-only' -and [bool]$boRemoteJsonParsed.Value.remote -eq $true -and [string]$boRemoteJsonParsed.Value.description -eq 'Remote JSON note' -and [bool]$boRemoteJsonParsed.Value.cleared -eq $false -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.title-only.description')) -eq 'Remote JSON note') ('exit=' + $boRemoteJsonRun.ExitCode + ' error=' + $boRemoteJsonParsed.Error + ' output=' + (Get-ShortText $boRemoteJsonRun.Output))
+    $boRemoteJsonClearRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'title-only', '-Description', '', '-Remote') -Json
+    $boRemoteJsonClearParsed = ConvertFrom-JsonText -Text $boRemoteJsonClearRun.Output
+    Test-Check "ops set-description remote -Json clear: description '', cleared true, key removed" ($boRemoteJsonClearRun.ExitCode -eq 0 -and $boRemoteJsonClearParsed.Ok -and [string]$boRemoteJsonClearParsed.Value.description -eq '' -and [bool]$boRemoteJsonClearParsed.Value.cleared -eq $true -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.title-only.description')) -eq '') ('exit=' + $boRemoteJsonClearRun.ExitCode + ' error=' + $boRemoteJsonClearParsed.Error)
+
+    # remote note with a case-variant typed name: stored under the typed name, applied case-insensitively in listings.
+    $boRemoteCaseRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'SIMPLE', '-Description', 'Remote case note', '-Remote')
+    Test-Check "ops set-description remote: typed name is kept ('SIMPLE') in the output and config key" ($boRemoteCaseRun.ExitCode -eq 0 -and $boRemoteCaseRun.Output -match "description set for remote branch 'SIMPLE'" -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.SIMPLE.description')) -eq 'Remote case note') ('exit=' + $boRemoteCaseRun.ExitCode + ' output=' + (Get-ShortText $boRemoteCaseRun.Output))
+    $boRemoteCaseListRun = Invoke-Ops -Case $boCase -Operation 'list' -Json
+    $boRemoteCaseParsed = ConvertFrom-JsonText -Text $boRemoteCaseListRun.Output
+    if ($boRemoteCaseParsed.Ok) {
+        $boRC = @{}
+        foreach ($entry in @($boRemoteCaseParsed.Value.remote)) { $boRC[[string]$entry.name] = $entry }
+        Test-Check 'ops set-description remote case-variant: listing applies the note to remote simple (case-insensitive lookup)' ([string]$boRC['simple'].note -eq 'Remote case note' -and [string]$boRC['simple'].description -eq 'Remote case note' -and [string]$boRC['simple'].description_source -eq 'note') ('note=[' + [string]$boRC['simple'].note + '] desc=[' + [string]$boRC['simple'].description + ']')
+    } else {
+        Test-Check 'ops set-description remote case-variant: listing applies the note to remote simple (case-insensitive lookup)' $false $boRemoteCaseParsed.Error
+    }
+    $boRemoteCaseClearRun = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'SIMPLE', '-Description', '', '-Remote')
+    Test-Check 'ops set-description remote case-variant clear: key removed and listing falls back to the commit subject' ($boRemoteCaseClearRun.ExitCode -eq 0 -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'm2tw-remote.SIMPLE.description')) -eq '' -and $boRemoteCaseClearRun.Output -match "description cleared for remote branch 'SIMPLE'")
+
+    # validation errors
+    $boBadName = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'bad..x', '-Description', 'x')
+    Test-Check 'ops set-description invalid name: exits 2 with ERROR invalid-name message' ($boBadName.ExitCode -eq 2 -and $boBadName.Output -match '(?m)^ERROR: ' -and $boBadName.Output -match 'invalid branch name: bad\.\.x') ('exit=' + $boBadName.ExitCode + ' output=' + (Get-ShortText $boBadName.Output))
+    $boMissingLocal = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'no-such-local', '-Description', 'x')
+    Test-Check 'ops set-description missing local branch: exits 2 with ERROR and the create-first hint' ($boMissingLocal.ExitCode -eq 2 -and $boMissingLocal.Output -match '(?m)^ERROR: ' -and $boMissingLocal.Output -match "local branch 'no-such-local' does not exist in" -and $boMissingLocal.Output -match '  - Create the branch first') ('exit=' + $boMissingLocal.ExitCode + ' output=' + (Get-ShortText $boMissingLocal.Output))
+    $boMissingName = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Description', 'x')
+    Test-Check 'ops set-description without -Name: exits 2 with ERROR and the Pass -Name hint' ($boMissingName.ExitCode -eq 2 -and $boMissingName.Output -match '(?m)^ERROR: ' -and $boMissingName.Output -match 'no branch name was given' -and $boMissingName.Output -match '  - Pass -Name <branch>\.') ('exit=' + $boMissingName.ExitCode + ' output=' + (Get-ShortText $boMissingName.Output))
+    $boMissingDesc = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note')
+    Test-Check 'ops set-description without -Description: exits 2 with ERROR and the Pass -Description hint' ($boMissingDesc.ExitCode -eq 2 -and $boMissingDesc.Output -match '(?m)^ERROR: ' -and $boMissingDesc.Output -match 'no description text was given' -and $boMissingDesc.Output -match '  - Pass -Description "<text>" \(use -Description "" to clear the note\)\.') ('exit=' + $boMissingDesc.ExitCode + ' output=' + (Get-ShortText $boMissingDesc.Output))
+    Test-Check 'ops set-description validation refusals write no notes and do not touch the remote' ((Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq '' -and (Get-RefsText -RepoPath $boCase.Remote) -eq $boRemoteBefore)
+
+    # lock busy: local and remote notes exit 75, change nothing; work after release.
+    $boHeld = Open-HeldLock -BranchRepoPath $boCase.BranchRepo
+    try {
+        $boLocksBefore = Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get-regexp', 'description$')
+        $boLockLocal = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note', '-Description', 'Locked local')
+        Test-Check 'ops set-description lock busy (local): exits 75 with ERROR and the wait hint' ($boLockLocal.ExitCode -eq 75 -and $boLockLocal.Output -match '(?m)^ERROR: ' -and $boLockLocal.Output -match 'another local branch operation is running' -and $boLockLocal.Output -match '  - Wait for it to finish') ('exit=' + $boLockLocal.ExitCode + ' output=' + (Get-ShortText $boLockLocal.Output))
+        $boLockRemote = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'beta', '-Description', 'Locked remote', '-Remote')
+        Test-Check 'ops set-description lock busy (remote): exits 75 with ERROR and the wait hint' ($boLockRemote.ExitCode -eq 75 -and $boLockRemote.Output -match '(?m)^ERROR: ' -and $boLockRemote.Output -match 'another local branch operation is running' -and $boLockRemote.Output -match '  - Wait for it to finish') ('exit=' + $boLockRemote.ExitCode + ' output=' + (Get-ShortText $boLockRemote.Output))
+        Test-Check 'ops set-description lock busy: no config changes and no remote changes' ((Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get-regexp', 'description$')) -eq $boLocksBefore -and (Get-RefsText -RepoPath $boCase.Remote) -eq $boRemoteBefore)
+    } finally {
+        $boHeld.Dispose()
+    }
+    $boAfterLock = Invoke-Ops -Case $boCase -Operation 'set-description' -Extra @('-Name', 'l-note', '-Description', 'After lock note')
+    Test-Check 'ops set-description lock released: succeeds after the lock is released' ($boAfterLock.ExitCode -eq 0 -and (Get-GitText -RepoPath $boCase.BranchRepo -GitArgs @('config', '--get', 'branch.l-note.description')) -eq 'After lock note' -and $boAfterLock.Output -match "description set for local branch 'l-note'") ('exit=' + $boAfterLock.ExitCode + ' output=' + (Get-ShortText $boAfterLock.Output))
+    Test-OriginUnchanged -Label 'description tests on the shared fixture remote'
 
     # === SECTIONS-MARKER ===
 

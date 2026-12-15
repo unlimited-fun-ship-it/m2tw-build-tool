@@ -78,7 +78,30 @@
 #   m2tw-latest-build --branch-list [--json]
 #                                     list local branches (in the local branch
 #                                     repository) and remote branches (read-only;
-#                                     no fetch/build/VM; JSON for the GUI)
+#                                     no fetch/build/VM; JSON for the GUI).  Each
+#                                     entry carries a description (v0.0030):
+#                                     local note -> .github/branch-description.md
+#                                     at the tip -> commit subject; remote note
+#                                     -> PR-body "Branch-Description:" marker ->
+#                                     description file -> PR title -> commit
+#                                     subject, plus the automatic tip summary
+#                                     (subject/author/date), the raw local note
+#                                     and, for remote branches, GitHub PR info
+#                                     (when the repo is GitHub / M2TW_PR_REPO_SLUG
+#                                     is set and gh is available; failures only
+#                                     set pr_error).  Descriptions are optional
+#                                     and never block anything.
+#   m2tw-latest-build --set-branch-description NAME TEXT
+#                                     set the local note for LOCAL branch NAME
+#                                     (git config branch.<NAME>.description);
+#                                     an empty TEXT clears the note.  Local only:
+#                                     nothing is pushed.  The branch must exist.
+#   m2tw-latest-build --set-remote-branch-description NAME TEXT
+#                                     set the local note for REMOTE branch NAME
+#                                     (git config m2tw-remote.<NAME>.description;
+#                                     an origin/ prefix is accepted and stripped);
+#                                     an empty TEXT clears the note.  A local-only
+#                                     note: no remote lookup and nothing pushed.
 #   m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
 #                                     create a LOCAL branch NAME at BASE (default
 #                                     base: M2TW_BRANCH, normally 2022; BASE can
@@ -145,7 +168,14 @@
 #                                            (gui = open it directly; yes/no =
 #                                            terminal `gh auth login` flow)
 #   M2TW_GH_CMD        command              default gh (GitHub CLI used for the
-#                                            terminal sign-in and --check-github)
+#                                            terminal sign-in, --check-github and
+#                                            the --branch-list PR info)
+#   M2TW_PR_REPO_SLUG owner/repo           optional (v0.0030): GitHub slug for
+#                                            the --branch-list PR info when the
+#                                            remote is not a GitHub URL (for
+#                                            example a local path); empty by
+#                                            default (the slug is then derived
+#                                            from a GitHub M2TW_REPO_URL only)
 #   M2TW_GUI_CMD       command              default: m2tw-build-manager from PATH,
 #                                            ~/.local/bin or the tool folder (the
 #                                            GUI sign-in window; fakes in tests)
@@ -244,6 +274,11 @@
 # for fetch/merge/push failures (local target restored/deleted, remote branch
 # unchanged); --create-branch --push exits 4 with the local branch kept when the
 # push fails.  All three return 75 when another branch operation holds the lock.
+# v0.0030 branch descriptions: --branch-list is read-only and never fails on
+# metadata/PR problems (remote_error/pr_error notes instead); the
+# --set-branch-description / --set-remote-branch-description note modes exit 0
+# (set or cleared), 2 for an invalid name or a missing local branch, 4 when the
+# note cannot be stored, and 75 when another branch operation holds the lock.
 # --space-plan exits 0 when the estimate fits and 1 when it theoretically does
 # not (2 on usage errors); a real build refuses to start with exit 3.
 # --check-github exits 0 only when the repo access test works, otherwise 4.
@@ -352,6 +387,10 @@ fi
 # is available; prompt/yes/no keep the terminal gh flow as the headless fallback.
 : "${M2TW_GH_LOGIN:=prompt}"
 : "${M2TW_GH_CMD:=gh}"
+# v0.0030: optional GitHub slug override for the PR info in --branch-list.  The
+# slug is normally derived from a GitHub M2TW_REPO_URL; for a non-GitHub remote
+# (for example a local path) set M2TW_PR_REPO_SLUG=owner/repo to enable PR info.
+: "${M2TW_PR_REPO_SLUG:=}"
 # GUI sign-in window: M2TW_GUI_CMD overrides the Build Manager command (tests
 # point it at a fake); the wait for the GUI sign-in is bounded by
 # M2TW_GH_GUI_TIMEOUT seconds.
@@ -490,6 +529,7 @@ BRANCHES_ARG=""
 # v0.0027 local branch commands (--branch-list / --create-branch / --merge-into)
 # v0.0028: --merge is also accepted with --create-branch (one-step create+merge)
 # v0.0029: --push-branch / --merge-remote / --create-branch --push (remote writes)
+# v0.0030: branch descriptions/notes (--branch-list enrichment, --set-*-description)
 BRANCH_LIST_JSON=0
 CREATE_BRANCH=""
 CREATE_FROM=""
@@ -498,7 +538,11 @@ MERGE_SOURCES=()
 MERGE_REMOTE=""         # --merge-remote TARGET (remote branch name)
 PUSH_BRANCH=""          # --push-branch NAME (local branch to upload)
 PUSH_NEW_BRANCH=0       # --push with --create-branch: create the remote branch too
-MODE_BRANCH_SET=""      # create-branch | merge-into | branch-list | push-branch | merge-remote
+SET_DESC_NAME=""        # --set-branch-description / --set-remote-branch-description NAME
+SET_DESC_TEXT=""        # description text ('' clears the note)
+SET_DESC_REMOTE=0       # 1 = --set-remote-branch-description (m2tw-remote.<name>.description)
+MODE_BRANCH_SET=""      # create-branch | merge-into | branch-list | push-branch | merge-remote |
+                        # set-branch-description | set-remote-branch-description
 BRANCH=""
 MIRROR=""
 CURRENT_BRANCH_INDEX=0
@@ -632,8 +676,31 @@ Usage:
   m2tw-latest-build --repo-url URL   fetch/build from URL instead of M2TW_REPO_URL
   m2tw-latest-build --branch-list [--json]
                                    list local branches (tool-managed branch
-                                   repository) and remote branches; read-only,
-                                   no fetch/build/VM (JSON for the GUI)
+                                   repository) and remote branches, with a
+                                   description per branch (local note ->
+                                   .github/branch-description.md at the tip ->
+                                   commit subject; remote note -> PR-body
+                                   Branch-Description: marker -> description file
+                                   -> PR title -> commit subject), the automatic
+                                   tip summary (subject/author/date), the raw
+                                   local note and, for remote branches, GitHub
+                                   PR info when available.  Read-only: no fetch
+                                   of the build mirrors, no build/VM, no branch
+                                   repository or state writes (only a temporary
+                                   metadata cache); JSON includes description/PR
+                                   fields for the GUI.
+  m2tw-latest-build --set-branch-description NAME TEXT
+                                   set the local note for LOCAL branch NAME (git
+                                   config branch.<NAME>.description; an empty
+                                   TEXT clears the note).  Local only: nothing
+                                   is pushed; the branch must exist (exit 2
+                                   otherwise).
+  m2tw-latest-build --set-remote-branch-description NAME TEXT
+                                   set the local note for REMOTE branch NAME
+                                   (git config m2tw-remote.<NAME>.description; an
+                                   origin/ prefix is accepted and stripped; an
+                                   empty TEXT clears the note).  A local-only
+                                   note: no remote lookup and nothing is pushed.
   m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
                                    create a LOCAL branch NAME at BASE (default
                                    base: M2TW_BRANCH, normally 2022).  BASE is
@@ -747,6 +814,41 @@ pre-operation tip (or deleted when this run created it) and nothing is pushed;
 on a failed push it is restored the same way and the remote branch is unchanged
 (exit 4).  A plain source equal to the target is refused (exit 2); an optional
 origin/ prefix is accepted on target and sources and stripped.
+
+Branch descriptions (v0.0030): each --branch-list entry gets a best-effort
+description and the automatic tip summary (subject, author, date) is always
+exposed separately.  Precedence:
+  local branch:  note -> .github/branch-description.md at the tip -> commit
+                 subject  (description_source: note, file, commit)
+  remote branch: note -> PR-body "Branch-Description:" marker -> description
+                 file -> PR title -> commit subject  (description_source:
+                 note, pr-marker, file, pr-title, commit; '' when nothing is
+                 available)
+The optional description file is plain text/Markdown at
+.github/branch-description.md on the branch tip, trimmed and capped at 4000
+characters; it is never required.  The PR-body marker is a line
+"Branch-Description: <text>" (key case-insensitive) or the HTML-comment form
+"<!-- Branch-Description: <text> -->"; the first non-empty match wins, trimmed.
+Notes are LOCAL-ONLY git config values in the branch repository:
+branch.<name>.description for a local branch (git branch --edit-description
+compatible) and m2tw-remote.<name>.description for a remote branch; set or
+clear them with --set-branch-description / --set-remote-branch-description
+(empty TEXT clears; both take the branch-repository lock, busy: exit 75).
+For remote branches, PR info ({number, title, state, is_draft, url,
+branch_description}) comes from one `gh pr list --repo <slug> --state all
+--limit 1000 --json ...` call when a GitHub slug is known (derived from a
+GitHub M2TW_REPO_URL, or M2TW_PR_REPO_SLUG=owner/repo for another remote such
+as a local path) and gh (M2TW_GH_CMD) is available; an OPEN PR is preferred,
+otherwise the most recently updated one; a missing gh or any gh failure only
+sets pr_error.  Remote metadata (subject/author/date/description file) is read
+directly with git for local-path remotes, otherwise through a temporary bare
+repository with `git fetch --force --no-tags --prune --depth=1
+--filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*'` (removed
+afterwards; the description blob is fetched lazily only when present).  A
+metadata failure only sets remote_error and falls back to branch names+hashes;
+metadata/PR problems never fail --branch-list and never hide local branches.
+Plain text shows `name  short  description` per branch (multi-line
+descriptions are collapsed to one line; `(no description)` when empty).
 
 A branch name that exists in the local branch repository is built from its
 local tip and wins over a same-named remote branch; --branch/--branches accept
@@ -867,7 +969,12 @@ fails.  --merge-remote exits 2 for an invalid/self source or a local target
 with commits not on the remote (nothing changed), 4 for fetch/merge/push
 failures (the local target is restored or deleted and the remote branch is
 unchanged).  --create-branch, --merge-into, --push-branch and --merge-remote
-return 75 when another branch operation holds the lock.
+return 75 when another branch operation holds the lock.  --branch-list is
+read-only and always exits 0 for metadata/PR problems (remote_error/pr_error
+carry the note); --set-branch-description and --set-remote-branch-description
+exit 0 (set or cleared), 2 for an invalid name or a missing local branch, 4
+when the note cannot be stored, and 75 when another branch operation holds the
+lock.
 EOF
     printf '\nm2tw-latest-build %s\n' "$TOOL_VERSION"
 }
@@ -1026,6 +1133,46 @@ parse_args() {
             --push)
                 PUSH_NEW_BRANCH=1
                 ;;
+            --set-branch-description)
+                [ "$#" -ge 3 ] || { printf 'error: --set-branch-description needs a branch name and description text\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = set-branch-description ] || {
+                    printf 'error: --set-branch-description cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                SET_DESC_NAME=$2
+                SET_DESC_TEXT=$3
+                SET_DESC_REMOTE=0
+                MODE_BRANCH_SET=set-branch-description
+                shift 2
+                ;;
+            --set-branch-description=*)
+                [ "$#" -ge 2 ] || { printf 'error: --set-branch-description needs a branch name and description text\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = set-branch-description ] || {
+                    printf 'error: --set-branch-description cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                SET_DESC_NAME=${1#*=}
+                SET_DESC_TEXT=$2
+                SET_DESC_REMOTE=0
+                MODE_BRANCH_SET=set-branch-description
+                shift
+                ;;
+            --set-remote-branch-description)
+                [ "$#" -ge 3 ] || { printf 'error: --set-remote-branch-description needs a remote branch name and description text\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = set-remote-branch-description ] || {
+                    printf 'error: --set-remote-branch-description cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                SET_DESC_NAME=$2
+                SET_DESC_TEXT=$3
+                SET_DESC_REMOTE=1
+                MODE_BRANCH_SET=set-remote-branch-description
+                shift 2
+                ;;
+            --set-remote-branch-description=*)
+                [ "$#" -ge 2 ] || { printf 'error: --set-remote-branch-description needs a remote branch name and description text\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = set-remote-branch-description ] || {
+                    printf 'error: --set-remote-branch-description cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                SET_DESC_NAME=${1#*=}
+                SET_DESC_TEXT=$2
+                SET_DESC_REMOTE=1
+                MODE_BRANCH_SET=set-remote-branch-description
+                shift
+                ;;
             --repo-url)
                 [ "$#" -ge 2 ] || { printf 'error: --repo-url needs a URL
 ' >&2; exit 2; }
@@ -1085,6 +1232,12 @@ parse_args() {
                 ;;
             push-branch)
                 [ -n "$PUSH_BRANCH" ] || { printf 'error: --push-branch needs a local branch name\n' >&2; exit 2; }
+                ;;
+            set-branch-description)
+                [ -n "$SET_DESC_NAME" ] || { printf 'error: --set-branch-description needs a branch name\n' >&2; exit 2; }
+                ;;
+            set-remote-branch-description)
+                [ -n "$SET_DESC_NAME" ] || { printf 'error: --set-remote-branch-description needs a remote branch name\n' >&2; exit 2; }
                 ;;
         esac
         MODE=$MODE_BRANCH_SET
@@ -4155,8 +4308,70 @@ merge_sources_in_worktree() {
     MERGE_ACTIVE=0
 }
 
+# --- branch descriptions (v0.0030) ------------------------------------------
+# Descriptions are best-effort enrichments of --branch-list; they never block
+# or fail the command.  Precedence:
+#   local branch:  note -> .github/branch-description.md -> commit subject
+#   remote branch: note -> PR-body marker -> description file -> PR title ->
+#                  commit subject
+# Notes are local-only git config values: branch.<name>.description for a
+# local branch (git-native, git branch --edit-description compatible) and
+# m2tw-remote.<name>.description for a remote branch.  The optional description
+# file is .github/branch-description.md at the branch tip (trimmed, 4000 chars
+# max); an empty/whitespace file counts as absent.  PR info comes from
+# `gh pr list` when a GitHub slug is known (or M2TW_PR_REPO_SLUG is set) and gh
+# is available; any failure only sets pr_error.  Remote metadata is read
+# directly for local-path remotes and via a shallow, blobless temporary fetch
+# for network remotes (removed afterwards); a metadata failure only sets
+# remote_error and falls back to names+hash from ls-remote.  Nothing in
+# --branch-list writes to the branch repo, the state dir or the remote.
+
+# branch_url_is_local URL — 0 when URL is a plain filesystem path whose remote
+# metadata can be read directly with `git -C <path>` (a local-path remote).
+# file:// URLs count as network URLs (read through the temporary fetch cache).
+branch_url_is_local() { # URL
+    case "$1" in
+        *://*|*@*:*) return 1 ;;
+        /*|./*|../*|~*|[A-Za-z]:[\\/]*) return 0 ;;
+    esac
+    [ -d "$1" ]
+}
+
+# branch_first_line FILE — first non-empty line of FILE, trimmed and capped,
+# for a short error note.  Prints nothing when the file is missing/empty.
+branch_first_line() { # FILE
+    local line
+    [ -r "$1" ] || return 0
+    while IFS= read -r line; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [ -n "$line" ] || continue
+        printf '%s' "${line:0:200}"
+        return 0
+    done <"$1"
+    return 0
+}
+
+# branch_pr_slug — GitHub owner/repo for the PR lookup: M2TW_PR_REPO_SLUG when
+# set, else derived from a GitHub M2TW_REPO_URL; empty for any other remote
+# (local paths, file://, other hosts) so no PR lookup is attempted.
+branch_pr_slug() {
+    if [ -n "${M2TW_PR_REPO_SLUG:-}" ]; then
+        printf '%s' "$M2TW_PR_REPO_SLUG"
+        return 0
+    fi
+    case "$M2TW_REPO_URL" in
+        https://github.com/*|http://github.com/*|git@github.com:*|ssh://git@github.com/*|git://github.com/*)
+            github_repo_slug "$M2TW_REPO_URL"
+            ;;
+    esac
+    return 0
+}
+
 run_branch_list_command() { # --branch-list [--json] — read-only
-    local tmp exists=0 remote_err="" rc=0
+    local tmp exists=0 remote_err="" rc=0 render=text pr_slug=""
+    local render_rc=0
+    local notes_repo="" remote_repo="" remote_ref_prefix="" meta_repo=""
     if [ -e "$M2TW_BRANCH_REPO" ] && ! branch_repo_is_valid; then
         if branch_repo_unreadable; then
             fatal 4 "the local branch repository is not readable: $M2TW_BRANCH_REPO (permission denied)" \
@@ -4171,98 +4386,461 @@ run_branch_list_command() { # --branch-list [--json] — read-only
         # list reports branch_repo_exists=false and local=[] and exits 0.
     fi
     require_cmd git
+    require_cmd python3
     if [ "$BRANCH_LIST_JSON" -eq 1 ]; then
-        require_cmd python3
+        render=json
     fi
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/m2tw-branch-list.XXXXXX") \
         || fatal 3 'cannot create a temporary directory'
-    : >"$tmp/local.tsv"
-    : >"$tmp/remote.tsv"
+    : >"$tmp/local.raw"
+    : >"$tmp/remote.raw"
+    : >"$tmp/pr.json"
+    : >"$tmp/pr.seed"
+    : >"$tmp/meta.err"
+    : >"$tmp/pr.err"
+
+    # Local branches: tip metadata + (later, in python) note/config reads and
+    # the optional description file at the branch tip.  Read-only: no lock, no
+    # state dir, no config write.
     if branch_repo_is_valid; then
         exists=1
+        notes_repo=$M2TW_BRANCH_REPO
         git -C "$M2TW_BRANCH_REPO" for-each-ref \
-            --format='%(refname:short)%09%(objectname)%09%(subject)' refs/heads \
-            >"$tmp/local.tsv" 2>/dev/null || : >"$tmp/local.tsv"
-        LC_ALL=C sort -t $'\t' -k1,1 -o "$tmp/local.tsv" "$tmp/local.tsv" 2>/dev/null || true
+            --format='%(refname:lstrip=2)%1f%(objectname)%1f%(subject)%1f%(authorname)%1f%(committerdate:iso8601)' \
+            refs/heads >"$tmp/local.raw" 2>/dev/null || : >"$tmp/local.raw"
     fi
-    if ! branch_remote_heads >"$tmp/remote.tsv"; then
-        remote_err=${BRANCH_REMOTE_ERR:-unknown error}
-        : >"$tmp/remote.tsv"
+
+    # Remote metadata: local-path remotes are read directly; network remotes
+    # use a temporary bare repo with a shallow, blobless fetch (no checkout).
+    if branch_url_is_local "$M2TW_REPO_URL"; then
+        if git -C "$M2TW_REPO_URL" for-each-ref \
+                --format='%(refname:lstrip=2)%1f%(objectname)%1f%(subject)%1f%(authorname)%1f%(committerdate:iso8601)' \
+                refs/heads >"$tmp/remote.raw" 2>"$tmp/meta.err"; then
+            remote_repo=$M2TW_REPO_URL
+            remote_ref_prefix="refs/heads/"
+        else
+            remote_err="cannot read remote branch metadata from $M2TW_REPO_URL: $(branch_first_line "$tmp/meta.err")"
+            : >"$tmp/remote.raw"
+        fi
+    else
+        meta_repo="$tmp/meta"
+        if git init --bare --quiet "$meta_repo" 2>"$tmp/meta.err" \
+                && git -C "$meta_repo" remote add origin "$M2TW_REPO_URL" 2>>"$tmp/meta.err"; then
+            GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+                git -C "$meta_repo" fetch --force --no-tags --prune --depth=1 \
+                --filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*' \
+                >/dev/null 2>"$tmp/meta.err"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                if git -C "$meta_repo" for-each-ref \
+                        --format='%(refname:lstrip=3)%1f%(objectname)%1f%(subject)%1f%(authorname)%1f%(committerdate:iso8601)' \
+                        refs/remotes/origin >"$tmp/remote.raw" 2>"$tmp/meta.err"; then
+                    remote_repo=$meta_repo
+                    remote_ref_prefix="refs/remotes/origin/"
+                else
+                    remote_err="cannot list remote branch metadata from $M2TW_REPO_URL: $(branch_first_line "$tmp/meta.err")"
+                    : >"$tmp/remote.raw"
+                fi
+            elif [ "$rc" -eq 124 ]; then
+                remote_err="fetching remote branch metadata timed out after ${M2TW_GIT_TIMEOUT}s"
+                : >"$tmp/remote.raw"
+            else
+                remote_err="cannot fetch remote branch metadata from $M2TW_REPO_URL: $(branch_first_line "$tmp/meta.err")"
+                : >"$tmp/remote.raw"
+            fi
+        else
+            remote_err="cannot prepare the temporary metadata repository: $(branch_first_line "$tmp/meta.err")"
+            : >"$tmp/remote.raw"
+        fi
     fi
-    if [ "$BRANCH_LIST_JSON" -eq 1 ]; then
-        python3 - "$tmp/local.tsv" "$tmp/remote.tsv" "$M2TW_REPO_URL" \
-            "$M2TW_BRANCH_REPO" "$exists" "$remote_err" <<'PY' || rc=$?
+    # Metadata failed: keep going with the names+hashes ls-remote gives (notes
+    # and PR info still work); the metadata error stays in remote_error.
+    if [ -n "$remote_err" ]; then
+        remote_repo=""
+        remote_ref_prefix=""
+        if branch_remote_heads >"$tmp/remote-fallback.tsv"; then
+            awk -F'\t' 'BEGIN { OFS="\037" } { print $1, $2, "", "", "" }' \
+                "$tmp/remote-fallback.tsv" >"$tmp/remote.raw"
+        else
+            : >"$tmp/remote.raw"
+        fi
+    fi
+
+    # GitHub PR info (remote branches only, best-effort): one `gh pr list` call
+    # when a slug is known and gh is available; a failure only sets pr_error.
+    pr_slug=$(branch_pr_slug)
+    if [ -n "$pr_slug" ]; then
+        if ! gh_cmd_available; then
+            printf 'GitHub CLI not found (%s); PR info unavailable' "${GH_CMD[*]}" >"$tmp/pr.seed"
+        else
+            timeout 60 "${GH_CMD[@]}" pr list --repo "$pr_slug" --state all --limit 1000 \
+                --json number,title,body,headRefName,state,isDraft,url,updatedAt \
+                >"$tmp/pr.json" 2>"$tmp/pr.err"
+            rc=$?
+            if [ "$rc" -eq 124 ]; then
+                printf 'gh pr list timed out after 60s' >"$tmp/pr.seed"
+            elif [ "$rc" -ne 0 ]; then
+                msg=$(branch_first_line "$tmp/pr.err")
+                if [ -n "$msg" ]; then
+                    printf 'gh pr list failed: %s' "$msg" >"$tmp/pr.seed"
+                else
+                    printf 'gh pr list failed (exit %s)' "$rc" >"$tmp/pr.seed"
+                fi
+            fi
+        fi
+    fi
+
+    python3 - "$tmp/local.raw" "$tmp/remote.raw" "$tmp/pr.json" "$tmp/pr.seed" \
+        "$pr_slug" "$M2TW_REPO_URL" "$M2TW_BRANCH_REPO" "$exists" "$remote_err" \
+        "$render" "$notes_repo" "$remote_repo" "$remote_ref_prefix" <<'PY' || render_rc=$?
 import json
+import os
+import re
+import subprocess
 import sys
+from datetime import datetime
 
-local_tsv, remote_tsv, repo_url, branch_repo, exists, remote_err = sys.argv[1:7]
+DESC_FILE = '.github/branch-description.md'
+DESC_FILE_MAX = 4000
+
+(local_raw, remote_raw, pr_json, pr_seed, slug, repo_url, branch_repo,
+ exists, remote_err, render, notes_repo, remote_repo,
+ remote_ref_prefix) = sys.argv[1:14]
+
+GIT_ENV = dict(os.environ)
+GIT_ENV['GIT_TERMINAL_PROMPT'] = '0'
+
+try:
+    SHOW_TIMEOUT = float(os.environ.get('M2TW_GIT_TIMEOUT', '120'))
+    if SHOW_TIMEOUT <= 0:
+        SHOW_TIMEOUT = 120.0
+except Exception:
+    SHOW_TIMEOUT = 120.0
 
 
-def rows(path):
-    out = []
+def read_records(path):
+    rows = []
     try:
         with open(path, encoding='utf-8', errors='replace') as handle:
             for line in handle:
                 line = line.rstrip('\n')
-                if line:
-                    out.append(line.split('\t'))
+                if not line:
+                    continue
+                parts = line.split('\x1f')
+                name = parts[0] if len(parts) > 0 else ''
+                commit = parts[1] if len(parts) > 1 else ''
+                subject = parts[2] if len(parts) > 2 else ''
+                author = parts[3] if len(parts) > 3 else ''
+                date = parts[4] if len(parts) > 4 else ''
+                if name and commit:
+                    rows.append({
+                        'name': name, 'commit': commit, 'short': commit[:8],
+                        'subject': subject, 'author': author, 'date': date,
+                    })
     except OSError:
         pass
-    return out
+    return rows
 
+
+def read_notes(repo):
+    """Read the local-only description notes from the branch repo config."""
+    notes = {}
+    if not repo:
+        return notes
+    try:
+        proc = subprocess.run(
+            ['git', '-C', repo, 'config', '-z', '--get-regexp',
+             r'^(branch|m2tw-remote)\..*\.description$'],
+            capture_output=True, timeout=30, env=GIT_ENV)
+    except Exception:
+        return notes
+    if proc.returncode != 0:
+        return notes
+    for record in proc.stdout.split(b'\x00'):
+        if not record:
+            continue
+        if b'\n' in record:
+            key, value = record.split(b'\n', 1)
+        else:
+            key, value = record, b''
+        notes[key.decode('utf-8', 'replace')] = value.decode('utf-8', 'replace')
+    return notes
+
+
+def read_description_file(repo, ref_prefix, name):
+    """Read .github/branch-description.md at the branch tip ('' when absent)."""
+    if not repo:
+        return ''
+    try:
+        proc = subprocess.run(
+            ['git', '-C', repo, 'show', ref_prefix + name + ':' + DESC_FILE],
+            capture_output=True, timeout=SHOW_TIMEOUT, env=GIT_ENV)
+    except Exception:
+        return ''
+    if proc.returncode != 0:
+        return ''
+    text = proc.stdout.decode('utf-8', 'replace').strip()
+    if not text:
+        return ''
+    return text[:DESC_FILE_MAX]
+
+
+def choose(candidates):
+    """First candidate with non-empty (trimmed) text -> (description, source)."""
+    for text, source in candidates:
+        value = (text or '').strip()
+        if value:
+            return value, source
+    return '', ''
+
+
+def parse_time(value):
+    """Sort key for gh's ISO 8601 updatedAt (unparseable values sort oldest)."""
+    if not isinstance(value, str) or not value.strip():
+        return (0, '')
+    text = value.strip()
+    try:
+        return (1, datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp())
+    except Exception:
+        return (0, text)
+
+
+_COMMENT_MARKER = re.compile(r'<!--\s*branch-description\s*:\s*(.*?)\s*-->',
+                             re.IGNORECASE | re.DOTALL)
+_LINE_MARKER = re.compile(r'^\s*branch-description\s*:\s*(.*?)\s*$',
+                          re.IGNORECASE)
+
+
+def extract_marker(body):
+    """First non-empty Branch-Description marker in a PR body, trimmed."""
+    if not isinstance(body, str) or not body:
+        return ''
+    for line in body.splitlines():
+        match = _COMMENT_MARKER.search(line)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+        match = _LINE_MARKER.match(line)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    match = _COMMENT_MARKER.search(body)
+    if match and match.group(1).strip():
+        return match.group(1).strip()
+    return ''
+
+
+def load_pr_map():
+    """Parse `gh pr list` output; returns (map headRefName -> PR, pr_error)."""
+    if not slug:
+        return {}, ''
+    seed = ''
+    try:
+        with open(pr_seed, encoding='utf-8', errors='replace') as handle:
+            seed = handle.read().strip()
+    except OSError:
+        seed = ''
+    if seed:
+        return {}, seed
+    try:
+        with open(pr_json, encoding='utf-8', errors='replace') as handle:
+            raw = handle.read()
+    except OSError:
+        raw = ''
+    if not raw.strip():
+        return {}, 'gh pr list produced no output'
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        detail = ' '.join(str(exc).split())[:200] or 'invalid JSON'
+        return {}, 'cannot parse gh pr list JSON: ' + detail
+    if not isinstance(data, list):
+        return {}, 'cannot parse gh pr list JSON: expected a list of pull requests'
+    groups = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        head = item.get('headRefName')
+        if not isinstance(head, str) or not head:
+            continue
+        groups.setdefault(head, []).append(item)
+    result = {}
+    for head, items in groups.items():
+        opens = [item for item in items if str(item.get('state') or '') == 'OPEN']
+        # Prefer an OPEN PR; otherwise the most recently updated one.
+        pool = opens if opens else items
+        best = None
+        best_key = None
+        for item in pool:
+            key = parse_time(item.get('updatedAt'))
+            if best is None or key > best_key:
+                best, best_key = item, key
+        if best is None:
+            continue
+        number = best.get('number')
+        try:
+            number = int(number)
+        except Exception:
+            number = 0
+        body = best.get('body') if isinstance(best.get('body'), str) else ''
+        result[head] = {
+            'number': number,
+            'title': str(best.get('title') or ''),
+            'state': str(best.get('state') or ''),
+            'is_draft': bool(best.get('isDraft')),
+            'url': str(best.get('url') or ''),
+            'branch_description': extract_marker(body),
+        }
+    return result, ''
+
+
+notes = read_notes(notes_repo)
+pr_map, pr_error = load_pr_map()
 
 local = []
-for parts in rows(local_tsv):
-    if len(parts) >= 2:
-        local.append({
-            'name': parts[0],
-            'commit': parts[1],
-            'short': parts[1][:8],
-            'subject': '\t'.join(parts[2:]),
-        })
+for row in read_records(local_raw):
+    note = notes.get('branch.' + row['name'] + '.description', '')
+    file_text = read_description_file(notes_repo, 'refs/heads/', row['name'])
+    description, source = choose([
+        (note, 'note'),
+        (file_text, 'file'),
+        (row['subject'], 'commit'),
+    ])
+    local.append({
+        'name': row['name'],
+        'commit': row['commit'],
+        'short': row['short'],
+        'subject': row['subject'],
+        'author': row['author'],
+        'date': row['date'],
+        'note': note,
+        'description': description,
+        'description_source': source,
+        'description_file': DESC_FILE if file_text else '',
+    })
+
 remote = []
-for parts in rows(remote_tsv):
-    if len(parts) >= 2:
-        remote.append({'name': parts[0], 'commit': parts[1]})
-print(json.dumps({
-    'repo_url': repo_url,
-    'branch_repo': branch_repo,
-    'branch_repo_exists': exists == '1',
-    'local': local,
-    'remote': remote,
-    'remote_error': remote_err,
-}, indent=2))
+for row in read_records(remote_raw):
+    note = notes.get('m2tw-remote.' + row['name'] + '.description', '')
+    file_text = read_description_file(remote_repo, remote_ref_prefix, row['name']) \
+        if remote_repo else ''
+    pr = pr_map.get(row['name'])
+    marker = pr['branch_description'] if pr else ''
+    pr_title = pr['title'] if pr else ''
+    description, source = choose([
+        (note, 'note'),
+        (marker, 'pr-marker'),
+        (file_text, 'file'),
+        (pr_title, 'pr-title'),
+        (row['subject'], 'commit'),
+    ])
+    remote.append({
+        'name': row['name'],
+        'commit': row['commit'],
+        'short': row['short'],
+        'subject': row['subject'],
+        'author': row['author'],
+        'date': row['date'],
+        'note': note,
+        'description': description,
+        'description_source': source,
+        'description_file': DESC_FILE if file_text else '',
+        'pr': pr,
+    })
+
+local.sort(key=lambda item: item['name'].encode('utf-8'))
+remote.sort(key=lambda item: item['name'].encode('utf-8'))
+
+if render == 'json':
+    print(json.dumps({
+        'repo_url': repo_url,
+        'branch_repo': branch_repo,
+        'branch_repo_exists': exists == '1',
+        'local': local,
+        'remote': remote,
+        'remote_error': remote_err,
+        'pr_error': pr_error,
+    }, indent=2))
+else:
+    lines = ['Local branches (local only; in %s):' % branch_repo]
+    if local:
+        for item in local:
+            # One line per branch: collapse whitespace/newlines in the
+            # description so a multi-line description file cannot break the
+            # name - short - description layout (JSON keeps the full text).
+            text = item['description'] or item['subject'] or '(no description)'
+            text = ' '.join(text.split())
+            lines.append('  %-28s %s  %s' % (item['name'], item['short'], text))
+    else:
+        lines.append('  (none)')
+    lines.append('')
+    lines.append('Remote branches (%s):' % repo_url)
+    if remote:
+        for item in remote:
+            text = item['description'] or item['subject'] or '(no description)'
+            text = ' '.join(text.split())
+            lines.append('  %-28s %s  %s' % (item['name'], item['short'], text))
+    elif remote_err:
+        lines.append('  (unavailable: %s)' % remote_err)
+    else:
+        lines.append('  (none)')
+    print('\n'.join(lines))
 PY
-        rm -rf -- "$tmp"
-        [ "$rc" -eq 0 ] || fatal 4 'cannot render the branch list as JSON'
-        return 0
-    fi
-    printf 'Local branches (local only; in %s):\n' "$M2TW_BRANCH_REPO"
-    if [ -s "$tmp/local.tsv" ]; then
-        local name sha subject
-        while IFS=$'\t' read -r name sha subject; do
-            printf '  %-28s %s  %s\n' "$name" "${sha:0:8}" "$subject"
-        done <"$tmp/local.tsv"
-    else
-        printf '  (none)\n'
-    fi
-    printf '\nRemote branches (%s):\n' "$M2TW_REPO_URL"
-    if [ -s "$tmp/remote.tsv" ]; then
-        local rname rsha
-        while IFS=$'\t' read -r rname rsha; do
-            printf '  %-28s %s\n' "$rname" "${rsha:0:8}"
-        done <"$tmp/remote.tsv"
-    else
-        if [ -n "$remote_err" ]; then
-            printf '  (unavailable: %s)\n' "$remote_err"
-        else
-            printf '  (none)\n'
-        fi
-    fi
+    rm -rf -- "$tmp"
+    # Only python's own exit status counts here: earlier git/gh failures are
+    # reported through remote_error/pr_error and must not fail the command.
+    [ "$render_rc" -eq 0 ] || fatal 4 'cannot render the branch list'
     if [ -n "$remote_err" ]; then
         printf '\n[m2tw] warning: could not list remote branches: %s\n' "$remote_err" >&2
     fi
-    rm -rf -- "$tmp"
+    return 0
+}
+
+# run_set_description_command — --set-branch-description NAME TEXT and
+# --set-remote-branch-description NAME TEXT: set or clear (empty TEXT) a local
+# note about a local or remote branch.  Notes are local-only git config values
+# in the tool-managed branch repo; nothing is pushed and a remote note needs no
+# remote lookup.  A local note requires an existing local branch (exit 2); a
+# remote note initialises the branch repo if needed.  Both take the
+# branch-repository lock (busy: exit 75).
+run_set_description_command() {
+    local name=$SET_DESC_NAME text=$SET_DESC_TEXT remote=$SET_DESC_REMOTE
+    local kind key key_prefix
+    if [ "$remote" -eq 1 ]; then
+        kind=remote
+        key_prefix="m2tw-remote."
+        # A remote branch note is stored under the plain remote branch name
+        # (the name --branch-list shows): accept and strip origin/NAME.
+        case "$name" in origin/*) name=${name#origin/} ;; esac
+    else
+        kind=local
+        key_prefix="branch."
+    fi
+    branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
+    key="${key_prefix}${name}.description"
+    require_cmd git
+    require_cmd flock
+    branch_repo_lock
+    if [ "$remote" -eq 1 ]; then
+        # A note about a remote branch is local-only: no remote lookup; the
+        # branch repo is initialised if needed so the note has a home.
+        branch_repo_ensure
+    elif ! branch_repo_is_valid || [ -z "$(local_branch_commit "$name" 2>/dev/null || true)" ]; then
+        # A local note needs an existing local branch; do not create a branch
+        # repo just because the name is missing.
+        fatal 2 "local branch '$name' does not exist in $M2TW_BRANCH_REPO" \
+            "Create it first: m2tw-latest-build --create-branch '$name' --from BASE" \
+            'List local branches with: m2tw-latest-build --branch-list'
+    fi
+    if [ -n "$text" ]; then
+        if ! git -C "$M2TW_BRANCH_REPO" config "$key" "$text" >/dev/null 2>&1; then
+            fatal 4 "cannot store the description note for $kind branch '$name' in $M2TW_BRANCH_REPO" \
+                "Inspect the branch repository config: git -C '$M2TW_BRANCH_REPO' config --list"
+        fi
+        say "description set for $kind branch '$name'"
+    else
+        # Clearing a note that was never set is a successful no-op.
+        git -C "$M2TW_BRANCH_REPO" config --unset-all "$key" >/dev/null 2>&1 || true
+        say "description cleared for $kind branch '$name'"
+    fi
     return 0
 }
 
@@ -4914,6 +5492,10 @@ main() {
             ;;
         merge-remote)
             run_merge_remote_command
+            exit 0
+            ;;
+        set-branch-description|set-remote-branch-description)
+            run_set_description_command
             exit 0
             ;;
     esac

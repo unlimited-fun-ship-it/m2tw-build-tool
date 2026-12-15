@@ -94,8 +94,17 @@ PROFILE_OPTIONS = (('host (what the build needs)', 'host'),
 MAX_RETENTION = 10
 #: Games tab: per-branch install folder table (v0.0017).
 BRANCH_TABLE_HEADERS = ('Branch', 'REX folder', 'M2EX folder')
-#: Branches tab: local branch table (v0.0027), mirrors ``--branch-list --json``.
-LOCAL_BRANCH_HEADERS = ('Name', 'Commit', 'Subject')
+#: Branches tab: local branch table (v0.0027; third column shows the primary
+#: description since v0.0030), mirrors ``--branch-list --json``.
+LOCAL_BRANCH_HEADERS = ('Name', 'Commit', 'Description')
+#: Human labels for ``description_source`` values (v0.0030).
+DESCRIPTION_SOURCE_LABELS = {
+    'note': 'note (manual)',
+    'file': '.github/branch-description.md',
+    'commit': 'commit subject',
+    'pr-marker': 'GitHub PR body Branch-Description',
+    'pr-title': 'GitHub PR title',
+}
 #: Branches tab: read-only note about local-only vs explicit remote writes.
 #: v0.0027: local operations never pushed; v0.0029 adds explicit, confirmed
 #: remote writes (create+push, push selected local branch, merge remote branches).
@@ -217,9 +226,14 @@ def _parse_json(text: str):
 def _branch_entries(entries) -> list[dict]:
     """Normalise a ``--branch-list --json`` ``local``/``remote`` list.
 
-    Accepts the documented object form (``name``/``commit``/``short``/
-    ``subject``) and bare name strings; entries without a name and duplicate
-    names are dropped and the result is sorted by branch name (v0.0027).
+    Accepts the documented object form and bare name strings; entries without
+    a name and duplicate names are dropped and the result is sorted by branch
+    name (v0.0027).  v0.0030 also carries the description metadata
+    (``author``/``date``/``note``/``description``/``description_source``/
+    ``description_file``/``pr``); an older launcher payload without those
+    fields falls back to the commit ``subject`` as the description
+    (``description_source`` ``commit``) and to empty metadata, so the tab
+    keeps working with a v0.0029 launcher.
     """
     result: list[dict] = []
     seen: set[str] = set()
@@ -229,15 +243,50 @@ def _branch_entries(entries) -> list[dict]:
             commit = str(entry.get('commit') or '').strip()
             short = str(entry.get('short') or '').strip()
             subject = str(entry.get('subject') or '').strip()
+            author = str(entry.get('author') or '').strip()
+            date = str(entry.get('date') or '').strip()
+            note = str(entry.get('note') or '')
+            description = str(entry.get('description') or '').strip()
+            description_source = str(
+                entry.get('description_source') or '').strip()
+            description_file = str(
+                entry.get('description_file') or '').strip()
+            raw_pr = entry.get('pr')
+            pr = None
+            if isinstance(raw_pr, dict):
+                pr = {
+                    'number': raw_pr.get('number'),
+                    'title': str(raw_pr.get('title') or ''),
+                    'state': str(raw_pr.get('state') or ''),
+                    'is_draft': bool(raw_pr.get('is_draft')),
+                    'url': str(raw_pr.get('url') or ''),
+                    'branch_description': str(
+                        raw_pr.get('branch_description') or ''),
+                }
         elif isinstance(entry, str):
             name, commit, short, subject = entry.strip(), '', '', ''
+            author = date = description_source = description_file = ''
+            note = description = ''
+            pr = None
         else:
             continue
         if not name or name in seen:
             continue
         seen.add(name)
-        result.append({'name': name, 'commit': commit,
-                       'short': short or commit[:8], 'subject': subject})
+        if not description:
+            # Backward compatible fallback: commit subject is the primary
+            # description when the launcher payload has no description fields.
+            description = subject
+            description_source = 'commit' if subject else ''
+        result.append({
+            'name': name, 'commit': commit,
+            'short': short or commit[:8], 'subject': subject,
+            'author': author, 'date': date, 'note': note,
+            'description': description,
+            'description_source': description_source,
+            'description_file': description_file,
+            'pr': pr,
+        })
     result.sort(key=lambda item: item['name'])
     return result
 
@@ -867,7 +916,8 @@ class MainWindow(QMainWindow):
                 'remote_list', 'name_edit', 'base_combo',
                 'create_source_list', 'create_button', 'push_new_check',
                 'push_button', 'remote_target_combo', 'remote_source_list',
-                'remote_merge_button',
+                'remote_merge_button', 'details_label',
+                'edit_local_button', 'edit_remote_button',
                 'target_combo', 'source_list', 'merge_button', 'log',
                 'status_label', 'source_repo_label', 'branch_repo_label',
                 'note_label')
@@ -1613,6 +1663,74 @@ class BuildTab(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# Branch description dialog (v0.0030 — local-only note editing)
+# ---------------------------------------------------------------------------
+class BranchDescriptionDialog(QDialog):
+    """Small dialog to edit a branch note (local-only config write, v0.0030).
+
+    The prefilled text is the current manual ``note`` (raw local note from
+    ``--branch-list --json``); saving an empty/whitespace-only text clears the
+    note.  The dialog only collects text — the Branches tab submits it to the
+    launcher (``--set-branch-description`` / ``--set-remote-branch-description``)
+    and refreshes.  In testing/self-test mode the tab returns the dialog without
+    ``exec_()`` so no modal opens offscreen.
+    """
+
+    def __init__(self, parent=None, kind: str = 'local', name: str = '',
+                 initial_text: str = ''):
+        super().__init__(parent)
+        self.kind = 'remote' if kind == 'remote' else 'local'
+        self.name = str(name or '')
+        self.initial_text = str(initial_text or '')
+        label = 'local' if self.kind == 'local' else 'remote'
+        self.setWindowTitle('Edit %s description' % label)
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+        if self.kind == 'local':
+            intro = ("Local note for local branch '%s'.\n"
+                     'Stored in the branch repository config (launcher '
+                     '--set-branch-description NAME TEXT); it takes precedence '
+                     'over the description file and the commit subject. This '
+                     'is a local-only write — nothing is pushed to the remote.\n'
+                     'Leave empty and save to clear the note.' % self.name)
+        else:
+            intro = ("Local-only note about remote branch '%s'.\n"
+                     'Stored in the branch repository config (launcher '
+                     '--set-remote-branch-description NAME TEXT); it never '
+                     'writes to the remote and takes precedence over the PR '
+                     'marker, description file, PR title and commit subject.\n'
+                     'Leave empty and save to clear the note.' % self.name)
+        self.intro_label = _label(intro, wrap=True)
+        layout.addWidget(self.intro_label)
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setPlaceholderText(
+            'Branch description / note (empty = clear)')
+        self.text_edit.setPlainText(self.initial_text)
+        self.text_edit.setMinimumHeight(120)
+        layout.addWidget(self.text_edit, 1)
+        layout.addWidget(_muted(
+            'Saving only updates the local branch repository note for this '
+            'branch; remote branches are not modified and nothing is pushed. '
+            'Cancel changes nothing.'))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.cancel_button = _button(
+            'Cancel', self.reject,
+            'Close without changing the description')
+        self.save_button = _button(
+            'Save description', self.accept,
+            'Save the note (empty clears it) and refresh')
+        self.save_button.setStyleSheet('font-weight: bold;')
+        row.addWidget(self.cancel_button)
+        row.addWidget(self.save_button)
+        layout.addLayout(row)
+
+    def text(self) -> str:
+        """The note to save (outer whitespace trimmed; '' = clear)."""
+        return self.text_edit.toPlainText().strip()
+
+
+# ---------------------------------------------------------------------------
 # Tab 2: Branches (v0.0027 — local branch create + auto-merge)
 # ---------------------------------------------------------------------------
 class BranchesTab(QWidget):
@@ -1646,6 +1764,10 @@ class BranchesTab(QWidget):
         self._pending_merge: dict | None = None
         self._pending_push = ''
         self._pending_remote_merge: dict | None = None
+        self._pending_description: dict | None = None
+        self.last_description_dialog = None
+        self._details_kind = 'local'
+        self._pr_error = ''
         self._pending_refresh_note = ''
         self._pending_refresh_error = ''
         self._status_summary = ''
@@ -1728,6 +1850,7 @@ class BranchesTab(QWidget):
             'Select a local branch row to push it to the remote (creates the '
             'remote branch if missing; fast-forward only, no force).')
         self.local_table.itemSelectionChanged.connect(self._local_selection_changed)
+        self.local_table.itemClicked.connect(self._local_item_clicked)
         local_layout.addWidget(self.local_table, 1)
         self.local_empty_label = _muted(
             'No local branches yet — create one below (or press "Refresh branches").')
@@ -1757,12 +1880,44 @@ class BranchesTab(QWidget):
         self.remote_list.setToolTip(
             'Branches on the source repository. They are listed and fetched as '
             'bases/sources; remote branches are written only by the explicit, '
-            'confirmed remote actions below (fast-forward only, no force).')
+            'confirmed remote actions below (fast-forward only, no force). '
+            'Select a row to see its description, commit summary and PR info '
+            'below (and to edit its local note).')
+        self.remote_list.itemSelectionChanged.connect(
+            self._remote_selection_changed)
+        self.remote_list.itemClicked.connect(self._remote_item_clicked)
         remote_layout.addWidget(self.remote_list, 1)
         self.remote_status = _muted('')
         self.remote_status.setWordWrap(True)
         remote_layout.addWidget(self.remote_status)
         content_layout.addWidget(remote_box, 1)
+
+        details_box = QGroupBox(
+            'Branch details (description, commit summary, GitHub PR)')
+        details_layout = QVBoxLayout(details_box)
+        self.details_label = QLabel(
+            'Select a local or remote branch to see its details.')
+        self.details_label.setWordWrap(True)
+        self.details_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details_label.setStyleSheet('color: #444444;')
+        self.details_label.setMinimumHeight(90)
+        details_layout.addWidget(self.details_label)
+        details_buttons = QHBoxLayout()
+        self.edit_local_button = _button(
+            'Edit local description...', self.edit_local_description,
+            'Edit/clear the local note for the selected local branch '
+            '(launcher --set-branch-description NAME TEXT; empty clears; '
+            'local-only write, nothing is pushed)')
+        self.edit_remote_button = _button(
+            'Edit remote description...', self.edit_remote_description,
+            'Edit/clear the local-only note for the selected remote branch '
+            '(launcher --set-remote-branch-description NAME TEXT; empty '
+            'clears; never writes to the remote)')
+        details_buttons.addWidget(self.edit_local_button)
+        details_buttons.addWidget(self.edit_remote_button)
+        details_buttons.addStretch(1)
+        details_layout.addLayout(details_buttons)
+        content_layout.addWidget(details_box)
 
         create_box = QGroupBox('Create local branch')
         create_layout = QVBoxLayout(create_box)
@@ -1904,8 +2059,8 @@ class BranchesTab(QWidget):
 
         # Keep wrapped labels readable: the scroll area gives way on short
         # windows instead of squashing the boxes.
-        for box in (info_box, local_box, remote_box, create_box, merge_box,
-                    remote_merge_box):
+        for box in (info_box, local_box, remote_box, details_box, create_box,
+                    merge_box, remote_merge_box):
             box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
 
         left_scroll = QScrollArea()
@@ -1946,9 +2101,13 @@ class BranchesTab(QWidget):
         self._local = []
         self._remote = []
         self._remote_error = ''
+        self._pr_error = ''
         self._pending_refresh_note = ''
         self._pending_refresh_error = ''
         self._status_summary = ''
+        self._pending_description = None
+        self.last_description_dialog = None
+        self._details_kind = 'local'
         self.push_new_check.setChecked(False)
         self._reset_tables()
         self._update_info_labels()
@@ -2038,9 +2197,59 @@ class BranchesTab(QWidget):
             self.remote_merge_button.setToolTip(
                 'Refresh branches first: remote branches are required for a '
                 'remote merge.')
+        selected_remote = self.selected_remote_branch()
+        self.edit_local_button.setEnabled(not busy and bool(selected_local))
+        self.edit_remote_button.setEnabled(not busy and bool(selected_remote))
+        if selected_local:
+            self.edit_local_button.setToolTip(
+                'Edit/clear the local note for local branch %s (launcher '
+                '--set-branch-description %s TEXT; empty clears; local-only '
+                'write, nothing is pushed)' % (selected_local, selected_local))
+        else:
+            self.edit_local_button.setToolTip(
+                'Select a local branch in the table first to edit its note.')
+        if selected_remote:
+            self.edit_remote_button.setToolTip(
+                'Edit/clear the local-only note for remote branch %s '
+                '(launcher --set-remote-branch-description %s TEXT; empty '
+                'clears; never writes to the remote)'
+                % (selected_remote, selected_remote))
+        else:
+            self.edit_remote_button.setToolTip(
+                'Select a remote branch in the remote list first to edit its '
+                'note.')
 
     def _local_selection_changed(self, *_args) -> None:
         self._update_action_buttons()
+        if self._syncing:
+            return
+        self._details_kind = 'local'
+        self._update_details()
+
+    def _remote_selection_changed(self, *_args) -> None:
+        self._update_action_buttons()
+        if self._syncing:
+            return
+        if self.selected_remote_branch():
+            self._details_kind = 'remote'
+            self._update_details()
+
+    def _local_item_clicked(self, *_args) -> None:
+        """Clicking the already-selected local row still shows its details."""
+        self._update_action_buttons()
+        if self._syncing:
+            return
+        self._details_kind = 'local'
+        self._update_details()
+
+    def _remote_item_clicked(self, *_args) -> None:
+        """Clicking the already-selected remote row still shows its details."""
+        self._update_action_buttons()
+        if self._syncing:
+            return
+        if self.selected_remote_branch():
+            self._details_kind = 'remote'
+            self._update_details()
 
     def _set_busy(self, busy: bool, kind: str = '', message: str = '') -> None:
         self._busy = bool(busy)
@@ -2089,6 +2298,8 @@ class BranchesTab(QWidget):
         self.local_empty_label.setVisible(True)
         self.remote_status.setText('')
         self.remote_status.setToolTip('')
+        self._details_kind = 'local'
+        self._update_details()
         self._update_action_buttons()
 
     def _fill_local_table(self) -> None:
@@ -2098,12 +2309,15 @@ class BranchesTab(QWidget):
             row = self.local_table.rowCount()
             self.local_table.insertRow(row)
             short = entry.get('short') or (entry.get('commit') or '')[:8]
-            self.local_table.setItem(row, 0,
-                                     _make_item(entry['name']))
+            detail_tip = '\n'.join(self._entry_detail_lines(entry, 'local'))
             self.local_table.setItem(
-                row, 1, _make_item(short, tooltip=entry.get('commit') or ''))
-            self.local_table.setItem(row, 2,
-                                     _make_item(entry.get('subject') or ''))
+                row, 0, _make_item(entry['name'], tooltip=detail_tip))
+            self.local_table.setItem(
+                row, 1, _make_item(short, tooltip=detail_tip))
+            self.local_table.setItem(
+                row, 2,
+                _make_item(entry.get('description') or entry.get('subject')
+                           or '', tooltip=detail_tip))
         # Keep the selected branch across refreshes; default to the first row
         # so "Push selected local branch to remote" is usable with one click.
         target_row = -1
@@ -2121,17 +2335,112 @@ class BranchesTab(QWidget):
             self._update_action_buttons()
 
     def _fill_remote_list(self) -> None:
+        selected_remote = self.selected_remote_branch()
         self.remote_list.clear()
         for entry in self._remote:
             short = entry.get('short') or (entry.get('commit') or '')[:8]
-            label = ('%s  (%s)' % (entry['name'], short)) if short else entry['name']
+            description = entry.get('description') or '(no description)'
+            if short:
+                label = ('%s  (%s)  %s'
+                         % (entry['name'], short, description))
+            else:
+                label = '%s  %s' % (entry['name'], description)
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, entry['name'])
-            tooltip = 'remote branch %s' % entry['name']
-            if entry.get('commit'):
-                tooltip += ' at %s' % entry['commit']
-            item.setToolTip(tooltip)
+            item.setToolTip('\n'.join(self._entry_detail_lines(entry, 'remote')))
             self.remote_list.addItem(item)
+        if selected_remote:
+            for row in range(self.remote_list.count()):
+                item = self.remote_list.item(row)
+                if item.data(Qt.UserRole) == selected_remote:
+                    self.remote_list.setCurrentItem(item)
+                    break
+
+    def selected_remote_branch(self) -> str:
+        """Name of the remote branch row selected in the remote list, or ''."""
+        items = self.remote_list.selectedItems()
+        if not items:
+            return ''
+        item = items[0]
+        ref = item.data(Qt.UserRole)
+        if ref:
+            return str(ref).strip()
+        return item.text().split('  ')[0].strip()
+
+    def _local_entry(self, name: str) -> dict | None:
+        for entry in self._local:
+            if entry['name'] == name:
+                return entry
+        return None
+
+    def _remote_entry(self, name: str) -> dict | None:
+        for entry in self._remote:
+            if entry['name'] == name:
+                return entry
+        return None
+
+    def _entry_detail_lines(self, entry: dict, kind: str) -> list[str]:
+        """Full detail text for a branch (details label + tooltips)."""
+        lines: list[str] = []
+        label = 'Local branch' if kind == 'local' else 'Remote branch'
+        lines.append('%s: %s' % (label, entry.get('name') or ''))
+        description = entry.get('description') or ''
+        source = entry.get('description_source') or ''
+        source_label = DESCRIPTION_SOURCE_LABELS.get(source, source)
+        line = 'Description: %s' % (description or '(no description)')
+        if source:
+            line += '  [source: %s]' % source_label
+        lines.append(line)
+        if entry.get('description_file'):
+            lines.append('Description file: %s' % entry['description_file'])
+        pr = entry.get('pr')
+        if kind == 'remote' and isinstance(pr, dict):
+            number = pr.get('number')
+            number_text = ('#%s' % number) if number not in (None, '') else '#?'
+            state = str(pr.get('state') or '?').upper()
+            if pr.get('is_draft'):
+                state += ', draft'
+            pr_line = 'PR: %s (%s) %s' % (number_text, state,
+                                          pr.get('title') or '(no title)')
+            if pr.get('url'):
+                pr_line += ' — %s' % pr['url']
+            lines.append(pr_line)
+            if pr.get('branch_description'):
+                lines.append('PR branch description: %s'
+                             % pr['branch_description'])
+        short = entry.get('short') or (entry.get('commit') or '')[:8]
+        subject = entry.get('subject') or ''
+        lines.append('Commit: %s — %s'
+                     % (short or '?', subject or '(no commit summary)'))
+        if entry.get('commit'):
+            lines.append('Commit SHA: %s' % entry['commit'])
+        if entry.get('author'):
+            lines.append('Author: %s' % entry['author'])
+        if entry.get('date'):
+            lines.append('Date: %s' % entry['date'])
+        if entry.get('note'):
+            lines.append('Note: %s' % entry['note'])
+        return lines
+
+    def _update_details(self) -> None:
+        kind = self._details_kind
+        entry = None
+        if kind == 'remote':
+            name = self.selected_remote_branch()
+            entry = self._remote_entry(name) if name else None
+            if entry is None:
+                kind = 'local'
+        if kind == 'local':
+            name = self.selected_local_branch()
+            entry = self._local_entry(name) if name else None
+        if entry is None:
+            self.details_label.setText(
+                'Select a local or remote branch to see its details.')
+            self.details_label.setToolTip('')
+            return
+        text = '\n'.join(self._entry_detail_lines(entry, kind))
+        self.details_label.setText(text)
+        self.details_label.setToolTip(text)
 
     def selected_local_branch(self) -> str:
         """Name of the local branch row selected in the local table, or ''."""
@@ -2486,6 +2795,7 @@ class BranchesTab(QWidget):
         self._local = _branch_entries(payload.get('local'))
         self._remote = _branch_entries(payload.get('remote'))
         self._remote_error = str(payload.get('remote_error') or '').strip()
+        self._pr_error = str(payload.get('pr_error') or '').strip()
         self._branch_repo_shown = str(payload.get('branch_repo') or '').strip()
         self._syncing = True
         try:
@@ -2501,15 +2811,26 @@ class BranchesTab(QWidget):
         self.local_empty_label.setVisible(not self._local)
 
         remote_error = self._remote_error
+        pr_error = self._pr_error
         if remote_error:
-            self.remote_status.setText('Remote unavailable: %s' % remote_error)
-            self.remote_status.setToolTip(remote_error)
+            text = 'Remote unavailable: %s' % remote_error
+            if pr_error:
+                text += ' PR info unavailable: %s' % pr_error
+            self.remote_status.setText(text)
+            self.remote_status.setToolTip(
+                remote_error + (('\n' + pr_error) if pr_error else ''))
         elif self._remote:
-            self.remote_status.setText('%d remote branch(es).' % len(self._remote))
-            self.remote_status.setToolTip('')
+            text = '%d remote branch(es).' % len(self._remote)
+            if pr_error:
+                text += ' PR info unavailable: %s' % pr_error
+            self.remote_status.setText(text)
+            self.remote_status.setToolTip(pr_error or '')
         else:
-            self.remote_status.setText('No remote branches listed.')
-            self.remote_status.setToolTip('')
+            text = 'No remote branches listed.'
+            if pr_error:
+                text += ' PR info unavailable: %s' % pr_error
+            self.remote_status.setText(text)
+            self.remote_status.setToolTip(pr_error or '')
 
         if self._local:
             summary = ('%d local, %d remote branch(es).' % (len(self._local),
@@ -2532,6 +2853,15 @@ class BranchesTab(QWidget):
                          ', '.join(entry['name'] for entry in self._remote) or 'none'))
         if remote_error:
             self.log_line('[gui] remote branches unavailable: %s' % remote_error)
+        if pr_error:
+            self.log_line('[gui] PR info unavailable: %s' % pr_error)
+        # Details: keep showing the selected remote branch when it still
+        # exists; otherwise fall back to the selected local branch.
+        if (self._details_kind == 'remote'
+                and not self.selected_remote_branch()):
+            self._details_kind = 'local'
+        self._update_action_buttons()
+        self._update_details()
 
     # -- create local branch ----------------------------------------------
     def create_branch(self) -> None:
@@ -2970,6 +3300,125 @@ class BranchesTab(QWidget):
                          'was restored to its previous tip (or left absent). '
                          'See the log.' % (exit_code, reason, target, target),
                          error=True)
+
+    # -- branch descriptions / notes (v0.0030) ----------------------------
+    def edit_local_description(self) -> None:
+        """Open the note editor for the selected local branch."""
+        if self._busy:
+            return
+        name = self.selected_local_branch()
+        if not name:
+            self._report_error('Select a local branch in the table first '
+                               '(nothing was changed).')
+            return
+        entry = self._local_entry(name)
+        self._open_description_dialog('local', name,
+                                      (entry or {}).get('note') or '')
+
+    def edit_remote_description(self) -> None:
+        """Open the note editor for the selected remote branch."""
+        if self._busy:
+            return
+        name = self.selected_remote_branch()
+        if not name:
+            self._report_error('Select a remote branch in the remote list '
+                               'first (nothing was changed).')
+            return
+        entry = self._remote_entry(name)
+        self._open_description_dialog('remote', name,
+                                      (entry or {}).get('note') or '')
+
+    def _open_description_dialog(self, kind: str, name: str,
+                                 initial_text: str):
+        """Show the note dialog prefilled with the raw ``note``.
+
+        Testing/self-test mode returns the dialog without ``exec_()`` (stored
+        as ``last_description_dialog``) so tests can inspect the prefill and
+        drive accept()/reject(); nothing is submitted until accepted.
+        """
+        dialog = BranchDescriptionDialog(self, kind=kind, name=name,
+                                         initial_text=initial_text)
+        self.last_description_dialog = dialog
+
+        def _accepted():
+            self._submit_branch_description(kind, name, dialog.text())
+
+        dialog.accepted.connect(_accepted)
+        dialog.rejected.connect(
+            lambda: self.log_line('[gui] description edit for %s branch %s '
+                                  'cancelled — nothing was changed.'
+                                  % (kind, name)))
+        if self.win.testing:
+            return dialog
+        dialog.exec_()
+        return dialog
+
+    def _submit_branch_description(self, kind: str, name: str,
+                                   text: str) -> None:
+        """Save/clear a branch note through the launcher (local-only write).
+
+        ``--set-branch-description NAME TEXT`` for local branches and
+        ``--set-remote-branch-description NAME TEXT`` for remote branches;
+        an empty TEXT clears the note.  No remote write happens here, so no
+        remote confirmation dialog is shown.
+        """
+        if self._busy:
+            return
+        kind = 'remote' if kind == 'remote' else 'local'
+        text = str(text or '').strip()
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._report_missing_launcher(launcher)
+            return
+        if not self.win.save_settings(quiet=True):
+            return
+        flag = ('--set-remote-branch-description' if kind == 'remote'
+                else '--set-branch-description')
+        args = list(argv) + [flag, name, text]
+        env = self.win.launch_env()
+        self._run_output = ''
+        self.log_line('')
+        self.log_line('=' * 78)
+        self.log_line('[gui] %s branch description: %s'
+                      % ('remote' if kind == 'remote' else 'local',
+                         runner.describe_argv(args)))
+        self.log_line('=' * 78)
+        self._pending_description = {'kind': kind, 'name': name, 'text': text}
+        action = 'Clearing' if not text else 'Saving'
+        self._set_busy(True, 'description',
+                       '%s the %s description for %s ...'
+                       % (action, kind, name))
+        self._runner = self.win.start_stream(
+            args, env, self.append_log, self._on_description_finished,
+            self._on_stream_failed)
+
+    def _on_description_finished(self, exit_code: int) -> None:
+        self._runner = None
+        pending = self._pending_description or {}
+        self._pending_description = None
+        kind = str(pending.get('kind') or 'local')
+        name = str(pending.get('name') or '')
+        text = str(pending.get('text') or '')
+        what = 'local' if kind == 'local' else 'remote'
+        self._set_busy(False)
+        self.log_line('')
+        if exit_code == 0:
+            action = 'cleared' if not text else 'set'
+            self.log_line('[gui] description %s for %s branch %s.'
+                          % (action, what, name))
+            # Keep the details area on the branch whose description was just
+            # edited (the refresh preserves its selection).
+            self._details_kind = 'remote' if kind == 'remote' else 'local'
+            self._pending_refresh_note = (
+                'Description %s for %s branch %s.' % (action, what, name))
+            self.refresh_branches()
+            return
+        self.log_line('[gui] description update failed with exit code %d — '
+                      'nothing was changed.' % exit_code)
+        self._set_status('Description update failed (exit %d) — the '
+                         'description was not changed. See the log.'
+                         % exit_code, error=True)
 
 
 # ---------------------------------------------------------------------------

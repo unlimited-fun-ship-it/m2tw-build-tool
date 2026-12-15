@@ -48,6 +48,13 @@ unchanged and restores/removes the local branch. Only the named branch is pushed
 releases or PRs are created. See
 [Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote).
 
+As of **v0.0030** the manager (version **1.3.0**) shows a **description** for every local
+and remote branch: an automatic commit summary, optional editable local notes, an optional
+`.github/branch-description.md` file in the branch, and GitHub PR info / a PR-body
+`Branch-Description:` marker when `gh` is available. Descriptions are **optional** and
+never block branch actions; notes are local-only writes (nothing is pushed). See
+[Branch descriptions](#branch-descriptions-v0030).
+
 ## Files
 
 Ship/keep this folder layout together — the manager finds the build engine
@@ -326,10 +333,15 @@ Tab order is now **Build, Branches, Dependencies, Storage, Games, Settings / Abo
 - **Branch repository (bare)** — editable path, **Browse...** and **Refresh branches**,
   a catalog/status line, and the note that local create/merge stay local while remote
   writes are explicit, fast-forward-only and confirmed (no force-push);
-- **Local branches (local only)** — name, short commit hash and subject; select one and
-  press **Push selected local branch to remote...** to upload it. **Remote branches
-  (source repository)** — name and short hash; they are used as bases/sources and are
-  written only by the confirmed push / remote-merge actions;
+- **Local branches (local only)** — name, short commit hash and description
+  (`name  short  description`); select one and press **Push selected local branch to
+  remote...** to upload it or **Edit local description...** to edit its local note.
+  **Remote branches (source repository)** — name, short hash and description; they are
+  used as bases/sources and are written only by the confirmed push / remote-merge
+  actions; select one and press **Edit remote description...** to edit its local note.
+  A **details label** below the lists shows the selected branch's full description and
+  source, the automatic commit summary and GitHub PR info; see
+  [Branch descriptions](#branch-descriptions-v0030);
 - **Create local branch** — new branch name, base combo (local names and
   `origin/NAME` remote entries; default `2022` when present, otherwise the selected
   `SourceBranch`), an optional **merge-sources** checklist (local names and
@@ -429,17 +441,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
     -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
 ```
 
-`-Operation list|create|merge|push|merge-remote`, `-GitExe`, `-BranchRepoPath`,
-`-RepoUrl`, `-Name`, `-Base` (default `2022`), `-Merge` (one comma-separated value, e.g.
-`-Merge origin/a,origin/b`; **do not repeat `-Merge`** — PowerShell's parameter binder
-rejects a repeated `-Merge a -Merge b` with a binding error; the manager passes one
-comma-joined value), `-Target`, `-Push` (only with `-Operation create`) and `-Json`.
-`list` prints local branches (name, short hash, subject) and remote
-branches (name, short hash); a failed remote query prints a warning and still exits 0.
+`-Operation list|create|merge|push|merge-remote|set-description`, `-GitExe`,
+`-BranchRepoPath`, `-RepoUrl`, `-Name`, `-Base` (default `2022`), `-Merge` (one
+comma-separated value, e.g. `-Merge origin/a,origin/b`; **do not repeat `-Merge`** —
+PowerShell's parameter binder rejects a repeated `-Merge a -Merge b` with a binding
+error; the manager passes one comma-joined value), `-Target`, `-Push` (only with
+`-Operation create`), `-Description`/`-Remote` (for `set-description`), `-GhExe`
+(default `gh`, for PR info), `-PrRepoSlug` (override the GitHub slug) and `-Json`.
+`list` prints local branches (name, short hash, description) and remote branches (name,
+short hash, description); a failed remote query prints a warning and still exits 0.
 `-Json` for `list` returns `repo_url`, `branch_repo`, `branch_repo_exists`, `local`
-(objects with `name`, `commit`, `short`, `subject`), `remote` (objects with `name`,
-`commit`, `short`) and `remote_error`; `create`, `merge`, `push` and `merge-remote` also
-support `-Json` (a successful `create -Push` adds a `push` object; see
+(objects with `name`, `commit`, `short`, `subject`, `author`, `date`, `note`,
+`description`, `description_source`, `description_file`), `remote` (the same plus `pr`),
+`remote_error` and `pr_error` (see
+[Branch descriptions](#branch-descriptions-v0030)); `create`, `merge`, `push`,
+`merge-remote` and `set-description` also support `-Json` (a successful `create -Push`
+adds a `push` object; see
 [Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote)).
 Exit codes: **0** ok, **2** usage/validation, **4** fetch/merge, **75** another branch
 operation is running. A missing or unknown `-Operation` is a usage error (exit 2,
@@ -582,6 +599,138 @@ remote-merge result (`operation: 'merge_remote'`, `target`, `remote_url`,
 `create -Push`. Exit codes stay **0** ok, **2** usage/validation (including a local
 target ahead of the remote), **4** fetch/merge/push refusal or failure, **75** another
 branch operation is running. The output wording matches the log and the Linux launcher.
+
+### Branch descriptions (v0.0030)
+
+Every local and remote branch has an **optional description**. Descriptions are
+informational only — they never block create/merge/push/build, and nothing fails when
+they are missing. The manager computes, best-effort:
+
+- an automatic **commit summary** from the branch tip: latest commit subject, author and
+  date (ISO 8601) — always shown separately, never hidden by a description;
+- an editable **local note** (below);
+- an optional **description file** `.github/branch-description.md` at the branch tip;
+- **GitHub PR info** for remote branches when the repository is GitHub and `gh` is
+  installed/authenticated (skipped gracefully otherwise).
+
+**Precedence.** The primary description and its source (`description_source`):
+
+| Branch | Order (first non-empty wins) | `description_source` values |
+| --- | --- | --- |
+| local | local note → `.github/branch-description.md` → latest commit subject | `note`, `file`, `commit` |
+| remote | local note → PR-body `Branch-Description:` marker → `.github/branch-description.md` → PR title → latest commit subject | `note`, `pr-marker`, `file`, `pr-title`, `commit` (`''` when none) |
+
+`description_file` is `.github/branch-description.md` when that description file was found
+on the branch (even if a higher-precedence note wins), else empty. On a remote branch with
+no note and no metadata/PR info, the description is empty (`''`); the name and commit still
+list. The automatic commit summary is always available separately.
+
+**Editable local notes (local-only; nothing is pushed).** Notes live in the branch
+repository's git config — never committed, never pushed, no remote write and no remote
+confirmation needed:
+
+- local branch: `branch.<name>.description` (git-native; compatible with
+  `git branch --edit-description`, e.g. `git config branch.<name>.description "<text>"`);
+- remote branch: `m2tw-remote.<name>.description` (a local note *about* the remote branch).
+
+An empty note clears it. In the manager, select a branch and press **Edit local
+description...** or **Edit remote description...**: a small prompt prefilled with the
+current note (leave empty and press OK to clear; Cancel changes nothing) saves through
+`BranchOps.ps1 -Operation set-description`; the lists and details refresh afterwards. From a
+terminal:
+
+```powershell
+# local note for local branch integration
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation set-description -Name integration -Description "what this branch is for" `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+# clear it
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation set-description -Name integration -Description "" `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+# local note ABOUT a remote branch (still local only)
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation set-description -Name feature-a -Description "remote branch note" -Remote `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+```
+
+`-Description` is one argument (`""` clears); `-Remote` targets the remote-branch note.
+`-Json` returns `{operation:'set_description', name, remote, description, cleared}`;
+human output is `description set for local branch '<name>'` / `description cleared for
+remote branch '<name>'` (etc.). Exit codes: 0 ok, 2 usage/validation (missing/invalid
+branch name or missing `-Description`), 75 another branch operation holds the lock.
+`Set-BranchDescriptionNote` is the library helper behind it.
+
+**Optional description file `.github/branch-description.md`.** A plain-text/Markdown
+file committed at the branch tip. It is **optional** — never required; branches without
+it fall back to the note/PR/commit subject. The tool only **reads** it; users (or an AI)
+commit it on the branch with normal git. The text is trimmed and capped at 4000
+characters. It is read from the local branch tip (`git show
+refs/heads/<name>:.github/branch-description.md`) or from the remote tip, and works with
+any remote (not just GitHub).
+
+**GitHub PR info and the PR-body marker.** For remote branches only, when the source
+repository is a GitHub repository and `gh` is installed and authenticated, the manager
+lists the repository's pull requests (`gh pr list`, read-only and optional; skipped
+gracefully when gh/GitHub is unavailable). Per remote branch it exposes the PR number,
+title, state (`OPEN`/`CLOSED`/`MERGED`), draft flag and URL; when several PRs share a head
+branch an **OPEN** one wins, otherwise the most recently updated is used. No PR lookup is
+done for local branches.
+
+A PR can carry a shared description through a line in its body (edited on GitHub, not by
+the tool):
+
+```
+Branch-Description: short text for this branch
+```
+
+The key is case-insensitive and the HTML-comment form
+`<!-- Branch-Description: short text -->` is accepted too; the first non-empty match is
+used, trimmed. That marker overrides the branch description file and the PR title; the
+**PR title** is used as the description when there is no marker and no higher-precedence
+source. The tool never edits PRs.
+
+**Reading descriptions and metadata.** *Refresh branches* (and the Build tab's *Refresh
+list*) runs `windows/lib/BranchOps.ps1 -Operation list -Json`, which returns the existing
+keys plus, for each local branch: `name`, `commit`, `short`, `subject`, `author`, `date`,
+`note`, `description`, `description_source`, `description_file`; for each remote branch
+the same fields plus `pr` (`{number, title, state, is_draft, url, branch_description}` or
+`null`); and top-level `pr_error` (string; `''` when no PR lookup was attempted or it
+succeeded). `remote_error` reports remote reachability/metadata problems and `pr_error`
+reports PR-lookup problems; both are warnings — local branches still list and notes still
+work. Plain `-Operation list` text shows `name  short  description` for local and remote
+branches (falling back to `(no description)` when empty).
+
+How remote metadata is read (best-effort; may take several seconds on a big repository):
+
+- a **local-path** source repository is read directly (`git -C <path> for-each-ref ...`,
+  the description file via `git show`), without fetching;
+- a **network** repository uses a temporary bare cache repo in a temp folder: a shallow,
+  blobless fetch of all branches (`git fetch --force --no-tags --prune --depth=1
+  --filter=blob:none origin '+refs/heads/*:refs/remotes/origin/*'`), then metadata from
+  `for-each-ref` and the description file lazily via `git show`; the temp cache is
+  **removed afterwards**;
+- if the metadata fetch fails, remote entries keep name + commit and the warning
+  (`remote_error`) explains; notes and PR info still work where available.
+
+Refresh is asynchronous in the manager (the window stays responsive). On a large
+repository (a few hundred branches) a refresh took roughly **17 s** in the Windows
+manager — the temporary metadata fetch, the PR list and the per-branch description-file
+check — so expect a few seconds on big repositories. Nothing is written to the branch
+repository or the remote by a refresh (the temp cache is removed).
+
+**GitHub CLI and repository slug.** PR lookup needs `gh` (signed in as elsewhere) and a
+GitHub source URL. `-GhExe` overrides the gh executable and `-PrRepoSlug <owner/repo>`
+overrides the repository slug (useful for local-path remotes or tests); the default slug
+comes from `SourceRepoUrl`. If gh is missing, not signed in or returns an error,
+`pr_error` says so and descriptions fall back to note/file/PR title/commit subject —
+nothing fails.
+
+**Manager UI.** The local and remote branch lists show descriptions; selecting a branch
+fills the **details label** with the full description and its source, the automatic
+commit summary (author, date, subject), the local note, the description file when present,
+and GitHub PR info (`GitHub PR #n (STATE[, draft]): title` + URL) for remote branches.
+The self-test now defines **18 checks** (including the description precedence).
 
 ### Dependencies tab
 
@@ -880,6 +1029,22 @@ is extended for the new operations, controls, confirmations and README checks:
 **17 checks**. A run of the v0.0029 manager (remote operations on a real Windows machine)
 remains the end-to-end validation step.
 
+**v0.0030 status (2026-12-15):** again **no new real-Windows execution** in this authoring
+session. Branch descriptions (automatic commit summary, local notes, optional
+`.github/branch-description.md`, GitHub PR info + `Branch-Description:` marker,
+precedence, `Set-BranchDescriptionNote`, `Get-RemoteBranchMetadata`, `Get-BranchListing`,
+BranchOps `list -Json` / `set-description`, metadata/PR failure tolerance) are covered by
+the offline cross-platform suite `windows/tests/branch-tests.ps1` (local bare git repos
+and a fake `gh`; no network): **1279 pass** (0 fail) on PowerShell 7 on Linux.
+`windows/tests/validate.ps1` is extended for the new controls, BranchOps options, list
+JSON and README checks: **410/410 checks**. The manager version is **1.3.0** and the
+self-test now defines **18 checks** (including description precedence). A real-repository
+check (a large GitHub repository with 209 remote branches, 130 of them with PR info)
+resolved descriptions as designed (PR title fallback, commit subject when there is no
+PR); a refresh took about **17 s** there (temporary blobless metadata fetch + PR list +
+per-branch description-file check). A run of the v0.0030 manager on a real Windows
+machine remains the end-to-end validation step.
+
 ## Known limitations
 
 - The manager runs elevated, so the GUI and the child processes share the
@@ -923,6 +1088,16 @@ remains the end-to-end validation step.
   In this authoring environment (no Steam, no game install) they were validated
   with fake game dirs/logs and the pure-helper test suite only, so a run on a
   real Windows machine is still the end-to-end validation step.
+- **Branch descriptions** (v0.0030) are informational and best-effort, never required:
+  the tool does **not** write or publish descriptions to the remote — notes are local git
+  config only (never committed/pushed), and `.github/branch-description.md` / the PR-body
+  `Branch-Description:` marker must be committed or edited by a person (or an AI) with
+  normal git/GitHub. PR info needs GitHub + `gh`; otherwise `pr_error` and the fallbacks
+  apply. A network remote's metadata is read through a temporary shallow fetch, so
+  *Refresh branches* can take several seconds on a large repository (about 17 s in a
+  209-branch GitHub repository); a local-path remote is read directly. Metadata/PR
+  failures only warn — a description may be empty and fall back to the commit subject;
+  they never block branch actions.
 - **Local branches** (v0.0028) exist only in the tool-managed branch repository on
   this machine; local create/merge never push. Since v0.0029 the **explicit, confirmed
   remote actions** (push a local branch, create a remote branch, merge remote branches
@@ -972,6 +1147,13 @@ remains the end-to-end validation step.
   restores the target to its previous tip, leaves no conflict markers and no temporary
   `.m2tw-merge-<guid>` worktree, and a target checked out in another worktree is refused
   rather than moved. Branch operations are serialised by `${BranchRepoPath}.lock`.
+- Branch descriptions (v0.0030) are informational: notes are written only to the branch
+  repository's local git config (`branch.<name>.description` / `m2tw-remote.<name>.description`;
+  never pushed, no remote confirmation needed); `.github/branch-description.md` and the
+  PR-body marker are read-only for the tool (users/AI commit/edit them); PR lookup is a
+  read-only `gh pr list` (optional, GitHub only); remote metadata uses a temporary shallow
+  cache in a temp folder that is removed afterwards. Failures only warn
+  (`remote_error`/`pr_error`) and never change branches or block actions.
 
 ## License and distribution
 
@@ -1008,6 +1190,11 @@ data.
 | After a failed create+push, the new local branch is not yet shown in the Branches/Build lists | The local branch may have been created and kept while the push failed; press **Refresh branches** on the Branches tab to see it (the remote branch was not created). The Linux GUI refreshes automatically in this case. |
 | Push/remote merge fails with authentication or network errors | Sign in for the remote repository with Git Credential Manager or `gh auth login` in a normal terminal; check that the Build tab **Repository URL** is a repository you can write to. The manager sets `GIT_TERMINAL_PROMPT=0`, so credential failures are reported instead of hanging. |
 | Building a local branch uses the wrong commit | Local branches are built from their **committed** tip; commit edits in your worktree first. The log shows the source stage fetching the local branch from the branch repository. |
+| Branch descriptions are empty or show only the commit subject | No note/file/PR was found. Set a local note with **Edit local description...** / **Edit remote description...**, or commit `.github/branch-description.md` on the branch; on a remote, add a `Branch-Description:` line to the PR body (or rely on the PR title). Descriptions are optional and never block anything. |
+| "pull-request descriptions are unavailable" / `pr_error` is set | `gh` is missing, not signed in, or the repository is not GitHub / the slug is wrong. Sign in (`gh auth login`) or check the Build tab Repository URL; descriptions fall back to note/file/PR title/commit subject. Use `-PrRepoSlug` for a local-path remote. |
+| *Refresh branches* is slow | On a network remote it does a temporary shallow/blobless fetch of all branches plus the PR list and per-branch description-file check (about 17 s for ~209 branches). The refresh is asynchronous — wait for it, or point `SourceRepoUrl` at a local-path repository (read directly). |
+| A saved description note does not appear | Press **Refresh branches**; the note is local git config in the branch repository (`git -C "<BranchRepoPath>" config --get branch.<name>.description` or `m2tw-remote.<name>.description`) and is never pushed. Notes are local-only; the description file/PR marker is what other people can see. |
+| GitHub PR info picks an unexpected PR | When several PRs share a head branch an OPEN one wins, otherwise the most recently updated. No PR lookup is done for local branches, and PR info is skipped gracefully without `gh`/GitHub. |
 | Visual Studio installer asks for a reboot (exit 3010 / 0) | Reboot, then **Install / repair missing...** again. |
 | The manager keeps asking about modifying an existing Visual Studio install | Leave **Don't ask me again** ticked (records `VsProfilePrompt=never`) or untick *Ask before modifying...* on the Settings tab; the explicit **Apply profile to existing Visual Studio...** button always works. |
 | Visual Studio README-parity install is not complete | It is an attempt to mirror the upstream README, which may change: use **Apply profile to existing Visual Studio...** on the Settings tab to add the missing components, or switch the profile to Minimal build-only. |

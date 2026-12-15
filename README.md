@@ -137,6 +137,17 @@ Nothing is force-pushed, no tags/releases/PRs are created, and a conflict or fai
 leaves the remote unchanged and restores/removes the local target. See
 [Remote branch operations (v0.0029)](#remote-branch-operations-v0029) and
 [windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote).
+**v0.0030** adds optional **branch descriptions**: an automatic commit summary for every
+branch, editable local notes (`branch.<name>.description` / `m2tw-remote.<name>.description`),
+an optional `.github/branch-description.md` file in the branch, and GitHub PR info plus a
+PR-body `Branch-Description:` marker when `gh` is available. Descriptions are best-effort
+and never block branch actions; notes are local-only writes (the tool never publishes
+descriptions to the remote). Linux GUI 1.7 and Windows manager 1.3.0 show descriptions in
+the branch lists with a details panel and edit-note buttons; Linux adds
+`--set-branch-description` / `--set-remote-branch-description`, Windows adds BranchOps
+`-Operation set-description`. See
+[Branch descriptions (v0.0030)](#branch-descriptions-v0030) and
+[windows/README.md](windows/README.md#branch-descriptions-v0030).
 See [PLAN.md](PLAN.md) for the full plan, [state/stage4.json](state/stage4.json),
 [state/stage5.json](state/stage5.json), and [state/vm-backups.json](state/vm-backups.json).
 
@@ -669,7 +680,8 @@ $L --merge-remote integration --merge feature-a --merge origin/feature-b  # merg
   (objects with `name`, `commit`, `short`, `subject`), `remote` (objects with `name`,
   `commit`) and `remote_error`; `local` is `[]` when the branch repository does not
   exist yet. If the remote cannot be read, a plain warning is printed, the remote list
-  is empty and the exit code is still `0`.
+  is empty and the exit code is still `0`. On Linux both the plain and the `--json`
+  listing are rendered with python3 (v0.0030 descriptions/PR info are assembled there).
 - `--create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]` creates a local branch.
   `BASE` defaults to `M2TW_BRANCH` (normally `2022`). Base resolution: `origin/<name>`
   forces the remote branch `<name>`; otherwise the local branch is used if it exists,
@@ -780,7 +792,7 @@ switch it to another branch, or merge into a different local branch.
 
 ### GUI: Branches tab
 
-The Linux M2TW Build Manager (GUI 1.6 in v0.0029) has **8 tabs**: Build, **Branches**,
+The Linux M2TW Build Manager (GUI 1.7 in v0.0030) has **8 tabs**: Build, **Branches**,
 Storage, Games, Headless Tests, Dependencies, About, GitHub. The **Branches** tab sits
 right after Build and is a thin front-end over the launcher:
 
@@ -827,7 +839,7 @@ right after Build and is a thin front-end over the launcher:
 
 ### Windows Build Manager: Branches tab (v0.0028)
 
-The Windows-only manager (version 1.2.0) has the same local-branch model in a new
+The Windows-only manager (version 1.3.0) has the same local-branch model in a new
 **Branches** tab. Its tabs are now **Build, Branches, Dependencies, Storage, Games,
 Settings / About** (six tabs, Branches after Build). It manages a tool-managed bare
 branch repository at `BranchRepoPath` (default `F:\m2tw-branches`), creates local
@@ -963,8 +975,13 @@ $L --merge-remote integration --merge feature-a --merge origin/feature-b
   refreshes. On failure the status says the remote branch is unchanged.
 - Every remote write is confirmed first; the GUI still runs no git commands — it only
   calls the launcher. See [gui/README.md](gui/README.md).
+- Since v0.0030 (GUI 1.7) the local table (`Name | Commit | Description`), the remote list
+  and a details panel show branch descriptions, commit summaries and GitHub PR info;
+  **Edit local description...** / **Edit remote description...** save a local note (empty
+  clears; local-only, nothing pushed). See
+  [Branch descriptions (v0.0030)](#branch-descriptions-v0030).
 
-### Windows Build Manager 1.2.0
+### Windows Build Manager 1.3.0
 
 The Branches tab has the same three remote actions, all confirmed, fast-forward only and
 never force-pushing: the **Also create the remote branch (push the new branch to the
@@ -974,8 +991,107 @@ confirmed, fast-forward only)** group with a remote target, remote sources (targ
 excluded) and **Merge remote branches...**. BranchOps runs them as
 `-Operation push`, `-Operation merge-remote` and `-Operation create -Push`; the branch
 catalogue refresh, completion messages and busy-button handling follow the local
-operations. Details (including the `BranchOps.ps1` terminal form and `-Json` fields) are
-in [windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote).
+operations. Since v0.0030 (manager 1.3.0) the lists show branch descriptions with a
+details panel and **Edit local description...** / **Edit remote description...** buttons;
+the refresh runs BranchOps `list -Json` and includes the metadata and PR info (async, can
+take a few seconds on a big repository). Details (including the `BranchOps.ps1` terminal
+form and `-Json` fields) are in
+[windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote)
+and [windows/README.md](windows/README.md#branch-descriptions-v0030).
+
+## Branch descriptions (v0.0030)
+
+**Were branch descriptions in the tool before?** No. v0.0030 adds an **optional**
+description for every local and remote branch, combining an automatic commit summary with
+editable local notes, an optional `.github/branch-description.md` file in the branch and
+GitHub PR info when available. Descriptions are informational only: they are best-effort,
+never required, never block create/merge/push/build, and a metadata/PR failure only
+produces a warning.
+
+### What a description is made of
+
+| Source | What it is |
+| --- | --- |
+| Commit summary | automatic: latest commit subject, author and date (ISO 8601) — always shown separately; a description never hides it |
+| Local note | editable, **local-only**: `branch.<name>.description` (git-native; `git branch --edit-description` compatible) for a local branch, `m2tw-remote.<name>.description` for a remote branch; stored in the branch repository's git config; never committed or pushed; an empty note clears it |
+| Description file | optional `.github/branch-description.md` committed at the branch tip (plain text/Markdown, trimmed, max 4000 characters); the tool only **reads** it; works with any remote |
+| GitHub PR | for remote branches on a GitHub repository when `gh` is installed/authenticated: PR number, title, state (`OPEN`/`CLOSED`/`MERGED`), draft flag and URL. If several PRs share a head branch an **OPEN** one wins, otherwise the most recently updated; no PR lookup for local branches |
+| PR-body marker | `Branch-Description: <text>` line in the PR body (or `<!-- Branch-Description: <text> -->`); case-insensitive key, first non-empty match; edited on GitHub, not by the tool |
+
+**Precedence** (first non-empty wins; `description_source`):
+
+- **local branch:** local note (`note`) → description file (`file`) → latest commit
+  subject (`commit`);
+- **remote branch:** local note (`note`) → PR-body `Branch-Description:` marker
+  (`pr-marker`) → description file (`file`) → PR title (`pr-title`) → latest commit
+  subject (`commit`); `''` when none exist (e.g. metadata unavailable and no note).
+
+`description_file` is `.github/branch-description.md` when that description file was found
+on the branch (even if a higher-precedence note wins), else empty. The automatic commit
+summary (`subject`, `author`, `date`) is always exposed separately.
+
+**Nothing is published by the tool:** notes are local git config; the description file and
+the PR-body marker are read-only for the tool — commit the file on the branch or edit the
+PR body on GitHub with normal git/GitHub. PR lookup is a read-only `gh pr list`.
+
+### Editing notes (local-only; nothing is pushed)
+
+**Linux CLI** (standalone; no build, no VM; uses the branch-repository lock):
+
+```bash
+m2tw-latest-build --set-branch-description my-fix "what this branch is for"
+m2tw-latest-build --set-branch-description my-fix ""            # clear the note
+m2tw-latest-build --set-remote-branch-description feature-a "note about the remote branch"
+m2tw-latest-build --set-remote-branch-description feature-a ""  # clear it
+```
+
+An empty `TEXT` clears the note. A local note requires the local branch to exist; a remote
+note needs no remote lookup and accepts/strips an `origin/` prefix. Output is `[m2tw]
+description set for local branch '<name>'` /
+`description cleared for ...` (local or remote); invalid name or missing local branch exits
+`2`, and a busy branch-repo lock exits `75`.
+
+**Linux GUI 1.7:** the Branches tab shows descriptions in the local table
+(`Name | Commit | Description`) and the remote list, with a details panel (description and
+source, automatic commit summary, GitHub PR info) and **Edit local description...** /
+**Edit remote description...** buttons. The dialog is prefilled with the current note;
+leaving it empty clears it and Cancel does nothing. Notes are local-only writes — no remote
+write and no remote confirmation — and the lists refresh after saving.
+
+**Windows:** BranchOps `-Operation set-description -Name <branch> -Description "<text>"
+[-Remote]` (one argument; `-Description ""` clears; `-Json` returns
+`{operation:'set_description', name, remote, description, cleared}`; exit `0`/`2`/`75`) and
+the library helper `Set-BranchDescriptionNote`. The manager (1.3.0) has **Edit local
+description...** / **Edit remote description...** prompts and refreshes after saving.
+
+### Reading descriptions and metadata
+
+- **Linux:** `--branch-list` / `--branch-list --json`. **Windows:** `BranchOps.ps1
+  -Operation list [-Json]` (the manager's *Refresh branches* uses it). Plain text lines show
+  `name  short  description` (falling back to `(no description)` when empty).
+- **JSON** keeps the existing keys and adds, for each local branch: `subject`, `author`,
+  `date`, `note`, `description`, `description_source`, `description_file`; for each remote
+  branch the same fields plus `pr` (`{number, title, state, is_draft, url,
+  branch_description}` or `null`); top-level `pr_error` alongside `remote_error`.
+  `remote_error` reports remote reachability/metadata problems; `pr_error` reports PR lookup
+  problems (gh missing/failed). Both are warnings — local branches still list and notes
+  still work.
+- **Metadata cost:** a local-path source repository is read directly (no fetch). A network
+  repository uses a temporary bare cache repo: a shallow, blobless fetch of all heads
+  (`--depth=1 --filter=blob:none`, then `for-each-ref` and the description file lazily via
+  `git show`), removed afterwards. On a large repository this takes a few seconds — a
+  209-branch GitHub repository took about 5.5 s for the metadata fetch and roughly 17 s for
+  a full Windows manager refresh including the PR list and per-branch file checks. Refresh
+  is asynchronous in both GUIs.
+- **Graceful failure:** if metadata cannot be fetched, remote entries keep name + commit
+  (descriptions may be empty) and `remote_error`/the warning explains; notes and PR info
+  still work where available. PR info needs a GitHub repository and `gh`; without them it
+  is skipped (`pr_error`) and descriptions fall back to the note/file/PR title/commit
+  subject. `M2TW_PR_REPO_SLUG` (Linux) / `-PrRepoSlug` (Windows) override the GitHub slug
+  for local-path remotes or tests; `-GhExe` overrides the gh executable.
+- **Cost/failure never blocks anything:** descriptions are optional metadata; missing
+  descriptions, missing `gh` or a failed metadata fetch never stop branch creation,
+  merging, pushing or building.
 
 ## Headless game-load tests (v0.0022 — opt-in, disabled by default)
 
@@ -1064,6 +1180,13 @@ and [windows/README.md](windows/README.md#headless-game-load-tests-opt-in).
   and `--merge-remote` operations (and the same actions in both GUIs): never force-pushed,
   only the named branch, only the configured remote URL, and a failed merge/push leaves the
   remote unchanged and restores/removes the local target.
+- Branch descriptions (v0.0030) are informational: notes live only in the branch
+  repository's local git config (never committed or pushed, no remote confirmation needed);
+  `.github/branch-description.md` and the PR-body marker are read-only for the tool
+  (users/AI commit/edit them); PR lookup is a read-only `gh pr list` (optional, GitHub
+  only); remote metadata uses a temporary shallow cache that is removed afterwards.
+  Metadata/PR failures only warn (`remote_error`/`pr_error`) and never change branches or
+  block actions.
 - Stage 2 fetched one **public** upstream tool package (PowerShell/Win32-OpenSSH) as a bootstrap
   fallback; URL, tag, SHA-256, and size are recorded in
   [bootstrap/OpenSSH-Win64.provenance.txt](bootstrap/OpenSSH-Win64.provenance.txt). The private
@@ -1119,10 +1242,11 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   `m2tw-latest-build --vm-check` / `--vm-setup` wrap it.
 - **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - **8 tabs** (Build, Branches,
   Storage, Games, Headless Tests, Dependencies, About, GitHub): local branch create +
-  auto-merge (**Branches** tab, v0.0027; optional merge sources on create, GUI 1.5) and
+  auto-merge (**Branches** tab, v0.0027; optional merge sources on create, GUI 1.5),
   confirmed remote writes (push local branch, create remote branch, merge remote
-  branches; GUI 1.6), branches, build config/target, per-branch retention, **per-branch
-  install folders**, game-dir detection, dependencies, in-window GitHub sign-in.
+  branches; GUI 1.6) and branch descriptions with PR info and edit-note buttons (GUI 1.7),
+  branches, build config/target, per-branch retention, **per-branch install folders**,
+  game-dir detection, dependencies, in-window GitHub sign-in.
 - [PLAN.md](PLAN.md) - updated implementation plan (dual-game facts, completed Stage 2, stages
   3-5, schemas, risks, acceptance criteria).
 - [state/stage2.json](state/stage2.json) - Stage 2 completion record and guest inventory.
@@ -1147,19 +1271,22 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   [state/stage5.json](state/stage5.json).
 - [build-guide/BUILD-GUIDE.md](build-guide/BUILD-GUIDE.md) - manual Windows VM build recipe
   (dual-game aware), with [build-rex-m2ex.cmd](build-guide/build-rex-m2ex.cmd) beside it.
-- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 GUI (1.6) with 8 tabs
+- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 GUI (1.7) with 8 tabs
   (including **Branches** for local branch create + auto-merge with optional merge sources
-  on create, and confirmed remote writes: push a local branch, create a remote branch,
-  merge remote branches) for branches, build config, target, per-branch retention,
-  game-directory detection/managed-copy installation, and missing-dependency install with
-  disk-space estimates.
-- Local branches (v0.0027; one-step create+merge and Windows manager in v0.0028) and
-  remote writes (v0.0029): [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027)
-  and [Remote branch operations](#remote-branch-operations-v0029) - Linux CLI and Branches
-  tab; offline suites [launcher/tests/branch-tests.sh](launcher/tests/branch-tests.sh) and
+  on create, confirmed remote writes: push a local branch, create a remote branch, merge
+  remote branches, and branch descriptions with PR info and edit-note buttons) for
+  branches, build config, target, per-branch retention, game-directory
+  detection/managed-copy installation, and missing-dependency install with disk-space
+  estimates.
+- Local branches (v0.0027; one-step create+merge and Windows manager in v0.0028), remote
+  writes (v0.0029) and branch descriptions (v0.0030):
+  [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027),
+  [Remote branch operations](#remote-branch-operations-v0029) and
+  [Branch descriptions](#branch-descriptions-v0030) - Linux CLI and Branches tab; offline
+  suites [launcher/tests/branch-tests.sh](launcher/tests/branch-tests.sh) and
   [windows/tests/branch-tests.ps1](windows/tests/branch-tests.ps1).
 - Windows-only manager (no VM, no SSH): [windows/README.md](windows/README.md) - WinForms GUI
-  (version 1.2.0) that drives [provision-and-build.ps1](pipeline/guest/provision-and-build.ps1);
+  (version 1.3.0) that drives [provision-and-build.ps1](pipeline/guest/provision-and-build.ps1);
   defaults to fetching the newest `2022` branch commit before every build (managed clone; local
   clones are never auto-updated), asks for a Visual Studio 2026 profile (minimal build-only
   recommended vs repository-README parity) and offers the optional GitHub Desktop install.
@@ -1168,7 +1295,11 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   repository (`BranchRepoPath`, default `F:\m2tw-branches`); v0.0029 adds confirmed
   fast-forward-only remote writes (create remote branch, push selected local branch, merge
   remote branches into a remote branch) through the same tab and terminal helper
-  [windows/lib/BranchOps.ps1](windows/lib/BranchOps.ps1) (`push`/`merge-remote`/`create -Push`).
+  [windows/lib/BranchOps.ps1](windows/lib/BranchOps.ps1) (`push`/`merge-remote`/`create -Push`);
+  v0.0030 adds optional branch descriptions (automatic commit summaries, local notes, optional
+  `.github/branch-description.md`, GitHub PR info + `Branch-Description:` marker; BranchOps
+  `list -Json` / `set-description`) shown in the Branches lists with a details panel and
+  edit-note buttons.
 - Dependency manager: [launcher/m2tw-deps.sh](launcher/m2tw-deps.sh) - missing tools plus
   download/installed size estimates; used by the launcher and the GUI.
 - Game install engine: [pipeline/rex-install-build.sh](pipeline/rex-install-build.sh) - read-only

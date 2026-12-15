@@ -127,6 +127,17 @@ expect_eq() { # DESCRIPTION WANTED GOT
     fi
 }
 
+expect_substr() { # DESCRIPTION TEXT SUBSTRING
+    case "$2" in
+        *"$3"*)
+            pass "$1"
+            ;;
+        *)
+            fail "$1 (text '$2' does not contain '$3')"
+            ;;
+    esac
+}
+
 expect_rc() { # DESCRIPTION WANTED_RC COMMAND...
     local desc=$1 want=$2 got
     shift 2
@@ -256,6 +267,7 @@ local_commit() { # BRANCH FILE CONTENT [MESSAGE]
         git clone -q -b "$branch" "$BR" "$work" &&
             git -C "$work" config user.email tests@example.invalid &&
             git -C "$work" config user.name tests &&
+            mkdir -p -- "$(dirname -- "$work/$file")" &&
             printf '%s\n' "$content" >"$work/$file" &&
             git -C "$work" add -A &&
             git -C "$work" commit -qm "$msg" &&
@@ -283,6 +295,7 @@ upstream_add_branch() { # NAME BASE FILE CONTENT [MESSAGE]
             git -C "$work" config user.email tests@example.invalid &&
             git -C "$work" config user.name tests &&
             git -C "$work" checkout -q -b "$name" "origin/$base" &&
+            mkdir -p -- "$(dirname -- "$work/$file")" &&
             printf '%s\n' "$content" >"$work/$file" &&
             git -C "$work" add -A &&
             git -C "$work" commit -qm "$msg" &&
@@ -310,6 +323,7 @@ remote_commit() { # BRANCH FILE CONTENT [MESSAGE]
         git clone -q -b "$branch" "$REMOTE_BARE" "$work" &&
             git -C "$work" config user.email tests@example.invalid &&
             git -C "$work" config user.name tests &&
+            mkdir -p -- "$(dirname -- "$work/$file")" &&
             printf '%s\n' "$content" >"$work/$file" &&
             git -C "$work" add -A &&
             git -C "$work" commit -qm "$msg" &&
@@ -337,6 +351,7 @@ remote_add_branch() { # NAME BASE FILE CONTENT [MESSAGE]
             git -C "$work" config user.email tests@example.invalid &&
             git -C "$work" config user.name tests &&
             git -C "$work" checkout -q -b "$name" "origin/$base" &&
+            mkdir -p -- "$(dirname -- "$work/$file")" &&
             printf '%s\n' "$content" >"$work/$file" &&
             git -C "$work" add -A &&
             git -C "$work" commit -qm "$msg" &&
@@ -396,6 +411,30 @@ exec "$real" "\$@"
 EOF
     chmod +x "$dir/git"
     printf '%s' "$dir"
+}
+
+# write_fake_gh BIN PR_JSON ARGS_LOG - a fake `gh` for --branch-list PR info:
+# records argv into ARGS_LOG and prints PR_JSON.  FAKE_GH_FAIL=1 makes it exit
+# 1 with a message, FAKE_GH_MALFORMED=1 prints non-JSON (exit 0),
+# FAKE_GH_EMPTY=1 prints nothing (exit 0).  No network.
+write_fake_gh() { # BIN PR_JSON ARGS_LOG
+    cat >"$1" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$3"
+if [ "\${FAKE_GH_FAIL:-0}" = 1 ]; then
+    printf 'gh: simulated failure\n' >&2
+    exit 1
+fi
+if [ "\${FAKE_GH_MALFORMED:-0}" = 1 ]; then
+    printf 'this is not JSON\n'
+    exit 0
+fi
+if [ "\${FAKE_GH_EMPTY:-0}" = 1 ]; then
+    exit 0
+fi
+cat "$2"
+EOF
+    chmod +x "$1"
 }
 
 # expect_ancestor DESC TIP BRANCH - TIP must be reachable from BRANCH.
@@ -527,14 +566,20 @@ def load(path):
         return json.load(handle)
 
 
+DESC_FIELDS = ("name", "commit", "short", "subject", "author", "date", "note",
+               "description", "description_source", "description_file")
+PR_FIELDS = ("number", "title", "state", "is_draft", "url", "branch_description")
+
+
 def check(path):
     data = load(path)
     if not isinstance(data, dict):
         raise AssertionError("top-level JSON must be an object")
-    for key in ("repo_url", "branch_repo", "branch_repo_exists", "local", "remote", "remote_error"):
+    for key in ("repo_url", "branch_repo", "branch_repo_exists", "local", "remote",
+                "remote_error", "pr_error"):
         if key not in data:
             raise AssertionError("missing key: " + key)
-    for key in ("repo_url", "branch_repo", "remote_error"):
+    for key in ("repo_url", "branch_repo", "remote_error", "pr_error"):
         if not isinstance(data[key], str):
             raise AssertionError(key + " must be a string")
     if not isinstance(data["branch_repo_exists"], bool):
@@ -542,28 +587,53 @@ def check(path):
     for key in ("local", "remote"):
         if not isinstance(data[key], list):
             raise AssertionError(key + " must be a list")
-    for item in data["local"]:
+
+    def check_entry(item, which):
         if not isinstance(item, dict):
-            raise AssertionError("local entry must be an object")
-        for key in ("name", "commit", "short", "subject"):
+            raise AssertionError(which + " entry must be an object")
+        for key in DESC_FIELDS:
             if key not in item or not isinstance(item[key], str):
-                raise AssertionError("local entry needs string " + key + ": " + repr(item))
+                raise AssertionError(which + " entry needs string " + key + ": " + repr(item))
         if not re.fullmatch(r"[0-9a-f]{40}", item["commit"]):
-            raise AssertionError("local commit is not 40 hex chars: " + repr(item))
+            raise AssertionError(which + " commit is not 40 hex chars: " + repr(item))
         if item["short"] != item["commit"][:8]:
-            raise AssertionError("local short is not the first 8 chars of commit: " + repr(item))
-        if not item["name"] or not item["subject"]:
-            raise AssertionError("local name/subject is empty: " + repr(item))
-    for item in data["remote"]:
-        if not isinstance(item, dict):
-            raise AssertionError("remote entry must be an object")
-        for key in ("name", "commit"):
-            if key not in item or not isinstance(item[key], str):
-                raise AssertionError("remote entry needs string " + key + ": " + repr(item))
-        if not re.fullmatch(r"[0-9a-f]{40}", item["commit"]):
-            raise AssertionError("remote commit is not 40 hex chars: " + repr(item))
+            raise AssertionError(which + " short is not the first 8 chars of commit: " + repr(item))
         if not item["name"]:
-            raise AssertionError("remote name is empty: " + repr(item))
+            raise AssertionError(which + " name is empty: " + repr(item))
+        allowed = {"note", "file", "commit"} if which == "local" else {
+            "note", "pr-marker", "file", "pr-title", "commit"}
+        if item["description_source"] not in allowed | {""}:
+            raise AssertionError(which + " description_source is invalid: " + repr(item))
+        if (item["description_source"] == "") != (item["description"] == ""):
+            raise AssertionError(which + " description and description_source disagree: " + repr(item))
+        if item["description_file"] not in ("", ".github/branch-description.md"):
+            raise AssertionError(which + " description_file is invalid: " + repr(item["description_file"]))
+
+    for item in data["local"]:
+        check_entry(item, "local")
+        if "pr" in item:
+            raise AssertionError("local entry must not carry PR info: " + repr(item))
+    for item in data["remote"]:
+        check_entry(item, "remote")
+        if "pr" not in item:
+            raise AssertionError("remote entry is missing pr: " + repr(item))
+        pr = item["pr"]
+        if pr is not None:
+            if not isinstance(pr, dict):
+                raise AssertionError("remote pr must be an object or null: " + repr(pr))
+            for key in PR_FIELDS:
+                if key not in pr:
+                    raise AssertionError("remote pr is missing " + key + ": " + repr(pr))
+            if not isinstance(pr["number"], int) or isinstance(pr["number"], bool):
+                raise AssertionError("remote pr.number must be an integer: " + repr(pr))
+            if not isinstance(pr["is_draft"], bool):
+                raise AssertionError("remote pr.is_draft must be a boolean: " + repr(pr))
+            for key in ("title", "state", "url", "branch_description"):
+                if not isinstance(pr[key], str):
+                    raise AssertionError("remote pr." + key + " must be a string: " + repr(pr))
+            extra = set(pr) - set(PR_FIELDS)
+            if extra:
+                raise AssertionError("remote pr has unexpected keys: " + repr(sorted(extra)))
     for key in ("local", "remote"):
         names = [item["name"] for item in data[key]]
         if names != sorted(names):
@@ -582,13 +652,39 @@ def field(path, key):
         print(value)
 
 
+def entry(path, which, name, key):
+    data = load(path)
+    for item in data[which]:
+        if item["name"] == name:
+            value = item
+            for part in key.split("."):
+                if isinstance(value, dict):
+                    value = value.get(part)
+                else:
+                    value = None
+            if value is None:
+                print("")
+            elif isinstance(value, bool):
+                print("true" if value else "false")
+            else:
+                print(value)
+            return
+    raise SystemExit("no %s entry: %s" % (which, name))
+
+
 def rows(path, which):
     data = load(path)
     for item in data[which]:
         if which == "local":
-            print("\t".join([item["name"], item["commit"], item["short"], item["subject"]]))
+            print("\t".join([item[key] for key in DESC_FIELDS]))
         else:
-            print("\t".join([item["name"], item["commit"]]))
+            pr = item.get("pr") or {}
+            row = [item[key] for key in DESC_FIELDS]
+            row += [str(pr.get("number", "")), str(pr.get("title", "")),
+                    str(pr.get("state", "")),
+                    ("true" if pr.get("is_draft") else "false") if pr else "",
+                    str(pr.get("url", "")), str(pr.get("branch_description", ""))]
+            print("\t".join(row))
 
 
 if __name__ == "__main__":
@@ -598,6 +694,8 @@ if __name__ == "__main__":
             check(sys.argv[2])
         elif command == "field":
             field(sys.argv[2], sys.argv[3])
+        elif command == "entry":
+            entry(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
         elif command in ("local", "remote"):
             rows(sys.argv[2], command)
         else:
@@ -618,6 +716,9 @@ bl_local_commit() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2 }';
 bl_local_short() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $3 }'; }
 bl_local_subject() { bl_local "$1" | awk -F'\t' -v n="$2" '$1 == n { print $4 }'; }
 bl_remote_commit() { bl_remote "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2 }'; }
+# bl_ent FILE local|remote NAME KEY — one field of one entry (KEY may be
+# "pr.number", "pr.state", "pr.branch_description", ...; absent/null -> '').
+bl_ent() { python3 "$TMP/bl.py" entry "$@"; }
 
 expect_bl_valid() { # DESCRIPTION JSON_FILE
     local desc=$1 file=$2 msg
@@ -776,6 +877,28 @@ expect_grep_fixed 'env template documents --merge-remote' '--merge-remote TARGET
 expect_grep_fixed 'env template documents --create-branch ... --push' '--create-branch ... --push' "$LAUNCHER_DIR/m2tw-latest-build.env"
 expect_grep_fixed 'env template says remote writes are fast-forward only' 'fast-forward' "$LAUNCHER_DIR/m2tw-latest-build.env"
 expect_grep_fixed 'env template says remote writes never force' 'never force' "$LAUNCHER_DIR/m2tw-latest-build.env"
+# v0.0030 branch descriptions, notes and PR info
+expect_grep_fixed '--help documents --set-branch-description' '--set-branch-description NAME TEXT' "$OUT"
+expect_grep_fixed '--help documents --set-remote-branch-description' '--set-remote-branch-description NAME TEXT' "$OUT"
+expect_grep_fixed '--help documents the description file' '.github/branch-description.md' "$OUT"
+expect_grep_fixed '--help documents the Branch-Description marker' 'Branch-Description:' "$OUT"
+expect_grep_fixed '--help documents the local note config key' 'branch.<name>.description' "$OUT"
+expect_grep_fixed '--help documents the remote note config key' 'm2tw-remote.<name>.description' "$OUT"
+expect_grep_fixed '--help documents the local description precedence sources' 'description_source: note, file, commit' "$OUT"
+expect_grep_fixed '--help documents the PR-title fallback source' 'pr-title' "$OUT"
+expect_grep_fixed '--help documents M2TW_PR_REPO_SLUG' 'M2TW_PR_REPO_SLUG=owner/repo' "$OUT"
+expect_grep_fixed '--help documents pr_error' 'pr_error' "$OUT"
+expect_grep_fixed '--help documents the (no description) plain-text fallback' '(no description)' "$OUT"
+expect_grep_fixed '--help says an empty TEXT clears a note' 'empty TEXT clears' "$OUT"
+expect_grep_fixed 'env template documents M2TW_PR_REPO_SLUG' '#M2TW_PR_REPO_SLUG=' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents the description file' '.github/branch-description.md' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents the Branch-Description marker' 'Branch-Description:' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents the local note config key' 'branch.<name>.description' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents the remote note config key' 'm2tw-remote.<name>.description' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents --set-branch-description' '--set-branch-description NAME' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents --set-remote-branch-description' '--set-remote-branch-description NAME' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents pr_error' 'pr_error' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents the PR-title fallback' 'PR title -> commit subject' "$LAUNCHER_DIR/m2tw-latest-build.env"
 
 # ===========================================================================
 # 2. --branch-list
@@ -2953,6 +3076,716 @@ expect_eq 'merge-remote case-sensitive leaves remote beta unchanged' "$beta_tip"
 expect_eq 'merge-remote case-sensitive leaves remote Beta unchanged' "$base_tip" "$(remote_tip Beta)"
 expect_eq 'merge-remote case-sensitive leaves other remote refs unchanged' "$others_before" "$(remote_refs_except beta)"
 expect_merge_clean 'merge-remote case-sensitive'
+
+# ===========================================================================
+# 4e. v0.0030 branch descriptions, notes, description file and PR info
+# ===========================================================================
+printf '\n--- v0.0030 branch descriptions: local ---\n'
+
+# --- local branches: note > description file > commit subject ---------------
+new_case desc-local
+TMPDIR_CASE="$CASE/tmpdir"
+mkdir -p "$TMPDIR_CASE"
+expect_ok 'fixture: desc-local locfile' run_l --create-branch locfile --from 2022
+add_local_commit locfile .github/branch-description.md '  Local file description  ' 'locfile commit'
+locfile_tip=$(branch_tip locfile)
+expect_ok 'fixture: desc-local locplain' run_l --create-branch locplain --from 2022
+add_local_commit locplain plain.txt 'plain' 'locplain commit'
+locplain_tip=$(branch_tip locplain)
+expect_ok 'fixture: desc-local locblank' run_l --create-branch locblank --from 2022
+add_local_commit locblank .github/branch-description.md '   ' 'locblank commit'
+locblank_tip=$(branch_tip locblank)
+up_before=$(upstream_refs)
+refs_before=$(branch_refs)
+
+run_l --set-branch-description locfile 'Local note over file' >"$CASE/set-local.log" 2>&1
+rc=$?
+OUT="$CASE/set-local.log"
+expect_eq 'set local description exits 0' 0 "$rc"
+expect_grep_fixed 'set local description prints the set line' "description set for local branch 'locfile'" "$CASE/set-local.log"
+expect_eq 'set local description stores branch.<name>.description' 'Local note over file' "$(git -C "$BR" config --get branch.locfile.description 2>/dev/null)"
+expect_eq 'set local description does not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'set local description does not write to origin' "$up_before" "$(upstream_refs)"
+
+cfg_before=$(git -C "$BR" config --list 2>/dev/null)
+JSON="$CASE/list1.json"
+ERR="$CASE/list1.err"
+EXTRA_ENV=(TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+EXTRA_ENV=()
+OUT="$ERR"
+expect_eq 'desc-local --branch-list --json exits 0' 0 "$?"
+expect_bl_valid 'desc-local list JSON has the full v0.0030 schema' "$JSON"
+expect_eq 'local note is exposed raw' 'Local note over file' "$(bl_ent "$JSON" local locfile note)"
+expect_eq 'local note wins over the description file' 'Local note over file' "$(bl_ent "$JSON" local locfile description)"
+expect_eq 'local note source is note' 'note' "$(bl_ent "$JSON" local locfile description_source)"
+expect_eq 'local description_file is still reported when the file was found' '.github/branch-description.md' "$(bl_ent "$JSON" local locfile description_file)"
+expect_eq 'local automatic subject is kept beside the note' 'locfile commit' "$(bl_ent "$JSON" local locfile subject)"
+expect_eq 'local automatic author is the commit author' 'tests' "$(bl_ent "$JSON" local locfile author)"
+date_val=$(bl_ent "$JSON" local locfile date)
+if printf '%s' "$date_val" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'; then
+    pass 'local automatic date is an ISO 8601 timestamp'
+else
+    fail "local automatic date is an ISO 8601 timestamp (got '$date_val')"
+fi
+expect_eq 'local description without note/file falls back to the commit subject' 'locplain commit' "$(bl_ent "$JSON" local locplain description)"
+expect_eq 'local commit fallback source is commit' 'commit' "$(bl_ent "$JSON" local locplain description_source)"
+expect_eq 'local commit fallback has an empty note' '' "$(bl_ent "$JSON" local locplain note)"
+expect_eq 'local commit fallback has no description_file' '' "$(bl_ent "$JSON" local locplain description_file)"
+expect_eq 'local empty description file counts as absent (commit fallback)' 'locblank commit' "$(bl_ent "$JSON" local locblank description)"
+expect_eq 'local empty description file source is commit' 'commit' "$(bl_ent "$JSON" local locblank description_source)"
+expect_eq 'local empty description file has no description_file' '' "$(bl_ent "$JSON" local locblank description_file)"
+expect_eq 'local-path remote without M2TW_PR_REPO_SLUG has no pr_error' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'readable local-path remote has no remote_error' '' "$(bl_get field "$JSON" remote_error)"
+expect_eq 'desc-local list does not change the branch-repo config' "$cfg_before" "$(git -C "$BR" config --list 2>/dev/null)"
+expect_eq 'desc-local list does not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'desc-local list leaves the state dir untouched' '' "$(ls -A "$ST" 2>/dev/null)"
+expect_eq 'desc-local list leaves the clones dir untouched' '' "$(ls -A "$CL" 2>/dev/null)"
+expect_eq 'desc-local list removes its temp files/cache' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+run_l --branch-list >"$CASE/list1.txt" 2>"$CASE/list1.txt.err"
+OUT="$CASE/list1.txt.err"
+expect_eq 'desc-local plain --branch-list exits 0' 0 "$?"
+expect_grep 'plain local line is name short description (note wins)' "^  locfile +${locfile_tip:0:8}  Local note over file\$" "$CASE/list1.txt"
+expect_grep 'plain local line falls back to the commit subject' "^  locplain +${locplain_tip:0:8}  locplain commit\$" "$CASE/list1.txt"
+expect_grep 'plain local line ignores an empty description file' "^  locblank +${locblank_tip:0:8}  locblank commit\$" "$CASE/list1.txt"
+
+run_l --set-branch-description locfile '' >"$CASE/clear-local.log" 2>&1
+rc=$?
+OUT="$CASE/clear-local.log"
+expect_eq 'clear local description exits 0' 0 "$rc"
+expect_grep_fixed 'clear local description prints the cleared line' "description cleared for local branch 'locfile'" "$CASE/clear-local.log"
+if git -C "$BR" config --get branch.locfile.description >/dev/null 2>&1; then
+    fail 'clear local description unsets branch.<name>.description'
+else
+    pass 'clear local description unsets branch.<name>.description'
+fi
+JSON="$CASE/list2.json"
+EXTRA_ENV=(TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/list2.err"
+EXTRA_ENV=()
+OUT="$CASE/list2.err"
+expect_eq 'desc-local list after clear exits 0' 0 "$?"
+expect_eq 'clearing the note falls back to the description file' 'Local file description' "$(bl_ent "$JSON" local locfile description)"
+expect_eq 'description file source is file' 'file' "$(bl_ent "$JSON" local locfile description_source)"
+expect_eq 'description file path is reported for the file source' '.github/branch-description.md' "$(bl_ent "$JSON" local locfile description_file)"
+expect_eq 'cleared note is empty in JSON' '' "$(bl_ent "$JSON" local locfile note)"
+
+# note on a plain branch; direct git-config note is honoured too
+run_l --set-branch-description locplain 'Plain note text' >"$CASE/set-plain.log" 2>&1
+rc=$?
+OUT="$CASE/set-plain.log"
+expect_eq 'set plain local description exits 0' 0 "$rc"
+run_l --branch-list --json >"$CASE/list3.json" 2>"$CASE/list3.err"
+expect_eq 'desc-local list with plain note exits 0' 0 "$?"
+expect_eq 'plain note wins over the commit subject' 'Plain note text' "$(bl_ent "$CASE/list3.json" local locplain description)"
+expect_eq 'plain note source is note' 'note' "$(bl_ent "$CASE/list3.json" local locplain description_source)"
+expect_eq 'plain note has no description_file' '' "$(bl_ent "$CASE/list3.json" local locplain description_file)"
+run_l --set-branch-description locplain '' >/dev/null 2>&1
+git -C "$BR" config branch.locplain.description 'Direct config note'
+run_l --branch-list --json >"$CASE/list4.json" 2>"$CASE/list4.err"
+expect_eq 'desc-local list with a direct git-config note exits 0' 0 "$?"
+expect_eq 'note read from branch.<name>.description directly is honoured' 'Direct config note' "$(bl_ent "$CASE/list4.json" local locplain description)"
+expect_eq 'direct config note source is note' 'note' "$(bl_ent "$CASE/list4.json" local locplain description_source)"
+run_l --set-branch-description locplain '' >/dev/null 2>&1
+
+printf '\n--- v0.0030 branch descriptions: remote metadata and notes ---\n'
+
+# --- remote local-path metadata (subject/author/date) + description file ----
+new_remote_case desc-remote
+add_remote_branch rfile 2022 .github/branch-description.md 'Remote file description' 'rfile commit'
+add_remote_branch rplain 2022 plain.txt 'plain' 'rplain commit'
+add_remote_branch rnote 2022 .github/branch-description.md 'Remote file description for rnote' 'rnote commit'
+rfile_tip=$(remote_tip rfile)
+rplain_tip=$(remote_tip rplain)
+rnote_tip=$(remote_tip rnote)
+remote_before=$(remote_refs)
+
+run_l --set-remote-branch-description rnote 'Remote note text' >"$CASE/set-remote.log" 2>&1
+rc=$?
+OUT="$CASE/set-remote.log"
+expect_eq 'set remote description exits 0' 0 "$rc"
+expect_grep_fixed 'set remote description prints the set line' "description set for remote branch 'rnote'" "$CASE/set-remote.log"
+expect_eq 'set remote description stores m2tw-remote.<name>.description' 'Remote note text' "$(git -C "$BR" config --get m2tw-remote.rnote.description 2>/dev/null)"
+expect_eq 'set remote description does not write to the remote' "$remote_before" "$(remote_refs)"
+expect_eq 'set remote description does not create a local branch' '' "$(branch_tip rnote)"
+
+run_l --set-remote-branch-description origin/rplain 'Origin stripped note' >"$CASE/set-remote-origin.log" 2>&1
+rc=$?
+OUT="$CASE/set-remote-origin.log"
+expect_eq 'set remote description with origin/ prefix exits 0' 0 "$rc"
+expect_grep_fixed 'set remote description with origin/ prints the stripped name' "description set for remote branch 'rplain'" "$CASE/set-remote-origin.log"
+expect_eq 'set remote description with origin/ stores under the stripped name' 'Origin stripped note' "$(git -C "$BR" config --get m2tw-remote.rplain.description 2>/dev/null)"
+if git -C "$BR" config --get 'm2tw-remote.origin/rplain.description' >/dev/null 2>&1; then
+    fail 'set remote description with origin/ does not store an origin/ key'
+else
+    pass 'set remote description with origin/ does not store an origin/ key'
+fi
+
+cfg_before=$(git -C "$BR" config --list 2>/dev/null)
+TMPDIR_CASE="$CASE/tmpdir"
+mkdir -p "$TMPDIR_CASE"
+JSON="$CASE/list1.json"
+EXTRA_ENV=(TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/list1.err"
+EXTRA_ENV=()
+OUT="$CASE/list1.err"
+expect_eq 'desc-remote --branch-list --json exits 0' 0 "$?"
+expect_bl_valid 'desc-remote list JSON has the full v0.0030 schema' "$JSON"
+expect_eq 'remote local-path subject comes from the remote tip' 'rfile commit' "$(bl_ent "$JSON" remote rfile subject)"
+expect_eq 'remote local-path author comes from the remote tip' 'tests' "$(bl_ent "$JSON" remote rfile author)"
+date_val=$(bl_ent "$JSON" remote rfile date)
+if printf '%s' "$date_val" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}'; then
+    pass 'remote local-path date is an ISO 8601 timestamp'
+else
+    fail "remote local-path date is an ISO 8601 timestamp (got '$date_val')"
+fi
+expect_eq 'remote description file wins over the commit subject' 'Remote file description' "$(bl_ent "$JSON" remote rfile description)"
+expect_eq 'remote description file source is file' 'file' "$(bl_ent "$JSON" remote rfile description_source)"
+expect_eq 'remote description file path is reported' '.github/branch-description.md' "$(bl_ent "$JSON" remote rfile description_file)"
+expect_eq 'remote description file leaves note empty' '' "$(bl_ent "$JSON" remote rfile note)"
+expect_eq 'remote file branch has no PR' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'remote note wins over the description file' 'Remote note text' "$(bl_ent "$JSON" remote rnote description)"
+expect_eq 'remote note source is note' 'note' "$(bl_ent "$JSON" remote rnote description_source)"
+expect_eq 'remote note is exposed raw' 'Remote note text' "$(bl_ent "$JSON" remote rnote note)"
+expect_eq 'remote description_file still reported when the file was found under a note' '.github/branch-description.md' "$(bl_ent "$JSON" remote rnote description_file)"
+expect_eq 'remote origin/ note is stored under the remote name' 'Origin stripped note' "$(bl_ent "$JSON" remote rplain description)"
+expect_eq 'remote origin/ note source is note' 'note' "$(bl_ent "$JSON" remote rplain description_source)"
+expect_eq 'remote origin/ note has no description_file' '' "$(bl_ent "$JSON" remote rplain description_file)"
+expect_eq 'remote branch without note/file/PR falls back to the commit subject' 'base commit on 2022' "$(bl_ent "$JSON" remote 2022 description)"
+expect_eq 'remote commit fallback source is commit' 'commit' "$(bl_ent "$JSON" remote 2022 description_source)"
+expect_eq 'remote commit fallback has no note' '' "$(bl_ent "$JSON" remote 2022 note)"
+expect_eq 'remote commit fallback has no description_file' '' "$(bl_ent "$JSON" remote 2022 description_file)"
+expect_eq 'desc-remote list has no remote_error' '' "$(bl_get field "$JSON" remote_error)"
+expect_eq 'desc-remote list has no pr_error without a slug' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'desc-remote list does not change the branch-repo config' "$cfg_before" "$(git -C "$BR" config --list 2>/dev/null)"
+expect_eq 'desc-remote list leaves the remote refs unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'desc-remote list leaves the state dir untouched' '' "$(ls -A "$ST" 2>/dev/null)"
+expect_eq 'desc-remote list leaves the clones dir untouched' '' "$(ls -A "$CL" 2>/dev/null)"
+expect_eq 'desc-remote list removes its temp files/cache' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+run_l --branch-list >"$CASE/list1.txt" 2>"$CASE/list1.txt.err"
+OUT="$CASE/list1.txt.err"
+expect_eq 'desc-remote plain --branch-list exits 0' 0 "$?"
+expect_grep 'plain remote line is name short description (file)' "^  rfile +${rfile_tip:0:8}  Remote file description\$" "$CASE/list1.txt"
+expect_grep 'plain remote line shows the note' "^  rnote +${rnote_tip:0:8}  Remote note text\$" "$CASE/list1.txt"
+expect_grep 'plain remote line shows the origin/ note under the plain name' "^  rplain +${rplain_tip:0:8}  Origin stripped note\$" "$CASE/list1.txt"
+expect_grep 'plain remote line falls back to the commit subject' '^  2022 +[0-9a-f]{8}  base commit on 2022$' "$CASE/list1.txt"
+
+run_l --set-remote-branch-description rnote '' >"$CASE/clear-remote.log" 2>&1
+rc=$?
+OUT="$CASE/clear-remote.log"
+expect_eq 'clear remote description exits 0' 0 "$rc"
+expect_grep_fixed 'clear remote description prints the cleared line' "description cleared for remote branch 'rnote'" "$CASE/clear-remote.log"
+if git -C "$BR" config --get m2tw-remote.rnote.description >/dev/null 2>&1; then
+    fail 'clear remote description unsets m2tw-remote.<name>.description'
+else
+    pass 'clear remote description unsets m2tw-remote.<name>.description'
+fi
+run_l --branch-list --json >"$CASE/list2.json" 2>"$CASE/list2.err"
+expect_eq 'desc-remote list after clear exits 0' 0 "$?"
+expect_eq 'clearing the remote note falls back to the description file' 'Remote file description for rnote' "$(bl_ent "$CASE/list2.json" remote rnote description)"
+expect_eq 'remote fallback after clear is the file source' 'file' "$(bl_ent "$CASE/list2.json" remote rnote description_source)"
+expect_eq 'cleared remote note is empty in JSON' '' "$(bl_ent "$CASE/list2.json" remote rnote note)"
+
+run_l --set-remote-branch-description origin/rplain '' >"$CASE/clear-remote-plain.log" 2>&1
+expect_eq 'clear remote description with origin/ prefix exits 0' 0 "$?"
+run_l --branch-list --json >"$CASE/list3.json" 2>"$CASE/list3.err"
+expect_eq 'clearing the origin/ note falls back to the commit subject' 'rplain commit' "$(bl_ent "$CASE/list3.json" remote rplain description)"
+expect_eq 'cleared origin/ note source is commit' 'commit' "$(bl_ent "$CASE/list3.json" remote rplain description_source)"
+expect_eq 'clearing remote notes never writes to the remote' "$remote_before" "$(remote_refs)"
+
+# --- a remote note needs no remote lookup and initialises the branch repo ---
+new_remote_case desc-remote-offline
+REPO_URL="$CASE/no-such-remote"
+run_l --set-remote-branch-description ghost 'Ghost note' >"$CASE/offline-set.log" 2>&1
+rc=$?
+OUT="$CASE/offline-set.log"
+expect_eq 'set remote note with an unreachable remote exits 0' 0 "$rc"
+expect_grep_fixed 'set remote note offline prints the set line' "description set for remote branch 'ghost'" "$CASE/offline-set.log"
+expect_eq 'set remote note initialises the branch repository' true "$(git -C "$BR" rev-parse --is-bare-repository 2>/dev/null)"
+expect_eq 'set remote note offline stores m2tw-remote.<name>.description' 'Ghost note' "$(git -C "$BR" config --get m2tw-remote.ghost.description 2>/dev/null)"
+expect_eq 'set remote note creates no local branch' '' "$(branch_tip ghost)"
+run_l --branch-list --json >"$CASE/offline-list.json" 2>"$CASE/offline-list.err"
+rc=$?
+OUT="$CASE/offline-list.err"
+expect_eq 'branch-list with an unreachable remote still exits 0 after a note' 0 "$rc"
+expect_bl_valid 'unreachable-remote list JSON is valid with a note set' "$CASE/offline-list.json"
+expect_eq 'unreachable remote: pr_error is empty (no slug)' '' "$(bl_get field "$CASE/offline-list.json" pr_error)"
+expect_substr 'unreachable remote: remote_error is reported' "$(bl_get field "$CASE/offline-list.json" remote_error)" 'cannot read remote branch metadata'
+run_l --set-remote-branch-description ghost '' >"$CASE/offline-clear.log" 2>&1
+rc=$?
+OUT="$CASE/offline-clear.log"
+expect_eq 'clear remote note offline exits 0' 0 "$rc"
+expect_grep_fixed 'clear remote note offline prints the cleared line' "description cleared for remote branch 'ghost'" "$CASE/offline-clear.log"
+if git -C "$BR" config --get m2tw-remote.ghost.description >/dev/null 2>&1; then
+    fail 'clear remote note offline unsets m2tw-remote.<name>.description'
+else
+    pass 'clear remote note offline unsets m2tw-remote.<name>.description'
+fi
+
+printf '\n--- v0.0030 branch descriptions: PR info via fake gh ---\n'
+
+# --- PR selection, marker forms, marker > file > PR title > commit precedence
+new_remote_case desc-pr
+add_remote_branch pr-marker 2022 .github/branch-description.md 'File description for pr-marker' 'pr-marker commit'
+add_remote_branch pr-html 2022 marker.txt 'x' 'pr-html commit'
+add_remote_branch pr-lower 2022 marker.txt 'x' 'pr-lower commit'
+add_remote_branch pr-file 2022 .github/branch-description.md 'Remote file beats PR title' 'pr-file commit'
+add_remote_branch pr-title 2022 plain.txt 'x' 'pr-title commit'
+add_remote_branch pr-note 2022 .github/branch-description.md 'File loses to note' 'pr-note commit'
+add_remote_branch pr-open 2022 plain.txt 'x' 'pr-open commit'
+add_remote_branch pr-multi 2022 plain.txt 'x' 'pr-multi commit'
+add_remote_branch pr-closed 2022 plain.txt 'x' 'pr-closed commit'
+add_remote_branch pr-none 2022 plain.txt 'x' 'pr-none commit'
+expect_ok 'fixture: desc-pr remote note for pr-note' run_l --set-remote-branch-description pr-note 'Remote note wins'
+GH_BIN="$CASE/gh"
+GH_ARGS="$CASE/gh-args.log"
+PRS="$CASE/prs.json"
+: >"$GH_ARGS"
+cat >"$PRS" <<'JSON'
+[
+ {"number": 7, "title": "Marker PR title", "body": "Some body text\n\nBranch-Description: Marker text from PR body\n\nmore text", "headRefName": "pr-marker", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/7", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 8, "title": "HTML marker title", "body": "Intro\n<!-- Branch-Description: HTML marker text -->\n", "headRefName": "pr-html", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/8", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 9, "title": "Lower key title", "body": "branch-description: lower key text", "headRefName": "pr-lower", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/9", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 10, "title": "PR title should lose to file", "body": "no marker here", "headRefName": "pr-file", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/10", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 11, "title": "PR title fallback", "body": "no marker here", "headRefName": "pr-title", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/11", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 12, "title": "PR title loses to note", "body": "Branch-Description: Marker loses to note", "headRefName": "pr-note", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/12", "updatedAt": "2025-01-02T03:04:05Z"},
+ {"number": 20, "title": "Closed newer title", "body": "", "headRefName": "pr-open", "state": "CLOSED", "isDraft": false, "url": "https://example.invalid/pr/20", "updatedAt": "2025-06-01T00:00:00Z"},
+ {"number": 21, "title": "Open older title", "body": "", "headRefName": "pr-open", "state": "OPEN", "isDraft": true, "url": "https://example.invalid/pr/21", "updatedAt": "2024-01-01T00:00:00Z"},
+ {"number": 30, "title": "Open old title", "body": "", "headRefName": "pr-multi", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/30", "updatedAt": "2025-01-01T00:00:00Z"},
+ {"number": 31, "title": "Open new title", "body": "", "headRefName": "pr-multi", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/31", "updatedAt": "2025-05-01T00:00:00Z"},
+ {"number": 40, "title": "Merged older title", "body": "", "headRefName": "pr-closed", "state": "MERGED", "isDraft": false, "url": "https://example.invalid/pr/40", "updatedAt": "2025-01-01T00:00:00Z"},
+ {"number": 41, "title": "Closed newest title", "body": "", "headRefName": "pr-closed", "state": "CLOSED", "isDraft": false, "url": "https://example.invalid/pr/41", "updatedAt": "2025-03-01T00:00:00Z"}
+]
+JSON
+write_fake_gh "$GH_BIN" "$PRS" "$GH_ARGS"
+TMPDIR_CASE="$CASE/tmpdir"
+mkdir -p "$TMPDIR_CASE"
+up_before=$(upstream_refs)
+refs_before=$(branch_refs)
+cfg_before=$(git -C "$BR" config --list 2>/dev/null)
+JSON="$CASE/list.json"
+ERR="$CASE/list.err"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$ERR"
+rc=$?
+EXTRA_ENV=()
+OUT="$ERR"
+expect_eq 'desc-pr --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'desc-pr list JSON has the full v0.0030 schema' "$JSON"
+expect_eq 'desc-pr pr_error is empty for a successful gh lookup' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'desc-pr remote_error is empty for a readable local-path remote' '' "$(bl_get field "$JSON" remote_error)"
+
+# gh invocation: one call with the documented arguments
+expected_gh="pr list --repo owner/repo --state all --limit 1000 --json number,title,body,headRefName,state,isDraft,url,updatedAt"
+expect_eq 'desc-pr calls gh exactly once' 1 "$(wc -l <"$GH_ARGS" 2>/dev/null || echo 0)"
+expect_eq 'desc-pr passes the documented gh arguments' "$expected_gh" "$(cat "$GH_ARGS" 2>/dev/null)"
+
+# PR body marker wins over the description file and PR title
+expect_eq 'PR line marker becomes the description' 'Marker text from PR body' "$(bl_ent "$JSON" remote pr-marker description)"
+expect_eq 'PR line marker source is pr-marker' 'pr-marker' "$(bl_ent "$JSON" remote pr-marker description_source)"
+expect_eq 'PR line marker is exposed as branch_description' 'Marker text from PR body' "$(bl_ent "$JSON" remote pr-marker pr.branch_description)"
+expect_eq 'PR line marker PR number' '7' "$(bl_ent "$JSON" remote pr-marker pr.number)"
+expect_eq 'PR line marker PR title' 'Marker PR title' "$(bl_ent "$JSON" remote pr-marker pr.title)"
+expect_eq 'PR line marker PR state' 'OPEN' "$(bl_ent "$JSON" remote pr-marker pr.state)"
+expect_eq 'PR line marker PR is_draft' 'false' "$(bl_ent "$JSON" remote pr-marker pr.is_draft)"
+expect_eq 'PR line marker PR url' 'https://example.invalid/pr/7' "$(bl_ent "$JSON" remote pr-marker pr.url)"
+expect_eq 'PR marker branch still reports the description file it found' '.github/branch-description.md' "$(bl_ent "$JSON" remote pr-marker description_file)"
+expect_eq 'HTML-comment marker becomes the description' 'HTML marker text' "$(bl_ent "$JSON" remote pr-html description)"
+expect_eq 'HTML-comment marker source is pr-marker' 'pr-marker' "$(bl_ent "$JSON" remote pr-html description_source)"
+expect_eq 'HTML-comment marker is exposed as branch_description' 'HTML marker text' "$(bl_ent "$JSON" remote pr-html pr.branch_description)"
+expect_eq 'case-insensitive marker key becomes the description' 'lower key text' "$(bl_ent "$JSON" remote pr-lower description)"
+expect_eq 'case-insensitive marker key source is pr-marker' 'pr-marker' "$(bl_ent "$JSON" remote pr-lower description_source)"
+
+# file beats PR title; PR title beats commit subject
+expect_eq 'description file beats the PR title' 'Remote file beats PR title' "$(bl_ent "$JSON" remote pr-file description)"
+expect_eq 'description file source is file even with a PR title' 'file' "$(bl_ent "$JSON" remote pr-file description_source)"
+expect_eq 'PR title is still exposed beside the file description' 'PR title should lose to file' "$(bl_ent "$JSON" remote pr-file pr.title)"
+expect_eq 'PR without marker exposes an empty branch_description' '' "$(bl_ent "$JSON" remote pr-file pr.branch_description)"
+expect_eq 'PR title becomes the description when no marker/file/note exists' 'PR title fallback' "$(bl_ent "$JSON" remote pr-title description)"
+expect_eq 'PR title fallback source is pr-title' 'pr-title' "$(bl_ent "$JSON" remote pr-title description_source)"
+expect_eq 'PR title fallback has no description_file' '' "$(bl_ent "$JSON" remote pr-title description_file)"
+expect_eq 'PR title fallback exposes the PR title' 'PR title fallback' "$(bl_ent "$JSON" remote pr-title pr.title)"
+expect_eq 'PR title fallback has an empty branch_description' '' "$(bl_ent "$JSON" remote pr-title pr.branch_description)"
+
+# note wins over the PR marker
+expect_eq 'remote note wins over the PR marker' 'Remote note wins' "$(bl_ent "$JSON" remote pr-note description)"
+expect_eq 'remote note source is note even with a PR marker' 'note' "$(bl_ent "$JSON" remote pr-note description_source)"
+expect_eq 'remote note is exposed raw with a PR present' 'Remote note wins' "$(bl_ent "$JSON" remote pr-note note)"
+expect_eq 'PR marker is still exposed beside the winning note' 'Marker loses to note' "$(bl_ent "$JSON" remote pr-note pr.branch_description)"
+expect_eq 'PR title is still exposed beside the winning note' 'PR title loses to note' "$(bl_ent "$JSON" remote pr-note pr.title)"
+
+# selection: OPEN preferred (even if older); otherwise newest updatedAt
+expect_eq 'PR selection prefers an OPEN PR over a newer CLOSED one' '21' "$(bl_ent "$JSON" remote pr-open pr.number)"
+expect_eq 'PR selection OPEN state' 'OPEN' "$(bl_ent "$JSON" remote pr-open pr.state)"
+expect_eq 'PR selection OPEN draft flag is exposed' 'true' "$(bl_ent "$JSON" remote pr-open pr.is_draft)"
+expect_eq 'PR selection OPEN title' 'Open older title' "$(bl_ent "$JSON" remote pr-open pr.title)"
+expect_eq 'PR selection among OPEN PRs takes the newest updatedAt' '31' "$(bl_ent "$JSON" remote pr-multi pr.number)"
+expect_eq 'PR selection among OPEN PRs title' 'Open new title' "$(bl_ent "$JSON" remote pr-multi pr.title)"
+expect_eq 'PR selection among non-OPEN PRs takes the newest updatedAt' '41' "$(bl_ent "$JSON" remote pr-closed pr.number)"
+expect_eq 'PR selection among non-OPEN PRs state' 'CLOSED' "$(bl_ent "$JSON" remote pr-closed pr.state)"
+expect_eq 'PR selection among non-OPEN PRs title' 'Closed newest title' "$(bl_ent "$JSON" remote pr-closed pr.title)"
+expect_eq 'PR title fallback from the selected PR becomes the description' 'Open older title' "$(bl_ent "$JSON" remote pr-open description)"
+expect_eq 'PR title fallback source for the selected PR is pr-title' 'pr-title' "$(bl_ent "$JSON" remote pr-open description_source)"
+expect_eq 'PR title fallback is used for the newest non-OPEN PR' 'Closed newest title' "$(bl_ent "$JSON" remote pr-closed description)"
+
+# branch with no PR
+expect_eq 'branch with no PR has pr null' '' "$(bl_ent "$JSON" remote pr-none pr.number)"
+expect_eq 'branch with no PR falls back to the commit subject' 'pr-none commit' "$(bl_ent "$JSON" remote pr-none description)"
+expect_eq 'branch with no PR commit fallback source is commit' 'commit' "$(bl_ent "$JSON" remote pr-none description_source)"
+expect_eq 'base remote branch with no PR has pr null' '' "$(bl_ent "$JSON" remote 2022 pr.number)"
+expect_eq 'base remote branch with no PR falls back to its subject' 'base commit on 2022' "$(bl_ent "$JSON" remote 2022 description)"
+
+expect_eq 'desc-pr list does not change the branch-repo config' "$cfg_before" "$(git -C "$BR" config --list 2>/dev/null)"
+expect_eq 'desc-pr list does not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'desc-pr list does not write to origin' "$up_before" "$(upstream_refs)"
+expect_eq 'desc-pr list leaves the state dir untouched' '' "$(ls -A "$ST" 2>/dev/null)"
+expect_eq 'desc-pr list leaves the clones dir untouched' '' "$(ls -A "$CL" 2>/dev/null)"
+expect_eq 'desc-pr list removes its temp files/cache' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list >"$CASE/list.txt" 2>"$CASE/list.txt.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/list.txt.err"
+expect_eq 'desc-pr plain --branch-list exits 0' 0 "$rc"
+expect_grep 'plain remote line shows the PR marker description' '^  pr-marker +[0-9a-f]{8}  Marker text from PR body$' "$CASE/list.txt"
+expect_grep 'plain remote line shows the PR title fallback' '^  pr-title +[0-9a-f]{8}  PR title fallback$' "$CASE/list.txt"
+expect_grep 'plain remote line shows the note over the PR marker' '^  pr-note +[0-9a-f]{8}  Remote note wins$' "$CASE/list.txt"
+expect_grep 'plain remote line shows the file over the PR title' '^  pr-file +[0-9a-f]{8}  Remote file beats PR title$' "$CASE/list.txt"
+
+printf '\n--- v0.0030 branch descriptions: PR error handling ---\n'
+
+# --- malformed/empty/failed/missing gh and no-slug behaviour -----------------
+new_remote_case desc-pr-errors
+add_remote_branch rfile 2022 .github/branch-description.md 'Remote file description' 'rfile commit'
+add_remote_branch rplain 2022 plain.txt 'x' 'rplain commit'
+expect_ok 'fixture: desc-pr-errors local loc' run_l --create-branch loc --from 2022
+GH_BIN="$CASE/gh"
+GH_ARGS="$CASE/gh-args.log"
+PRS="$CASE/prs.json"
+: >"$GH_ARGS"
+printf '[]\n' >"$PRS"
+write_fake_gh "$GH_BIN" "$PRS" "$GH_ARGS"
+TMPDIR_CASE="$CASE/tmpdir"
+mkdir -p "$TMPDIR_CASE"
+
+# malformed gh output (exit 0): pr_error, no PR info, descriptions still work
+JSON="$CASE/malformed.json"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" FAKE_GH_MALFORMED=1 TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/malformed.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/malformed.err"
+expect_eq 'malformed gh output: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'malformed gh output: JSON is still valid with pr_error set' "$JSON"
+expect_substr 'malformed gh output: pr_error says the JSON could not be parsed' "$(bl_get field "$JSON" pr_error)" 'cannot parse gh pr list JSON'
+expect_eq 'malformed gh output: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'malformed gh output: description file still works' 'Remote file description' "$(bl_ent "$JSON" remote rfile description)"
+expect_eq 'malformed gh output: commit fallback still works' 'rplain commit' "$(bl_ent "$JSON" remote rplain description)"
+expect_eq 'malformed gh output: local branches are still listed' 'loc' "$(bl_local_names "$JSON")"
+expect_eq 'malformed gh output: remote_error stays empty' '' "$(bl_get field "$JSON" remote_error)"
+
+# gh exits non-zero: pr_error, exit 0 (never fatal), descriptions still work
+JSON="$CASE/failed.json"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" FAKE_GH_FAIL=1 TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/failed.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/failed.err"
+expect_eq 'failed gh call: --branch-list --json still exits 0' 0 "$rc"
+expect_bl_valid 'failed gh call: JSON is still valid with pr_error set' "$JSON"
+expect_substr 'failed gh call: pr_error names the gh failure' "$(bl_get field "$JSON" pr_error)" 'gh pr list failed'
+expect_eq 'failed gh call: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'failed gh call: description file still works' 'Remote file description' "$(bl_ent "$JSON" remote rfile description)"
+expect_eq 'failed gh call: local branches are still listed' 'loc' "$(bl_local_names "$JSON")"
+
+# gh missing: GitHub CLI not found note, exit 0
+JSON="$CASE/missing-gh.json"
+EXTRA_ENV=(M2TW_GH_CMD="$CASE/no-such-gh" M2TW_PR_REPO_SLUG="owner/repo" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/missing-gh.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/missing-gh.err"
+expect_eq 'missing gh: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'missing gh: JSON is valid with pr_error set' "$JSON"
+expect_substr 'missing gh: pr_error says the GitHub CLI was not found' "$(bl_get field "$JSON" pr_error)" 'GitHub CLI not found'
+expect_eq 'missing gh: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'missing gh: description file still works' 'Remote file description' "$(bl_ent "$JSON" remote rfile description)"
+
+# gh returns no output: pr_error, exit 0
+JSON="$CASE/empty-gh.json"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" FAKE_GH_EMPTY=1 TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/empty-gh.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/empty-gh.err"
+expect_eq 'empty gh output: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'empty gh output: JSON is valid with pr_error set' "$JSON"
+expect_substr 'empty gh output: pr_error says gh produced no output' "$(bl_get field "$JSON" pr_error)" 'gh pr list produced no output'
+expect_eq 'empty gh output: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+
+# local-path remote with no M2TW_PR_REPO_SLUG: no PR lookup at all
+: >"$GH_ARGS"
+JSON="$CASE/no-slug.json"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/no-slug.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/no-slug.err"
+expect_eq 'no slug: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'no slug: JSON is valid with an empty pr_error' "$JSON"
+expect_eq 'no slug: pr_error is empty' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'no slug: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'no slug: gh is never called' 0 "$(wc -l <"$GH_ARGS" 2>/dev/null || echo 0)"
+
+# slug set + valid empty PR list: one gh call, pr_error empty, pr null
+: >"$GH_ARGS"
+JSON="$CASE/empty-list.json"
+EXTRA_ENV=(M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/empty-list.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/empty-list.err"
+expect_eq 'empty PR list: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'empty PR list: JSON is valid' "$JSON"
+expect_eq 'empty PR list: pr_error is empty' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'empty PR list: no PR info is attached' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'empty PR list: gh is called once' 1 "$(wc -l <"$GH_ARGS" 2>/dev/null || echo 0)"
+expect_eq 'empty PR list: gh args still use the slug' "$expected_gh" "$(cat "$GH_ARGS" 2>/dev/null)"
+expect_eq 'PR error cases leave no temp cache behind' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+printf '\n--- v0.0030 branch descriptions: remote metadata failure ---\n'
+
+# --- metadata fetch failure: graceful fallback to names+sha, notes/PR still work
+new_remote_case desc-meta-failure
+add_remote_branch rfile 2022 .github/branch-description.md 'Remote file description' 'rfile commit'
+add_remote_branch rplain 2022 plain.txt 'x' 'rplain commit'
+add_remote_branch rpr 2022 plain.txt 'x' 'rpr commit'
+expect_ok 'fixture: desc-meta-failure local loc' run_l --create-branch loc --from 2022
+expect_ok 'fixture: desc-meta-failure note for rplain' run_l --set-remote-branch-description rplain 'Meta note'
+FAKEBIN="$CASE/fakebin"
+mkdir -p "$FAKEBIN"
+REAL_GIT=$(command -v git)
+cat >"$FAKEBIN/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+    if [ "\$a" = fetch ]; then
+        printf 'fatal: simulated metadata fetch failure\n' >&2
+        exit 128
+    fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$FAKEBIN/git"
+TMPDIR_CASE="$CASE/tmpdir"
+mkdir -p "$TMPDIR_CASE"
+REPO_URL="file://$REMOTE_BARE"
+remote_before=$(remote_refs)
+JSON="$CASE/meta-fail.json"
+EXTRA_ENV=(PATH="$FAKEBIN:$PATH" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/meta-fail.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/meta-fail.err"
+expect_eq 'metadata fetch failure: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'metadata fetch failure: JSON is valid with the full schema' "$JSON"
+expect_substr 'metadata fetch failure: remote_error names the failed metadata fetch' "$(bl_get field "$JSON" remote_error)" 'cannot fetch remote branch metadata'
+expect_eq 'metadata fetch failure: pr_error is empty (no slug)' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'metadata fetch failure: local branches are still listed' 'loc' "$(bl_local_names "$JSON")"
+expect_eq 'metadata fetch failure: local branch description still uses its commit subject' 'base commit on 2022' "$(bl_ent "$JSON" local loc description)"
+expect_eq 'metadata fetch failure: local branch description source is commit' 'commit' "$(bl_ent "$JSON" local loc description_source)"
+expect_eq 'metadata fetch failure: remote names come from the ls-remote fallback' "$(printf '2022\nbeta\nfeature\ngamma\nrfile\nrplain\nrpr')" "$(bl_remote_names "$JSON")"
+expect_eq 'metadata fallback: remote subject is empty' '' "$(bl_ent "$JSON" remote rfile subject)"
+expect_eq 'metadata fallback: remote author is empty' '' "$(bl_ent "$JSON" remote rfile author)"
+expect_eq 'metadata fallback: remote date is empty' '' "$(bl_ent "$JSON" remote rfile date)"
+commit_val=$(bl_ent "$JSON" remote rfile commit)
+short_val=$(bl_ent "$JSON" remote rfile short)
+if printf '%s' "$commit_val" | grep -Eq '^[0-9a-f]{40}$' && [ "$short_val" = "${commit_val:0:8}" ]; then
+    pass 'metadata fallback: remote commit/short are still populated from ls-remote'
+else
+    fail "metadata fallback: remote commit/short are still populated from ls-remote (commit '$commit_val', short '$short_val')"
+fi
+expect_eq 'metadata fallback: remote description without metadata is empty' '' "$(bl_ent "$JSON" remote rfile description)"
+expect_eq 'metadata fallback: remote description_source without metadata is empty' '' "$(bl_ent "$JSON" remote rfile description_source)"
+expect_eq 'metadata fallback: remote description_file without metadata is empty' '' "$(bl_ent "$JSON" remote rfile description_file)"
+expect_eq 'metadata fallback: remote pr is null' '' "$(bl_ent "$JSON" remote rfile pr.number)"
+expect_eq 'metadata fallback: a remote note still wins' 'Meta note' "$(bl_ent "$JSON" remote rplain description)"
+expect_eq 'metadata fallback: the remote note source is note' 'note' "$(bl_ent "$JSON" remote rplain description_source)"
+expect_eq 'metadata failure leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'metadata failure leaves no temp cache behind' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+EXTRA_ENV=(PATH="$FAKEBIN:$PATH" TMPDIR="$TMPDIR_CASE")
+run_l --branch-list >"$CASE/meta-fail.txt" 2>"$CASE/meta-fail.txt.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/meta-fail.txt.err"
+expect_eq 'metadata fetch failure: plain --branch-list exits 0' 0 "$rc"
+expect_grep 'metadata failure: plain text shows the remote note' '^  rplain +[0-9a-f]{8}  Meta note$' "$CASE/meta-fail.txt"
+expect_grep 'metadata failure: plain text falls back to (no description)' '^  rfile +[0-9a-f]{8}  [(]no description[)]$' "$CASE/meta-fail.txt"
+expect_grep 'metadata failure: plain text still lists the local branch' '^  loc +[0-9a-f]{8}  base commit on 2022$' "$CASE/meta-fail.txt"
+expect_grep_i 'metadata failure: plain text warns on stderr' 'warning' "$CASE/meta-fail.txt.err"
+
+# PR info still works when remote metadata failed: a PR marker supplies the description
+GH_BIN="$CASE/gh"
+GH_ARGS="$CASE/gh-args.log"
+PRS="$CASE/prs.json"
+: >"$GH_ARGS"
+cat >"$PRS" <<'JSON'
+[
+ {"number": 50, "title": "Meta fail PR title", "body": "Branch-Description: PR marker despite metadata failure", "headRefName": "rpr", "state": "OPEN", "isDraft": false, "url": "https://example.invalid/pr/50", "updatedAt": "2025-01-01T00:00:00Z"}
+]
+JSON
+write_fake_gh "$GH_BIN" "$PRS" "$GH_ARGS"
+JSON="$CASE/meta-fail-pr.json"
+EXTRA_ENV=(PATH="$FAKEBIN:$PATH" TMPDIR="$TMPDIR_CASE" M2TW_GH_CMD="$GH_BIN" M2TW_PR_REPO_SLUG="owner/repo")
+run_l --branch-list --json >"$JSON" 2>"$CASE/meta-fail-pr.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/meta-fail-pr.err"
+expect_eq 'metadata fetch failure with PR info: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'metadata fetch failure with PR info: JSON is valid' "$JSON"
+expect_eq 'metadata failure: PR info is still attached' '50' "$(bl_ent "$JSON" remote rpr pr.number)"
+expect_eq 'metadata failure: PR marker still supplies the description' 'PR marker despite metadata failure' "$(bl_ent "$JSON" remote rpr description)"
+expect_eq 'metadata failure: PR marker source is pr-marker' 'pr-marker' "$(bl_ent "$JSON" remote rpr description_source)"
+expect_eq 'metadata failure: pr_error is empty when gh succeeds' '' "$(bl_get field "$JSON" pr_error)"
+expect_substr 'metadata failure: remote_error is still reported' "$(bl_get field "$JSON" remote_error)" 'cannot fetch remote branch metadata'
+expect_eq 'metadata failure with PR info leaves no temp cache behind' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+# file:// URL pointing at a missing repository: graceful, remote empty, exit 0
+REPO_URL="file://$CASE/missing.git"
+JSON="$CASE/missing-file-url.json"
+EXTRA_ENV=(TMPDIR="$TMPDIR_CASE")
+run_l --branch-list --json >"$JSON" 2>"$CASE/missing-file-url.err"
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/missing-file-url.err"
+expect_eq 'unreachable file:// remote: --branch-list --json exits 0' 0 "$rc"
+expect_bl_valid 'unreachable file:// remote: JSON is valid' "$JSON"
+expect_substr 'unreachable file:// remote: remote_error names the failed metadata fetch' "$(bl_get field "$JSON" remote_error)" 'cannot fetch remote branch metadata'
+expect_eq 'unreachable file:// remote: remote list is empty' '' "$(bl_remote "$JSON")"
+expect_eq 'unreachable file:// remote: local branches are still listed' 'loc' "$(bl_local_names "$JSON")"
+expect_eq 'unreachable file:// remote: pr_error is empty (no slug)' '' "$(bl_get field "$JSON" pr_error)"
+expect_eq 'unreachable file:// remote leaves no temp cache behind' '' "$(ls -A "$TMPDIR_CASE" 2>/dev/null)"
+
+printf '\n--- v0.0030 branch descriptions: set/clear note modes ---\n'
+
+# --- argument validation, missing local branch, lock, clear, origin/ strip ---
+new_case desc-notes-cli
+expect_rc 'set local description with an invalid name is refused' 2 run_l --set-branch-description 'bad..x' 'text'
+expect_grep_fixed 'set local description invalid-name message' 'invalid branch name: bad..x' "$OUT"
+expect_no_file 'set local description invalid name creates no branch repository' "$BR"
+expect_no_file 'set local description invalid name creates no lock' "${BR}.lock"
+expect_rc 'set remote description with an invalid name is refused' 2 run_l --set-remote-branch-description 'bad..x' 'text'
+expect_grep_fixed 'set remote description invalid-name message' 'invalid branch name: bad..x' "$OUT"
+expect_no_file 'set remote description invalid name creates no branch repository' "$BR"
+expect_no_file 'set remote description invalid name creates no lock' "${BR}.lock"
+expect_rc 'set local description without text is refused' 2 run_l --set-branch-description loc
+expect_grep_fixed 'set local description without-text message' '--set-branch-description needs a branch name and description text' "$OUT"
+expect_rc 'set remote description without text is refused' 2 run_l --set-remote-branch-description beta
+expect_grep_fixed 'set remote description without-text message' '--set-remote-branch-description needs a remote branch name and description text' "$OUT"
+expect_rc 'set local description without a name is refused' 2 run_l --set-branch-description
+expect_grep_fixed 'set local description without-name message' '--set-branch-description needs a branch name and description text' "$OUT"
+expect_rc 'set remote description without a name is refused' 2 run_l --set-remote-branch-description
+expect_grep_fixed 'set remote description without-name message' '--set-remote-branch-description needs a remote branch name and description text' "$OUT"
+expect_no_file 'set-description argument errors create no branch repository' "$BR"
+
+run_l --set-branch-description nope 'text' >"$CASE/missing-local.log" 2>&1
+rc=$?
+OUT="$CASE/missing-local.log"
+expect_eq 'set local description for a missing branch in a fresh workspace exits 2' 2 "$rc"
+expect_grep_fixed 'missing local description says the branch does not exist' "local branch 'nope' does not exist in $BR" "$CASE/missing-local.log"
+expect_grep_fixed 'missing local description hints at --create-branch' "Create it first: m2tw-latest-build --create-branch 'nope' --from BASE" "$CASE/missing-local.log"
+expect_grep_fixed 'missing local description hints at --branch-list' 'List local branches with: m2tw-latest-build --branch-list' "$CASE/missing-local.log"
+expect_no_file 'missing local description does not create a branch repository' "$BR"
+
+expect_ok 'fixture: desc-notes-cli loc' run_l --create-branch loc --from 2022
+expect_rc 'set local description for a missing branch (repo exists) exits 2' 2 run_l --set-branch-description nope 'text'
+expect_grep_fixed 'missing local description with repo says the branch does not exist' "local branch 'nope' does not exist in $BR" "$OUT"
+
+# clearing an unset note is a success
+run_l --set-branch-description loc '' >"$CASE/clear-unset.log" 2>&1
+rc=$?
+OUT="$CASE/clear-unset.log"
+expect_eq 'clearing an unset local note exits 0' 0 "$rc"
+expect_grep_fixed 'clearing an unset local note prints the cleared line' "description cleared for local branch 'loc'" "$CASE/clear-unset.log"
+if git -C "$BR" config --get branch.loc.description >/dev/null 2>&1; then
+    fail 'clearing an unset local note leaves no config key'
+else
+    pass 'clearing an unset local note leaves no config key'
+fi
+
+run_l --set-branch-description loc 'Lock test note' >"$CASE/set-lock-note.log" 2>&1
+rc=$?
+OUT="$CASE/set-lock-note.log"
+expect_eq 'set local note before the lock test exits 0' 0 "$rc"
+expect_eq 'set local note stores the text under branch.<name>.description' 'Lock test note' "$(git -C "$BR" config --get branch.loc.description 2>/dev/null)"
+refs_before=$(branch_refs)
+remote_before=$(remote_refs)
+exec 8>"${BR}.lock"
+if flock -n 8; then
+    run_l --set-branch-description loc 'Locked note' >"$CASE/lock-local.log" 2>&1
+    rc=$?
+    OUT="$CASE/lock-local.log"
+    expect_eq 'set local description exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'set local description busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/lock-local.log"
+    expect_eq 'locked set local description does not change the note' 'Lock test note' "$(git -C "$BR" config --get branch.loc.description 2>/dev/null)"
+
+    run_l --set-remote-branch-description beta 'Locked remote note' >"$CASE/lock-remote.log" 2>&1
+    rc=$?
+    OUT="$CASE/lock-remote.log"
+    expect_eq 'set remote description exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'set remote description busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/lock-remote.log"
+    if git -C "$BR" config --get m2tw-remote.beta.description >/dev/null 2>&1; then
+        fail 'locked set remote description does not store a note'
+    else
+        pass 'locked set remote description does not store a note'
+    fi
+else
+    fail 'fixture: could not hold the branch-repository lock for set-description'
+fi
+exec 8>&-
+
+run_l --set-branch-description loc '' >"$CASE/clear-local.log" 2>&1
+rc=$?
+OUT="$CASE/clear-local.log"
+expect_eq 'clear local description exits 0' 0 "$rc"
+expect_grep_fixed 'clear local description prints the cleared line' "description cleared for local branch 'loc'" "$CASE/clear-local.log"
+if git -C "$BR" config --get branch.loc.description >/dev/null 2>&1; then
+    fail 'clear local description removes the config key'
+else
+    pass 'clear local description removes the config key'
+fi
+expect_eq 'set/clear local notes do not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'set/clear local notes do not write to the remote' "$remote_before" "$(remote_refs)"
+
+run_l --set-remote-branch-description beta 'Beta note' >"$CASE/set-remote.log" 2>&1
+rc=$?
+OUT="$CASE/set-remote.log"
+expect_eq 'set remote description exits 0' 0 "$rc"
+expect_grep_fixed 'set remote description prints the set line' "description set for remote branch 'beta'" "$CASE/set-remote.log"
+expect_eq 'set remote description stores m2tw-remote.<name>.description' 'Beta note' "$(git -C "$BR" config --get m2tw-remote.beta.description 2>/dev/null)"
+expect_eq 'set remote note creates no local branch' '' "$(branch_tip beta)"
+run_l --set-remote-branch-description origin/feature 'Feature note' >"$CASE/set-remote-origin.log" 2>&1
+rc=$?
+OUT="$CASE/set-remote-origin.log"
+expect_eq 'set remote description with origin/ prefix exits 0' 0 "$rc"
+expect_grep_fixed 'set remote description with origin/ prints the stripped name' "description set for remote branch 'feature'" "$CASE/set-remote-origin.log"
+expect_eq 'set remote description with origin/ stores under the stripped name' 'Feature note' "$(git -C "$BR" config --get m2tw-remote.feature.description 2>/dev/null)"
+expect_eq 'set remote note creates no local branch for the origin/ name' '' "$(branch_tip feature)"
+run_l --set-remote-branch-description beta '' >"$CASE/clear-remote.log" 2>&1
+rc=$?
+OUT="$CASE/clear-remote.log"
+expect_eq 'clear remote description exits 0' 0 "$rc"
+expect_grep_fixed 'clear remote description prints the cleared line' "description cleared for remote branch 'beta'" "$CASE/clear-remote.log"
+if git -C "$BR" config --get m2tw-remote.beta.description >/dev/null 2>&1; then
+    fail 'clear remote description removes the config key'
+else
+    pass 'clear remote description removes the config key'
+fi
+expect_eq 'set/clear remote notes do not change branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'set/clear remote notes do not write to the remote' "$remote_before" "$(remote_refs)"
 
 # ===========================================================================
 # 5. Build integration (fake pipeline, no network / VM / real build)
