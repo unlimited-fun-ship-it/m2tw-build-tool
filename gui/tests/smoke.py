@@ -45,6 +45,15 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     unchanged, and the Build tab refresh using ``--branch-list --json`` (local
     branches with exact names + tooltips) with the ``git ls-remote --heads``
     fallback exercised through a fake capture (never a real git call);
+  * the v0.0028 **one-step create + merge** in the create form: the optional
+    "Also merge these branches into the new branch" checklist (all local +
+    remote entries, ticks kept across refresh), plain self-source
+    pre-validation without starting a process, argv with repeated ``--merge``
+    in checklist order, success log/status + Build selection + cleared name and
+    sources, atomic conflict failure (exit 4: "no local branch was created ...
+    nothing was changed", new branch removed, no refresh, retry fields kept)
+    and an unresolvable source (exit 4, branch never created) — fake launcher
+    only, no real git/network;
   * the GitHub tab: repository/branch/tool-version display, the ``github.py``
     pure parsers, the credential-helper/access-check handlers, and —
     v0.0016 — a **purely in-window sign-in**: ``github_auth.py`` token
@@ -227,10 +236,14 @@ def _write_fake_branch_launcher(work: Path, log_path: Path, list_path: Path,
     """Fake launcher for the v0.0027 branch commands (no git, no network).
 
     * ``--branch-list --json`` prints *list_path* (the current fixture payload);
-    * ``--create-branch NAME --from BASE`` succeeds unless *create_rc_path*
-      holds a non-zero exit code, and on success adds NAME to the local branch
-      list in *list_path* so the follow-up refresh sees it (like the real
-      launcher would);
+    * ``--create-branch NAME --from BASE [--merge SRC ...]`` succeeds unless
+      *create_rc_path* holds a non-zero exit code, and on success adds NAME to
+      the local branch list in *list_path* so the follow-up refresh sees it
+      (like the real launcher would); a source named ``ghost`` /
+      ``origin/ghost`` simulates an unresolvable source (exit 4, branch never
+      created), a plain source equal to NAME simulates the self-merge refusal
+      (exit 2), and a non-zero *create_rc_path* with sources simulates the
+      atomic create+merge rollback (exit 4, "new branch removed again");
     * ``--merge-into TARGET --merge SRC ...`` succeeds unless *merge_rc_path*
       holds a non-zero exit code (e.g. 4 for the atomic conflict rollback).
 
@@ -271,10 +284,30 @@ if '--branch-list' in args:
 if '--create-branch' in args:
     name = args[args.index('--create-branch') + 1]
     base = args[args.index('--from') + 1] if '--from' in args else ''
+    sources = [args[index + 1] for index, arg in enumerate(args)
+               if arg == '--merge']
+    if name in sources:
+        print("error: cannot merge branch '%s' into itself" % name,
+              file=sys.stderr)
+        sys.exit(2)
+    if any(source in ('ghost', 'origin/ghost') for source in sources):
+        print("error: branch 'ghost' was not found in the source repository",
+              file=sys.stderr)
+        print("  - New local branch '%s' was not created." % name,
+              file=sys.stderr)
+        sys.exit(4)
     rc = read_rc(CREATE_RC)
     if rc != 0:
-        print("error: cannot create local branch '%s' (fake failure exit %d)"
-              % (name, rc), file=sys.stderr)
+        if sources:
+            print("error: auto-merge failed for source '%s' into new branch "
+                  "'%s' (conflict or merge error); the new branch was removed "
+                  "and NOTHING was changed" % (sources[0], name),
+                  file=sys.stderr)
+            print("  - New local branch '%s' was removed again; nothing was "
+                  "changed." % name, file=sys.stderr)
+        else:
+            print("error: cannot create local branch '%s' (fake failure exit "
+                  "%d)" % (name, rc), file=sys.stderr)
         sys.exit(rc)
     with open(LIST, encoding='utf-8') as handle:
         payload = json.load(handle)
@@ -292,6 +325,16 @@ if '--create-branch' in args:
     with open(LIST, 'w', encoding='utf-8') as handle:
         json.dump(payload, handle)
     print("created local branch '%s' from %s" % (name, base))
+    for source in sources:
+        resolved = (source[len('origin/'):] if source.startswith('origin/')
+                    else source)
+        print("source '%s': merged" % resolved)
+    if sources:
+        print("merged %d source(s) into new branch '%s' (0 already up to date)"
+              % (len(sources), name))
+        print('new tip: dddddddddddd')
+    print("local only: nothing was pushed. Build it with: m2tw-latest-build "
+          "--branch '%s'" % name)
     sys.exit(0)
 
 if '--merge-into' in args:
@@ -511,8 +554,8 @@ def _sync_run_task(func, on_done) -> None:
 @_check('package imports and version')
 def test_imports():
     _expect(__version__, 'package version is empty')
-    _expect(__version__ == '1.4',
-            'GUI program version should be 1.4 (v0.0027): %r' % __version__)
+    _expect(__version__ == '1.5',
+            'GUI program version should be 1.5 (v0.0028): %r' % __version__)
     _expect('M2TW_BRANCH_REPO' in config.MANAGED_KEYS,
             'M2TW_BRANCH_REPO is not a managed setting (v0.0027)')
     _expect(config.DEFAULTS.get('M2TW_BRANCH_REPO') == '',
@@ -3591,6 +3634,267 @@ def test_branches_tab_create():
         _expect("created local branch 'from-remote' from origin/beta"
                 in tab.log.toPlainText(),
                 'remote-base create output missing from the log')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: create + merge sources (argv, success, pre-validation, atomic failure)')
+def test_branches_tab_create_with_merge():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-create-merge')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    create_rc_path = work / 'create-rc'
+    fake = _write_fake_branch_launcher(work, log_path, list_path,
+                                       create_rc_path=create_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.self_check() == [],
+                'self_check problems: %r' % (win.self_check(),))
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+
+        # The create checklist offers all local + remote entries (same style as
+        # the merge form); nothing is hidden for the create form.
+        _expect(tab.create_source_refs() == ['2022', 'feature/local',
+                                             'origin/2022', 'origin/beta',
+                                             'origin/feature/local'],
+                'create source refs mismatch: %r' % tab.create_source_refs())
+        labels = [tab.create_source_list.item(row).text()
+                  for row in range(tab.create_source_list.count())]
+        _expect(labels == ['2022  (local)', 'feature/local  (local)',
+                           'origin/2022  (remote)', 'origin/beta  (remote)',
+                           'origin/feature/local  (remote)'],
+                'create source labels mismatch: %r' % labels)
+
+        def tick(ref: str, checked: bool = True) -> None:
+            for row in range(tab.create_source_list.count()):
+                item = tab.create_source_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) == ref:
+                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                    return
+            raise AssertionError('create source %r not offered: %r'
+                                 % (ref, tab.create_source_refs()))
+
+        # Ticks survive a catalog refresh (checked by ref).
+        tick('feature/local')
+        tick('origin/beta')
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and tab.create_source_list.count() == 5,
+            60.0, app), 'refresh before create did not complete')
+        _expect(tab._selected_create_sources() == ['feature/local', 'origin/beta'],
+                'create source ticks lost across refresh: %r'
+                % tab._selected_create_sources())
+
+        # Plain self-source: the GUI refuses before starting the launcher.
+        calls_before = len(_fake_calls(log_path))
+        rows_before = tab.local_table.rowCount()
+        selected_before = list(win.build_tab.selected_branches())
+        tab.name_edit.setText('feature/local')
+        tab.create_branch()
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'a create whose name equals a ticked plain source started the '
+                'launcher')
+        _expect('cannot also be a merge source' in tab.status_label.text(),
+                'self-source pre-validation message missing: %r'
+                % tab.status_label.text())
+        _expect('nothing was created' in tab.status_label.text().lower(),
+                'self-source pre-validation should say nothing was created')
+        _expect(tab.local_table.rowCount() == rows_before
+                and win.build_tab.selected_branches() == selected_before,
+                'self-source pre-validation changed the branch data')
+        _expect(not tab.is_running(),
+                'self-source pre-validation left the tab busy')
+
+        # Create + merge: argv carries repeated --merge in list order.
+        tab.name_edit.setText('merged-feature')
+        _expect(tab.base_combo.currentData() == '2022',
+                'default base should be 2022: %r'
+                % tab.base_combo.currentData())
+        tab.create_branch()
+        _expect(tab.is_running(), 'create+merge did not mark the tab busy')
+        _expect(not tab.create_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.refresh_button.isEnabled(),
+                'buttons must be disabled while create+merge runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'merged-feature' in [tab.local_table.item(row, 0).text()
+                                     for row in range(tab.local_table.rowCount())],
+            60.0, app), 'create+merge + follow-up refresh did not complete')
+        create_argv = ('CALL: --create-branch merged-feature --from 2022 '
+                       '--merge feature/local --merge origin/beta')
+        calls = _fake_calls(log_path)
+        _expect(create_argv in calls, 'create+merge argv mismatch: %r' % calls)
+        merge_index = calls.index(create_argv)
+        _expect('CALL: --branch-list --json' in calls[merge_index + 1:],
+                'create+merge success did not refresh the list: %r' % calls)
+        _expect(_fake_log_value(log_path, 'M2TW_BRANCH_REPO') == '',
+                'M2TW_BRANCH_REPO env should be empty (launcher default): %r'
+                % _fake_log_value(log_path, 'M2TW_BRANCH_REPO'))
+        log_text = tab.log.toPlainText()
+        _expect('--create-branch merged-feature --from 2022 --merge '
+                'feature/local --merge origin/beta' in log_text,
+                'create+merge command not logged')
+        _expect('[gui] merge sources: feature/local, origin/beta' in log_text,
+                'merge-source note missing from the log')
+        _expect("source 'feature/local': merged" in log_text
+                and "source 'beta': merged" in log_text,
+                'per-source merge output missing from the log: %r'
+                % log_text[-600:])
+        _expect("merged 2 source(s) into new branch 'merged-feature'"
+                in log_text, 'launcher summary missing from the log')
+        _expect('new tip:' in log_text and 'local only: nothing was pushed'
+                in log_text, 'launcher create+merge tail missing from the log')
+        status = tab.status_label.text()
+        _expect('Created local branch merged-feature from 2022' in status,
+                'post-create status missing: %r' % status)
+        _expect('merge sources: feature/local, origin/beta' in status,
+                'post-create status should name the merge sources: %r' % status)
+        _expect(tab.name_edit.text() == '',
+                'the name field should be cleared after a successful create')
+        _expect(tab._selected_create_sources() == [],
+                'ticked create sources should be cleared after success: %r'
+                % tab._selected_create_sources())
+        _expect('merged-feature' in win.build_tab.selected_branches(),
+                'created branch not selected on the Build tab: %r'
+                % win.build_tab.selected_branches())
+        _expect('merged-feature' in win.games_tab.branch_names(),
+                'Games per-branch rows did not follow the new branch')
+        persisted = config.split_branches(
+            config.EnvConfig.load(config_file).value('M2TW_BRANCHES'))
+        _expect('merged-feature' in persisted,
+                'new Build selection not persisted: %r' % persisted)
+        _expect(tab.target_combo.findData('merged-feature') >= 0,
+                'new branch is not a merge target: %r'
+                % [tab.target_combo.itemData(index)
+                   for index in range(tab.target_combo.count())])
+        _expect(tab.base_combo.findData('merged-feature') >= 0,
+                'new branch is not a base option: %r' % tab.base_refs())
+        _expect(not win._dirty,
+                'create+merge success + refresh should have saved settings')
+
+        # Failure while merging into the new branch (exit 4): the new branch
+        # is removed again, nothing changes, name + ticks stay for a retry.
+        create_rc_path.write_text('4', encoding='utf-8')
+        tick('origin/beta')
+        _expect(tab._selected_create_sources() == ['origin/beta'],
+                'create source tick after success mismatch: %r'
+                % tab._selected_create_sources())
+        rows_before = tab.local_table.rowCount()
+        selected_before = list(win.build_tab.selected_branches())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        tab.name_edit.setText('conflict-feature')
+        tab.create_branch()
+        _expect(tab.is_running(),
+                'create+merge failure path did not mark the tab busy')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'create failed' in tab.status_label.text().lower(),
+            60.0, app), 'create+merge failure status missing')
+        failure_argv = ('CALL: --create-branch conflict-feature --from 2022 '
+                        '--merge origin/beta')
+        _expect(failure_argv in _fake_calls(log_path),
+                'create+merge failure argv mismatch: %r'
+                % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('no local branch was created' in status.lower(),
+                'create+merge failure must say no branch was created: %r'
+                % status)
+        _expect('removes the new branch again' in status.lower(),
+                'create+merge failure should explain the atomic removal: %r'
+                % status)
+        _expect('nothing was changed' in status.lower(),
+                'create+merge failure should say nothing was changed: %r'
+                % status)
+        _expect('exit 4' in status.lower(),
+                'create+merge failure status should name the exit code: %r'
+                % status)
+        _expect("New local branch 'conflict-feature' was removed again"
+                in tab.log.toPlainText(),
+                'launcher atomic-removal output missing from the log')
+        _expect('NOTHING was changed' in tab.log.toPlainText(),
+                'launcher NOTHING-was-changed line missing from the log')
+        _expect(tab.local_table.rowCount() == rows_before
+                and 'conflict-feature' not in
+                [tab.local_table.item(row, 0).text()
+                 for row in range(tab.local_table.rowCount())],
+                'failed create+merge left/added a local branch row')
+        _expect(win.build_tab.selected_branches() == selected_before,
+                'failed create+merge changed the Build selection: %r'
+                % win.build_tab.selected_branches())
+        _expect('conflict-feature' not in
+                [win.build_tab.branch_list.item(row).text()
+                 for row in range(win.build_tab.branch_list.count())],
+                'failed create+merge added the branch to the Build list')
+        _expect(tab.name_edit.text() == 'conflict-feature',
+                'failed create+merge should keep the typed name for a retry')
+        _expect(tab._selected_create_sources() == ['origin/beta'],
+                'failed create+merge should keep the ticked sources for a '
+                'retry: %r' % tab._selected_create_sources())
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a failed create+merge must not refresh/change the views')
+
+        # Missing source (exit 4): the branch is never created.  Add 'ghost' to
+        # the catalog so it can be ticked, then remove the earlier tick.
+        payload = _fixture_json('branch_list.json')
+        payload['remote'].append({'name': 'ghost', 'commit': 'f' * 40})
+        list_path.write_text(json.dumps(payload), encoding='utf-8')
+        create_rc_path.write_text('0', encoding='utf-8')
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'origin/ghost' in tab.create_source_refs(),
+            60.0, app), 'refresh with the ghost branch did not complete')
+        tick('origin/beta', False)
+        tick('origin/ghost')
+        rows_before = tab.local_table.rowCount()
+        selected_before = list(win.build_tab.selected_branches())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        tab.name_edit.setText('ghost-merge')
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'create failed' in tab.status_label.text().lower(),
+            60.0, app), 'missing-source create failure status missing')
+        _expect('CALL: --create-branch ghost-merge --from 2022 '
+                '--merge origin/ghost' in _fake_calls(log_path),
+                'missing-source create argv mismatch: %r'
+                % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('no local branch was created' in status.lower()
+                and 'nothing was changed' in status.lower(),
+                'missing-source failure status incomplete: %r' % status)
+        _expect('was not found in the source repository' in tab.log.toPlainText()
+                and "New local branch 'ghost-merge' was not created."
+                in tab.log.toPlainText(),
+                'missing-source launcher output missing from the log')
+        _expect(tab.local_table.rowCount() == rows_before
+                and 'ghost-merge' not in
+                [tab.local_table.item(row, 0).text()
+                 for row in range(tab.local_table.rowCount())],
+                'missing-source failure created a local branch row')
+        _expect(win.build_tab.selected_branches() == selected_before,
+                'missing-source failure changed the Build selection')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a missing-source failure must not refresh/change the views')
     finally:
         win.close()
         win.deleteLater()

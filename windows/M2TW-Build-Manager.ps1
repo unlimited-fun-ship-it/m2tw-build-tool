@@ -188,13 +188,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:WindowsDir = $PSScriptRoot
 $script:ManagerName = 'M2TW Build Manager'
-$script:ManagerVersion = '1.0.0'
+$script:ManagerVersion = '1.1.0'
 
 # ---------------------------------------------------------------------------
 # Module loading (order matters only for the comment blocks; PowerShell
 # resolves functions at call time).
 # ---------------------------------------------------------------------------
-foreach ($moduleName in @('Settings', 'Runner', 'Prereqs', 'GameDirs', 'Space', 'GameLoadTests')) {
+foreach ($moduleName in @('Settings', 'Runner', 'Prereqs', 'GameDirs', 'Space', 'Branches', 'GameLoadTests')) {
     $modulePath = Join-Path $script:WindowsDir ('lib\' + $moduleName + '.ps1')
     if (-not (Test-Path -LiteralPath $modulePath)) { throw "missing module: $modulePath" }
     . $modulePath
@@ -251,6 +251,8 @@ $script:LastRunId = ''
 $script:ApplyingSettings = $false
 $script:LastPrereqSummary = $null
 $script:LastSpacePlan = $null
+$script:BranchCatalog = @{ Local = @(); Remote = @(); RemoteError = ''; Loaded = $false }
+$script:PendingSelectBranch = ''
 $script:SpaceDialogForm = $null
 $script:SpaceDialogChoice = 'cancel'
 $script:VsProfileDialogForm = $null
@@ -341,7 +343,7 @@ function Set-ManagerRunningUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         try { $progress.MarqueeAnimationSpeed = 60 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $false }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $true }
@@ -354,7 +356,7 @@ function Set-ManagerIdleUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Blocks
         try { $progress.Value = 0 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $true }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $false }
@@ -495,6 +497,7 @@ function Update-SettingsFromUi {
     if ($script:Ui['chkAllowSteam']) { $settings['AllowSteamWrites'] = [bool]$script:Ui['chkAllowSteam'].Checked }
     if ($script:Ui['chkInstallAfterBuild']) { $settings['InstallAfterBuild'] = [bool]$script:Ui['chkInstallAfterBuild'].Checked }
     if ($script:Ui['txtRepoPath']) { $settings['RepoPath'] = ([string]$script:Ui['txtRepoPath'].Text).Trim() }
+    if ($script:Ui['txtBranchRepoPath']) { $settings['BranchRepoPath'] = ([string]$script:Ui['txtBranchRepoPath'].Text).Trim() }
     if ($script:Ui['txtPipelineRoot']) { $settings['PipelineRoot'] = ([string]$script:Ui['txtPipelineRoot'].Text).Trim() }
     if ($script:Ui['txtToolsDir']) { $settings['ToolsDir'] = ([string]$script:Ui['txtToolsDir'].Text).Trim() }
     if ($script:Ui['txtDownloadCache']) { $settings['DownloadCache'] = ([string]$script:Ui['txtDownloadCache'].Text).Trim() }
@@ -605,6 +608,7 @@ function Apply-SettingsToUiCore {
     if ($script:Ui['chkAllowSteam']) { $script:Ui['chkAllowSteam'].Checked = [bool]$settings['AllowSteamWrites'] }
     if ($script:Ui['chkInstallAfterBuild']) { $script:Ui['chkInstallAfterBuild'].Checked = [bool]$settings['InstallAfterBuild'] }
     if ($script:Ui['txtRepoPath']) { $script:Ui['txtRepoPath'].Text = [string]$settings['RepoPath'] }
+    if ($script:Ui['txtBranchRepoPath']) { $script:Ui['txtBranchRepoPath'].Text = [string]$settings['BranchRepoPath'] }
     if ($script:Ui['txtPipelineRoot']) { $script:Ui['txtPipelineRoot'].Text = [string]$settings['PipelineRoot'] }
     if ($script:Ui['txtToolsDir']) { $script:Ui['txtToolsDir'].Text = [string]$settings['ToolsDir'] }
     if ($script:Ui['txtDownloadCache']) { $script:Ui['txtDownloadCache'].Text = [string]$settings['DownloadCache'] }
@@ -622,6 +626,9 @@ function Apply-SettingsToUiCore {
     Update-SourceUiState
     Update-VsProfileUiState
     Update-EngineInfoUi
+    Update-BranchTabLocalOnly
+    if ($script:Ui['lblBranchCatalogInfo']) { $script:Ui['lblBranchCatalogInfo'].Text = 'Local branches loaded from the branch repository; press "Refresh branches" to list remote branches too.' }
+    if ($script:Ui['lblBranchTabStatus']) { $script:Ui['lblBranchTabStatus'].Text = 'Press "Refresh branches" to list local and remote branches.' }
     Update-AllSpaceUi
 }
 
@@ -1707,7 +1714,21 @@ function Start-SourceStageRun {
     $logDirectory = Get-ManagerLogDirectory
     $stageScript = [IO.Path]::Combine($logDirectory, ('stage-source-' + (New-RunId) + '.ps1'))
     Set-Content -LiteralPath $stageScript -Value (New-SourceStageScriptText) -Encoding UTF8
-    $arguments = @(New-SourceStageArgumentList -GitExe $git -RepoPath $repoPath -RepoUrl ([string]$settings['SourceRepoUrl']) -Branch $branch -Force:([bool]$settings['ForceSourceCopy']))
+    # v0.0028: a selected LOCAL branch (in the tool-managed branch repository)
+    # is staged from BranchRepoPath; any other branch from SourceRepoUrl.
+    $effectiveRepoUrl = [string]$settings['SourceRepoUrl']
+    $localBranch = $false
+    $branchRepoPath = ([string]$settings['BranchRepoPath']).Trim()
+    if ($branchRepoPath) {
+        try {
+            $localBranches = @(Get-LocalBranches -GitExe $git -BranchRepoPath $branchRepoPath)
+            foreach ($entry in $localBranches) {
+                if ([string]::Equals([string]$entry.Name, $branch, [StringComparison]::OrdinalIgnoreCase)) { $localBranch = $true; break }
+            }
+        } catch { $localBranch = $false }
+    }
+    if ($localBranch) { $effectiveRepoUrl = $branchRepoPath }
+    $arguments = @(New-SourceStageArgumentList -GitExe $git -RepoPath $repoPath -RepoUrl $effectiveRepoUrl -Branch $branch -Force:([bool]$settings['ForceSourceCopy']))
     $logPaths = New-ManagedProcessLogPaths -Name 'stage' -LogDirectory $logDirectory
     try {
         $runner = Start-EngineScriptProcess -Name 'stage' -ScriptPath $stageScript -ScriptArguments $arguments `
@@ -1718,8 +1739,13 @@ function Start-SourceStageRun {
         Show-ManagerError ('Could not start the source staging step: ' + $_.Exception.Message)
         return
     }
-    Write-ManagerEvent ('updating the managed clone: fetching the latest ' + $branch + ' commit -> ' + $repoPath)
-    Set-ActiveRunner -Runner $runner -StatusText ('Fetching the latest ' + $branch + ' commit (source update before build)...')
+    if ($localBranch) {
+        Write-ManagerEvent ('updating the managed clone: fetching LOCAL branch ' + $branch + ' from ' + $branchRepoPath + ' -> ' + $repoPath)
+        Set-ActiveRunner -Runner $runner -StatusText ('Fetching local branch ' + $branch + ' (source update before build)...')
+    } else {
+        Write-ManagerEvent ('updating the managed clone: fetching the latest ' + $branch + ' commit -> ' + $repoPath)
+        Set-ActiveRunner -Runner $runner -StatusText ('Fetching the latest ' + $branch + ' commit (source update before build)...')
+    }
 }
 
 function Start-BuildRun {
@@ -1778,6 +1804,333 @@ function Set-ActiveRunner {
     if ($script:Timer) { $script:Timer.Start() }
 }
 
+# ---------------------------------------------------------------------------
+# Local branches (v0.0028): Branches tab, catalog refresh, create + auto-merge
+# ---------------------------------------------------------------------------
+function Get-ManagerGitExe {
+    return (Find-PrereqCommandPath -Name 'git.exe' -Fallbacks @('C:\Program Files\Git\cmd\git.exe'))
+}
+
+function Get-ManagerBranchRepoPath {
+    if ($script:Settings) { return ([string]$script:Settings['BranchRepoPath']).Trim() }
+    return ''
+}
+
+function Test-BranchValueInList {
+    param([string]$Value, [string[]]$Values = @())
+    foreach ($item in @($Values)) {
+        if ([string]::Equals([string]$item, $Value, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Set-BranchComboBoxValues {
+    param($ComboBox, [string[]]$Values = @(), [string]$Preferred = '')
+    if (-not $ComboBox) { return }
+    $current = ([string]$ComboBox.Text).Trim()
+    $ComboBox.Items.Clear()
+    foreach ($value in @($Values)) { [void]$ComboBox.Items.Add([string]$value) }
+    $selection = ''
+    if ($current -and (Test-BranchValueInList -Value $current -Values @($Values))) { $selection = $current }
+    elseif ($Preferred -and (Test-BranchValueInList -Value $Preferred -Values @($Values))) { $selection = $Preferred }
+    elseif (@($Values).Count -gt 0) { $selection = [string]$Values[0] }
+    # DropDownList combos must be driven by SelectedIndex: assigning .Text to a
+    # value that is not in the list (including '' on an empty list) throws.
+    if ($ComboBox.DropDownStyle -eq [System.Windows.Forms.ComboBoxStyle]::DropDownList) {
+        if (-not $selection) { $ComboBox.SelectedIndex = -1; return }
+        $index = -1
+        for ($i = 0; $i -lt $ComboBox.Items.Count; $i++) {
+            if ([string]::Equals([string]$ComboBox.Items[$i], $selection, [StringComparison]::OrdinalIgnoreCase)) { $index = $i; break }
+        }
+        if ($index -ge 0) { $ComboBox.SelectedIndex = $index }
+        return
+    }
+    $ComboBox.Text = $selection
+}
+
+function Get-CheckedListValues {
+    param($List)
+    $values = @()
+    if (-not $List) { return @() }
+    for ($i = 0; $i -lt $List.Items.Count; $i++) {
+        if ($List.GetItemChecked($i)) { $values += [string]$List.Items[$i] }
+    }
+    return @($values)
+}
+
+function Set-BranchCheckedList {
+    param($List, [string[]]$Values = @(), [string[]]$Checked = @())
+    if (-not $List) { return }
+    $keep = @($Checked)
+    $List.Items.Clear()
+    foreach ($value in @($Values)) {
+        $index = $List.Items.Add([string]$value)
+        foreach ($item in $keep) {
+            if ([string]::Equals([string]$item, [string]$value, [StringComparison]::OrdinalIgnoreCase)) {
+                $List.SetItemChecked($index, $true)
+                break
+            }
+        }
+    }
+}
+
+function Get-ManagerLocalBranches {
+    $git = Get-ManagerGitExe
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $git -or -not $branchRepo) { return @() }
+    try { return @(Get-LocalBranches -GitExe $git -BranchRepoPath $branchRepo) }
+    catch { return @() }
+}
+
+function Update-BranchSourceChecklists {
+    $catalog = $script:BranchCatalog
+    if (-not $catalog) { $catalog = @{ Local = @(); Remote = @() } }
+    $localNames = @()
+    foreach ($entry in @($catalog.Local)) { $localNames += [string]$entry.Name }
+    $remoteNames = @()
+    foreach ($entry in @($catalog.Remote)) { $remoteNames += [string]$entry.Name }
+    $all = @()
+    foreach ($name in $localNames) { $all += $name }
+    foreach ($name in $remoteNames) { $all += ('origin/' + $name) }
+    if ($script:Ui['clbNewBranchMerge']) {
+        $keep = @(Get-CheckedListValues -List $script:Ui['clbNewBranchMerge'])
+        Set-BranchCheckedList -List $script:Ui['clbNewBranchMerge'] -Values $all -Checked $keep
+    }
+    if ($script:Ui['clbMergeSources']) {
+        $target = ''
+        if ($script:Ui['cmbMergeTarget']) { $target = ([string]$script:Ui['cmbMergeTarget'].Text).Trim() }
+        $values = @()
+        foreach ($value in $all) {
+            $plain = $value
+            if ($plain.StartsWith('origin/')) { $plain = $plain.Substring(7) }
+            if ($target -and [string]::Equals($plain, $target, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $values += $value
+        }
+        $keep = @(Get-CheckedListValues -List $script:Ui['clbMergeSources'])
+        Set-BranchCheckedList -List $script:Ui['clbMergeSources'] -Values $values -Checked $keep
+    }
+}
+
+function Set-BranchTabLists {
+    param([object[]]$Local = @(), [object[]]$Remote = @())
+    $localNames = @()
+    foreach ($entry in @($Local)) { $localNames += [string]$entry.Name }
+    $remoteNames = @()
+    foreach ($entry in @($Remote)) { $remoteNames += [string]$entry.Name }
+    if ($script:Ui['lstLocalBranches']) {
+        $list = $script:Ui['lstLocalBranches']
+        $list.Items.Clear()
+        foreach ($entry in @($Local)) {
+            [void]$list.Items.Add(('{0}  {1}  {2}' -f [string]$entry.Name, [string]$entry.Short, [string]$entry.Subject))
+        }
+    }
+    if ($script:Ui['lstRemoteBranches']) {
+        $list = $script:Ui['lstRemoteBranches']
+        $list.Items.Clear()
+        foreach ($entry in @($Remote)) {
+            [void]$list.Items.Add(('{0}  {1}' -f [string]$entry.Name, [string]$entry.Short))
+        }
+    }
+    $baseValues = @()
+    foreach ($name in $localNames) { $baseValues += $name }
+    foreach ($name in $remoteNames) { $baseValues += ('origin/' + $name) }
+    if ($script:Ui['cmbNewBranchBase']) {
+        $preferredBase = ''
+        if (Test-BranchValueInList -Value '2022' -Values $baseValues) { $preferredBase = '2022' }
+        elseif (Test-BranchValueInList -Value 'origin/2022' -Values $baseValues) { $preferredBase = 'origin/2022' }
+        elseif ($script:Settings) { $preferredBase = [string]$script:Settings['SourceBranch'] }
+        Set-BranchComboBoxValues -ComboBox $script:Ui['cmbNewBranchBase'] -Values $baseValues -Preferred $preferredBase
+    }
+    if ($script:Ui['cmbMergeTarget']) {
+        Set-BranchComboBoxValues -ComboBox $script:Ui['cmbMergeTarget'] -Values $localNames -Preferred ''
+    }
+    Update-BranchSourceChecklists
+}
+
+function Update-BranchTabLocalOnly {
+    $local = @(Get-ManagerLocalBranches)
+    $remote = @()
+    if ($script:BranchCatalog -and $script:BranchCatalog.ContainsKey('Remote')) { $remote = @($script:BranchCatalog.Remote) }
+    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = ''; Loaded = $false }
+    Set-BranchTabLists -Local @($local) -Remote @($remote)
+}
+
+function Update-ManagerBranchCatalog {
+    param(
+        [string]$RemoteText = '',
+        [int]$RemoteExitCode = 0,
+        [string]$RemoteErrorText = ''
+    )
+    $local = @(Get-ManagerLocalBranches)
+    $localNames = @()
+    foreach ($entry in @($local)) { $localNames += [string]$entry.Name }
+    $remote = @()
+    $remoteError = ''
+    if ($RemoteExitCode -eq 0) {
+        $remote = @(ConvertFrom-BranchLsRemoteText -Text $RemoteText)
+    } else {
+        $remoteError = $RemoteErrorText
+        if (-not $remoteError) { $remoteError = ('git ls-remote failed (exit ' + $RemoteExitCode + ')') }
+    }
+    $remoteNames = @()
+    foreach ($entry in @($remote)) { $remoteNames += [string]$entry.Name }
+    $script:BranchCatalog = @{ Local = @($local); Remote = @($remote); RemoteError = $remoteError; Loaded = $true }
+    $names = @(Get-BranchCatalogNames -LocalNames $localNames -RemoteNames $remoteNames)
+    if ($script:Settings) {
+        $script:Settings['BranchList'] = $names
+        Save-SettingsQuietly
+    }
+    # Build tab combo: plain names (local wins over a same-named remote branch).
+    $pending = [string]$script:PendingSelectBranch
+    $script:PendingSelectBranch = ''
+    $preferred = ''
+    if ($pending) { $preferred = $pending }
+    elseif ($script:Settings) { $preferred = [string]$script:Settings['SourceBranch'] }
+    if ($script:Ui['cmbBranch']) {
+        Set-BranchComboBoxValues -ComboBox $script:Ui['cmbBranch'] -Values $names -Preferred $preferred
+    }
+    Set-BranchTabLists -Local @($local) -Remote @($remote)
+    if ($script:Ui['lblBranchCatalogInfo']) {
+        if ($remoteError) {
+            $script:Ui['lblBranchCatalogInfo'].Text = ('Local branches in {0}; remote branches unavailable: {1}' -f (Get-ManagerBranchRepoPath), $remoteError)
+        } else {
+            $script:Ui['lblBranchCatalogInfo'].Text = ('Local branches in {0}; {1} remote branch(es) from {2}.' -f (Get-ManagerBranchRepoPath), @($remote).Count, [string]$script:Settings['SourceRepoUrl'])
+        }
+    }
+    $summary = ('{0} local, {1} remote branch(es).' -f @($local).Count, @($remote).Count)
+    if ($remoteError) { $summary = 'Remote branches unavailable; ' + $summary }
+    if ($script:Ui['lblBranchTabStatus']) { $script:Ui['lblBranchTabStatus'].Text = $summary }
+    return [pscustomobject]@{
+        Local = @($local)
+        Remote = @($remote)
+        RemoteError = $remoteError
+        Names = @($names)
+    }
+}
+
+function Start-BranchCreateAction {
+    if ($script:ActiveRunner) { Show-ManagerInfo 'A build, installation or branch operation is already running.'; return }
+    if (-not $script:Settings) { return }
+    $name = ''
+    if ($script:Ui['txtNewBranchName']) { $name = ([string]$script:Ui['txtNewBranchName'].Text).Trim() }
+    if (-not $name) { Show-ManagerError 'Enter a name for the new local branch.'; return }
+    if (-not (Test-BranchNameValid -Name $name)) {
+        Show-ManagerError ("Invalid branch name: $name. Use [A-Za-z0-9._/-], no '..', no leading '-'/'.'/'/', no trailing '/', and not HEAD.")
+        return
+    }
+    $base = ''
+    if ($script:Ui['cmbNewBranchBase']) { $base = ([string]$script:Ui['cmbNewBranchBase'].Text).Trim() }
+    if (-not $base) { Show-ManagerError 'Choose a base branch for the new local branch (press "Refresh branches" if the list is empty).'; return }
+    $merge = @(Get-CheckedListValues -List $script:Ui['clbNewBranchMerge'])
+    foreach ($source in @($merge)) {
+        if ([string]::Equals([string]$source, $name, [StringComparison]::OrdinalIgnoreCase)) {
+            Show-ManagerError ("Cannot merge the new branch '$name' into itself; untick it in the source list."); return
+        }
+    }
+    $git = Get-ManagerGitExe
+    if (-not $git) { Show-ManagerError 'Git is not installed, so local branches cannot be created. Install the prerequisites first.'; return }
+    Update-SettingsFromUi
+    Save-SettingsQuietly
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path (Branches tab) is empty.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $logDirectory = Get-ManagerLogDirectory
+    $logPaths = New-ManagedProcessLogPaths -Name 'branch-create' -LogDirectory $logDirectory
+    $arguments = @('-Operation', 'create', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', ([string]$script:Settings['SourceRepoUrl']), '-Name', $name, '-Base', $base)
+    # One -Merge value, comma-separated: BranchOps.ps1 splits it (a repeated
+    # named parameter would not bind reliably for a [string[]] parameter).
+    if (@($merge).Count -gt 0) { $arguments += @('-Merge', (@($merge) -join ',')) }
+    try {
+        $runner = Start-EngineScriptProcess -Name 'branch-create' -ScriptPath $branchOps -ScriptArguments $arguments `
+            -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
+            -Environment @{ GIT_TERMINAL_PROMPT = '0' } `
+            -Tag @{ Kind = 'branchop'; Operation = 'create'; Name = $name; Base = $base; Merge = @($merge); BranchRepo = $branchRepo }
+    } catch {
+        Show-ManagerError ('Could not start the local branch creation: ' + $_.Exception.Message)
+        return
+    }
+    $mergeNote = ''
+    if (@($merge).Count -gt 0) { $mergeNote = (' and merging ' + (@($merge) -join ', ') + ' into it (auto-merge only)') }
+    Write-ManagerEvent ('creating local branch ' + $name + ' from ' + $base + $mergeNote)
+    Set-ActiveRunner -Runner $runner -StatusText ('Creating local branch ' + $name + ' (auto-merge only)...')
+}
+
+function Start-BranchMergeAction {
+    if ($script:ActiveRunner) { Show-ManagerInfo 'A build, installation or branch operation is already running.'; return }
+    if (-not $script:Settings) { return }
+    $target = ''
+    if ($script:Ui['cmbMergeTarget']) { $target = ([string]$script:Ui['cmbMergeTarget'].Text).Trim() }
+    if (-not $target) { Show-ManagerError 'No local branch to merge into. Create a local branch first (Branches tab).'; return }
+    $merge = @(Get-CheckedListValues -List $script:Ui['clbMergeSources'])
+    $selected = @()
+    foreach ($source in @($merge)) {
+        $plain = [string]$source
+        if ($plain.StartsWith('origin/')) { $plain = $plain.Substring(7) }
+        if ([string]::Equals($plain, $target, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $selected += [string]$source
+    }
+    if (@($selected).Count -eq 0) { Show-ManagerError ('Tick at least one source branch to merge into ' + $target + '.'); return }
+    $git = Get-ManagerGitExe
+    if (-not $git) { Show-ManagerError 'Git is not installed, so local branches cannot be merged. Install the prerequisites first.'; return }
+    Update-SettingsFromUi
+    Save-SettingsQuietly
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path (Branches tab) is empty.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $logDirectory = Get-ManagerLogDirectory
+    $logPaths = New-ManagedProcessLogPaths -Name 'branch-merge' -LogDirectory $logDirectory
+    $arguments = @('-Operation', 'merge', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', ([string]$script:Settings['SourceRepoUrl']), '-Target', $target)
+    $arguments += @('-Merge', (@($selected) -join ','))
+    try {
+        $runner = Start-EngineScriptProcess -Name 'branch-merge' -ScriptPath $branchOps -ScriptArguments $arguments `
+            -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
+            -Environment @{ GIT_TERMINAL_PROMPT = '0' } `
+            -Tag @{ Kind = 'branchop'; Operation = 'merge'; Target = $target; Merge = @($selected); BranchRepo = $branchRepo }
+    } catch {
+        Show-ManagerError ('Could not start the local branch merge: ' + $_.Exception.Message)
+        return
+    }
+    Write-ManagerEvent ('auto-merging ' + (@($selected) -join ', ') + ' into local branch ' + $target + ' (auto-merge only; conflict cancels everything)')
+    Set-ActiveRunner -Runner $runner -StatusText ('Merging ' + (@($selected) -join ', ') + ' into ' + $target + ' (auto-merge only)...')
+}
+
+function Complete-BranchOpRun {
+    param($Runner, $ExitCode)
+    $tag = $Runner.Tag
+    $operation = ''
+    $name = ''
+    $target = ''
+    if ($tag) {
+        if ($tag['Operation']) { $operation = [string]$tag['Operation'] }
+        if ($tag['Name']) { $name = [string]$tag['Name'] }
+        if ($tag['Target']) { $target = [string]$tag['Target'] }
+    }
+    if ($ExitCode -eq 0) {
+        if ($operation -eq 'create') {
+            Write-ManagerEvent ('local branch ' + $name + ' created (and any selected sources merged); refreshing the branch lists')
+            Set-ManagerStatus ('Local branch ' + $name + ' created.')
+            $script:PendingSelectBranch = $name
+            if ($script:Ui['txtNewBranchName']) { $script:Ui['txtNewBranchName'].Text = '' }
+        } else {
+            Write-ManagerEvent ('merged into local branch ' + $target + '; refreshing the branch lists')
+            Set-ManagerStatus ('Local branch ' + $target + ' updated.')
+        }
+        if (-not $script:ActiveRunner) { Start-BranchRefresh }
+        return
+    }
+    $hint = ''
+    if ($ExitCode -eq 75) { $hint = 'Another local branch operation is running; wait for it to finish and try again.' }
+    elseif ($operation -eq 'create') { $hint = 'No local branch was created (a conflict or any other failure cancels the whole create+merge operation).' }
+    else { $hint = 'The target local branch is unchanged (auto-merge only: a conflict or any other failure cancels the whole merge).' }
+    $label = $name
+    if ($operation -ne 'create') { $label = $target }
+    Write-ManagerEvent ('branch operation failed (exit ' + $ExitCode + '): ' + $operation + ' ' + $label)
+    Set-ManagerStatus ('Branch operation failed (exit ' + $ExitCode + ').')
+    Show-ManagerError -Message ("The branch operation failed (exit $ExitCode).`r`n`r`n$hint`r`n`r`nSee the log pane for the git output and hints.") -Caption 'Branch operation failed'
+}
+
 function Start-BranchRefresh {
     if ($script:ActiveRunner) { Show-ManagerInfo 'A build or installation is already running.'; return }
     $git = Find-PrereqCommandPath -Name 'git.exe' -Fallbacks @('C:\Program Files\Git\cmd\git.exe')
@@ -1834,34 +2187,36 @@ function Start-StopActiveRun {
 # ---------------------------------------------------------------------------
 function Complete-BranchRefresh {
     param($Runner, $ExitCode)
-    $text = Get-RunnerCapturedText -Runner $Runner -IncludeStdErr
-    $branches = @()
-    foreach ($match in [regex]::Matches($text, 'refs/heads/([^\s]+)')) {
-        $branches += $match.Groups[1].Value
-    }
-    $branches = @($branches | Sort-Object -Unique)
-    if ($ExitCode -eq 0 -and $branches.Count -gt 0) {
-        $script:Settings['BranchList'] = $branches
-        Save-SettingsQuietly
-        $combo = $script:Ui['cmbBranch']
-        $current = ([string]$combo.Text).Trim()
-        $combo.Items.Clear()
-        foreach ($branch in $branches) { [void]$combo.Items.Add($branch) }
-        # Preselect the remembered branch (2022 by default); keep a valid
-        # current selection, otherwise fall back to the first branch.
-        $preferred = [string]$script:Settings['SourceBranch']
-        $selection = ''
-        if ($current -and (@($branches) -contains $current)) { $selection = $current }
-        elseif ($preferred -and (@($branches) -contains $preferred)) { $selection = $preferred }
-        else { $selection = [string]$branches[0] }
-        $combo.Text = $selection
-        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} branches found in {1}.' -f $branches.Count, ([string]$script:Settings['SourceRepoUrl'])) }
-        Write-ManagerEvent ('branch list refreshed (' + $branches.Count + ' branches); selected ' + $selection)
-        Set-ManagerStatus 'Branch list refreshed.'
-    } else {
+    $text = ''
+    if ($ExitCode -eq 0) { $text = Get-RunnerCapturedText -Runner $Runner -IncludeStdErr }
+    $remoteError = ''
+    if ($ExitCode -ne 0) { $remoteError = ('git ls-remote failed (exit ' + $ExitCode + ')') }
+    $result = Update-ManagerBranchCatalog -RemoteText $text -RemoteExitCode $ExitCode -RemoteErrorText $remoteError
+    $names = @($result.Names)
+    if ($ExitCode -ne 0 -and $names.Count -eq 0) {
         if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'Could not list branches (auth/network?). Use zip/folder or a local clone, or check GitHub access.' }
         Write-ManagerEvent ('branch list refresh failed (exit ' + $ExitCode + '); see the log above')
         Set-ManagerStatus 'Branch list refresh failed.'
+        return
+    }
+    if ($names.Count -eq 0) {
+        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = 'No branches found (local or remote).' }
+        Write-ManagerEvent 'branch list refreshed: no branches found (local or remote)'
+        Set-ManagerStatus 'No branches found.'
+        return
+    }
+    $selection = ''
+    if ($script:Ui['cmbBranch']) { $selection = ([string]$script:Ui['cmbBranch'].Text).Trim() }
+    $localCount = @($result.Local).Count
+    $remoteCount = @($result.Remote).Count
+    if ($result.RemoteError) {
+        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} local branch(es); remote branches unavailable.' -f $localCount) }
+        Write-ManagerEvent ('branch list refreshed (local only: ' + $localCount + ' local; remote failed: ' + $result.RemoteError + '); selected ' + $selection)
+        Set-ManagerStatus 'Branch list refreshed (local branches only; remote failed).'
+    } else {
+        if ($script:Ui['lblBranchInfo']) { $script:Ui['lblBranchInfo'].Text = ('{0} local, {1} remote branch(es) found.' -f $localCount, $remoteCount) }
+        Write-ManagerEvent ('branch list refreshed (' + $localCount + ' local, ' + $remoteCount + ' remote); selected ' + $selection)
+        Set-ManagerStatus 'Branch list refreshed.'
     }
 }
 
@@ -2088,6 +2443,7 @@ function Invoke-ManagerTimerTick {
             'prereqs' { Complete-PrerequisiteRun -Runner $runner -ExitCode $exitCode }
             'build' { Complete-BuildRun -Runner $runner -ExitCode $exitCode }
             'check' { Complete-CheckRun -Runner $runner -ExitCode $exitCode }
+            'branchop' { Complete-BranchOpRun -Runner $runner -ExitCode $exitCode }
             default { Write-ManagerEvent ('unhandled run kind: ' + $kind) }
         }
     } catch {
@@ -2649,6 +3005,66 @@ function Build-BuildTab {
     $script:Ui['btnRefreshSpace'] = Add-UiButton -Parent $spaceGroup -Text 'Refresh estimate' -X 912 -Y 16 -Width 116 -Height 28
 }
 
+function Build-BranchesTab {
+    param($Page)
+    $info = Add-UiLabel -Parent $Page -Text 'Local branch repository — LOCAL ONLY: nothing is ever pushed. Create a local branch from any base (local or remote), optionally auto-merging selected local/remote branches into the new branch, or auto-merge branches into an existing local branch.' -X 12 -Y 8 -Width 1044 -Height 34
+    $info.ForeColor = [System.Drawing.Color]::DimGray
+    [void](Add-UiLabel -Parent $Page -Text 'Branch repository (bare):' -X 12 -Y 50 -Width 170)
+    $script:Ui['txtBranchRepoPath'] = Add-UiTextBox -Parent $Page -X 182 -Y 47 -Width 600
+    $script:Ui['btnBrowseBranchRepo'] = Add-UiButton -Parent $Page -Text 'Browse...' -X 792 -Y 46 -Width 100
+    $script:Ui['btnRefreshBranchCatalog'] = Add-UiButton -Parent $Page -Text 'Refresh branches' -X 902 -Y 46 -Width 150
+    $script:Ui['lblBranchCatalogInfo'] = Add-UiLabel -Parent $Page -Text 'Press "Refresh branches" to list local and remote branches.' -X 12 -Y 78 -Width 1044 -Height 32
+    $script:Ui['lblBranchCatalogInfo'].ForeColor = [System.Drawing.Color]::DimGray
+
+    $localGroup = Add-UiGroupBox -Parent $Page -Text 'Local branches (local only)' -X 12 -Y 114 -Width 510 -Height 152
+    $localList = New-Object System.Windows.Forms.ListBox
+    $localList.Location = New-Object System.Drawing.Point(12, 22)
+    $localList.Size = New-Object System.Drawing.Size(486, 118)
+    [void]$localGroup.Controls.Add($localList)
+    $script:Ui['lstLocalBranches'] = $localList
+    $remoteGroup = Add-UiGroupBox -Parent $Page -Text 'Remote branches (source repository, read-only)' -X 530 -Y 114 -Width 526 -Height 152
+    $remoteList = New-Object System.Windows.Forms.ListBox
+    $remoteList.Location = New-Object System.Drawing.Point(12, 22)
+    $remoteList.Size = New-Object System.Drawing.Size(502, 118)
+    [void]$remoteGroup.Controls.Add($remoteList)
+    $script:Ui['lstRemoteBranches'] = $remoteList
+
+    $createGroup = Add-UiGroupBox -Parent $Page -Text 'Create local branch (from a base; optional auto-merge of sources into the new branch)' -X 12 -Y 274 -Width 1044 -Height 198
+    [void](Add-UiLabel -Parent $createGroup -Text 'New branch name:' -X 16 -Y 28 -Width 104)
+    $script:Ui['txtNewBranchName'] = Add-UiTextBox -Parent $createGroup -X 124 -Y 25 -Width 210
+    [void](Add-UiLabel -Parent $createGroup -Text 'Base branch:' -X 352 -Y 28 -Width 76)
+    $script:Ui['cmbNewBranchBase'] = Add-UiComboBox -Parent $createGroup -X 432 -Y 25 -Width 290 -Editable
+    [void](Add-UiLabel -Parent $createGroup -Text 'Also merge these branches into the new branch (optional; local names, remote entries start with origin/):' -X 16 -Y 58 -Width 800)
+    $newMerge = New-Object System.Windows.Forms.CheckedListBox
+    $newMerge.Location = New-Object System.Drawing.Point(16, 80)
+    $newMerge.Size = New-Object System.Drawing.Size(430, 102)
+    $newMerge.CheckOnClick = $true
+    $newMerge.IntegralHeight = $false
+    [void]$createGroup.Controls.Add($newMerge)
+    $script:Ui['clbNewBranchMerge'] = $newMerge
+    $script:Ui['btnCreateLocalBranch'] = Add-UiButton -Parent $createGroup -Text 'Create local branch' -X 470 -Y 80 -Width 200 -Height 30
+    $createHint = Add-UiLabel -Parent $createGroup -Text 'Creates a local branch only (nothing is pushed). All ticked sources are merged (auto-merge only): a conflict or any other failure cancels the whole operation and no new branch is created. Remote entries are fetched on demand; local branches win over same-named remote branches.' -X 470 -Y 116 -Width 556 -Height 72
+    $createHint.ForeColor = [System.Drawing.Color]::DimGray
+
+    $mergeGroup = Add-UiGroupBox -Parent $Page -Text 'Merge into existing local branch (auto-merge only)' -X 12 -Y 480 -Width 1044 -Height 202
+    [void](Add-UiLabel -Parent $mergeGroup -Text 'Target local branch:' -X 16 -Y 28 -Width 130)
+    $script:Ui['cmbMergeTarget'] = Add-UiComboBox -Parent $mergeGroup -X 150 -Y 25 -Width 280
+    [void](Add-UiLabel -Parent $mergeGroup -Text 'Sources to merge into the target (local + remote; the target itself is excluded):' -X 16 -Y 58 -Width 700)
+    $sources = New-Object System.Windows.Forms.CheckedListBox
+    $sources.Location = New-Object System.Drawing.Point(16, 80)
+    $sources.Size = New-Object System.Drawing.Size(430, 108)
+    $sources.CheckOnClick = $true
+    $sources.IntegralHeight = $false
+    [void]$mergeGroup.Controls.Add($sources)
+    $script:Ui['clbMergeSources'] = $sources
+    $script:Ui['btnMergeBranches'] = Add-UiButton -Parent $mergeGroup -Text 'Merge into target' -X 470 -Y 80 -Width 200 -Height 30
+    $mergeHint = Add-UiLabel -Parent $mergeGroup -Text 'Auto-merge only: a conflict or any merge failure cancels the whole merge and leaves the target unchanged (no partial merge, no conflict markers). Fast-forward merges are allowed. Remote entries start with origin/; a target checked out in another worktree is refused.' -X 470 -Y 116 -Width 556 -Height 76
+    $mergeHint.ForeColor = [System.Drawing.Color]::DimGray
+
+    $script:Ui['lblBranchTabStatus'] = Add-UiLabel -Parent $Page -Text 'Branches not loaded yet — press "Refresh branches".' -X 12 -Y 688 -Width 1044 -Height 34
+    $script:Ui['lblBranchTabStatus'].ForeColor = [System.Drawing.Color]::DimGray
+}
+
 function Build-DependenciesTab {
     param($Page)
     $script:Ui['btnCheckPrereqs'] = Add-UiButton -Parent $Page -Text 'Check again' -X 12 -Y 10 -Width 130 -Height 28
@@ -2890,6 +3306,13 @@ function New-ManagerForm {
     [void]$tabs.TabPages.Add($buildPage)
     Build-BuildTab -Page $buildPage
 
+    $branchesPage = New-Object System.Windows.Forms.TabPage
+    $branchesPage.Text = 'Branches'
+    $branchesPage.UseVisualStyleBackColor = $true
+    $branchesPage.AutoScroll = $true
+    [void]$tabs.TabPages.Add($branchesPage)
+    Build-BranchesTab -Page $branchesPage
+
     $depsPage = New-Object System.Windows.Forms.TabPage
     $depsPage.Text = 'Dependencies'
     $depsPage.UseVisualStyleBackColor = $true
@@ -2956,6 +3379,12 @@ function New-ManagerForm {
     $script:Ui['txtRepoUrl'].Add_TextChanged({ Invoke-UiAction -Action { if ($script:ApplyingSettings) { return }; if ($script:Settings) { $script:Settings['SourceRepoUrl'] = ([string]$script:Ui['txtRepoUrl'].Text).Trim(); Save-SettingsQuietly; Update-SourceUiState } } })
     $script:Ui['chkLocalClone'].Add_CheckedChanged({ Invoke-UiAction -Action { if ($script:ApplyingSettings) { return }; Update-SourceUiState; Update-AllSpaceUi; if ($script:Settings) { if ($script:Ui['chkLocalClone'].Checked) { $script:Settings['SourceRepoMode'] = 'local' } else { $script:Settings['SourceRepoMode'] = 'managed' }; Save-SettingsQuietly } } })
     $script:Ui['chkUpdateBeforeBuild'].Add_CheckedChanged({ Invoke-UiAction -Action { if ($script:ApplyingSettings) { return }; if ($script:Settings) { $script:Settings['UpdateSourceBeforeBuild'] = [bool]$script:Ui['chkUpdateBeforeBuild'].Checked; Save-SettingsQuietly; Update-AllSpaceUi } } })
+    $script:Ui['btnBrowseBranchRepo'].Add_Click({ Invoke-UiAction -Context 'Choose branch repository' -Action { Browse-FolderInto -TextBox $script:Ui['txtBranchRepoPath'] -Description 'Choose the local branch repository folder (tool-managed bare repo; an empty/new folder is initialised on first use)' } })
+    $script:Ui['txtBranchRepoPath'].Add_TextChanged({ Invoke-UiAction -Action { if ($script:ApplyingSettings) { return }; if ($script:Settings) { $script:Settings['BranchRepoPath'] = ([string]$script:Ui['txtBranchRepoPath'].Text).Trim(); Save-SettingsQuietly } } })
+    $script:Ui['btnRefreshBranchCatalog'].Add_Click({ Invoke-UiAction -Context 'Refresh branches' -Action { Start-BranchRefresh } })
+    $script:Ui['cmbMergeTarget'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { Update-BranchSourceChecklists } } })
+    $script:Ui['btnCreateLocalBranch'].Add_Click({ Invoke-UiAction -Context 'Create local branch' -Action { Start-BranchCreateAction } })
+    $script:Ui['btnMergeBranches'].Add_Click({ Invoke-UiAction -Context 'Merge local branches' -Action { Start-BranchMergeAction } })
     $script:Ui['btnBuild'].Add_Click({ Invoke-UiAction -Context 'Build' -Action { Start-BuildUiRun } })
     $script:Ui['btnDryRun'].Add_Click({ Invoke-UiAction -Context 'Dry run' -Action { Start-BuildUiRun -CheckOnly } })
     $script:Ui['btnStop'].Add_Click({ Invoke-UiAction -Context 'Stop' -Action { Start-StopActiveRun } })
@@ -3026,7 +3455,7 @@ function New-ManagerForm {
                     if ($script:ActiveRunner.Tag -and $script:ActiveRunner.Tag.ContainsKey('Kind')) { $runningKind = [string]$script:ActiveRunner.Tag['Kind'] }
                 } catch { $runningKind = '' }
                 if ($runningKind -ne 'branches') {
-                    $answer = [System.Windows.Forms.MessageBox]::Show('A build or installation is still running. Stop it and exit?', 'Build running', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                    $answer = [System.Windows.Forms.MessageBox]::Show('A build, installation or branch operation is still running. Stop it and exit?', 'Operation running', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
                     if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $eventArgs.Cancel = $true; return }
                 }
                 try { Stop-ManagedProcess -Runner $script:ActiveRunner } catch { }
@@ -3169,7 +3598,7 @@ function Update-AboutText {
         'cross-platform suite (windows/tests/validate.ps1) was extended for the five-configuration matrix, the',
         'removed fake Fast-to-Release mapping and its unused engine flag, the autocrlf-safe managed clone, the',
         'tracked guest build engine package-mode/stale-unity helper checks and the updated README; it passed',
-        '376/376 checks on Linux PowerShell 7. The fixed self-test now defines 15 checks, including the new',
+        '376/376 checks on Linux PowerShell 7 (v0.0013 run). The fixed self-test now defines 17 checks, including the new',
         'configuration-matrix check.',
         'The real Windows-VM validation build runs separately through the Linux host pipeline; a WinForms run on a',
         'real Windows machine remains the end-to-end validation step for the manager GUI.',
@@ -3231,7 +3660,13 @@ function Invoke-ManagerSelfTest {
     $checks += [pscustomobject]@{ Name = 'VS profile labels'; Ok = ($profileLabelsOk -and ((Get-VsProfileKeyFromDisplay -Display 'Minimal build-only') -eq 'minimal')); Detail = '' }
     $checks += [pscustomobject]@{ Name = 'repository README link'; Ok = ((Get-RepositoryReadmeUrl) -match '<owner>/<game-repo>/blob/2022/README.md'); Detail = (Get-RepositoryReadmeUrl) }
     $form = New-ManagerForm
-    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 5); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
+    $branchNameOk = ((Test-BranchNameValid -Name 'feature/x') -and (-not (Test-BranchNameValid -Name '-bad')) -and (-not (Test-BranchNameValid -Name 'bad.lock')) -and (-not (Test-BranchNameValid -Name 'HEAD')))
+    $hierarchyOk = (((Get-BranchHierarchyConflict -Name 'foo' -LocalNames @('foo/bar')) -eq 'foo/bar') -and (-not (Get-BranchHierarchyConflict -Name 'feature/x' -LocalNames @('other'))))
+    $branchCatalogNames = @(Get-BranchCatalogNames -LocalNames @('Foo') -RemoteNames @('foo', '2022'))
+    $branchCatalogOk = (($branchCatalogNames -join ',') -eq '2022,Foo')
+    $checks += [pscustomobject]@{ Name = 'branch name rules'; Ok = $branchNameOk; Detail = '' }
+    $checks += [pscustomobject]@{ Name = 'branch hierarchy + catalog'; Ok = ($hierarchyOk -and $branchCatalogOk); Detail = ($branchCatalogNames -join ',') }
+    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 6 -and $script:Ui.ContainsKey('btnCreateLocalBranch') -and $script:Ui.ContainsKey('btnMergeBranches') -and $script:Ui.ContainsKey('txtBranchRepoPath')); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
     $configItems = @()
     if ($script:Ui['cmbConfig']) { $configItems = @($script:Ui['cmbConfig'].Items | ForEach-Object { [string]$_ }) }
     $checks += [pscustomobject]@{ Name = 'five build configurations'; Ok = (($configItems -join ',') -eq 'Fast,Debug,Release,Bench,Retail'); Detail = ($configItems -join ',') }

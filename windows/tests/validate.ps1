@@ -40,7 +40,7 @@ $script:Tests = 0
 $script:Failures = 0
 $script:FailureNames = @()
 
-foreach ($moduleName in @('Settings', 'Runner', 'Prereqs', 'GameDirs', 'Space')) {
+foreach ($moduleName in @('Settings', 'Runner', 'Prereqs', 'GameDirs', 'Space', 'Branches')) {
     $modulePath = [IO.Path]::Combine($script:WindowsRoot, 'lib', ($moduleName + '.ps1'))
     if (-not (Test-Path -LiteralPath $modulePath)) { throw "missing module: $modulePath" }
     . $modulePath
@@ -134,7 +134,7 @@ try {
     if (Test-Path -LiteralPath $guiPath) {
         $guiText = [IO.File]::ReadAllText($guiPath)
         Test-Check 'GUI uses WinForms' ($guiText -match 'System\.Windows\.Forms')
-        Test-Check 'GUI has Build/Dependencies/Storage/Games/Settings tabs' (($guiText -match "'Build'") -and ($guiText -match "'Dependencies'") -and ($guiText -match "'Storage'") -and ($guiText -match "'Games'") -and ($guiText -match "'Settings / About'"))
+        Test-Check 'GUI has Build/Branches/Dependencies/Storage/Games/Settings tabs' (($guiText -match "'Build'") -and ($guiText -match "'Branches'") -and ($guiText -match "'Dependencies'") -and ($guiText -match "'Storage'") -and ($guiText -match "'Games'") -and ($guiText -match "'Settings / About'"))
         Test-Check 'GUI calls the provisioner prerequisites mode' ($guiText -match 'PrerequisitesOnly')
         Test-Check 'GUI reads the preflight report' ($guiText -match 'PreflightReportPath')
         Test-Check 'GUI blocks Steam writes by default' ($guiText -match 'AllowSteamWrites' -and $guiText -match 'blocked by default')
@@ -155,7 +155,16 @@ try {
         Test-Check 'GUI exposes an editable game source repository URL' (($guiText -match 'txtRepoUrl') -and ($guiText -match 'Repository URL:'))
         Test-Check 'GUI shows the managed-vs-local distinction' (($guiText -match 'never auto-updated') -and ($guiText -match 'Managed clone'))
         Test-Check 'GUI auto-refreshes the branch list once at startup' (($guiText -match 'Start-AutoBranchRefresh') -and ($guiText -match 'auto-refreshing the branch list'))
-        Test-Check 'GUI self-test still checks the five-tab structure' ($guiText -match 'TabPages.Count -eq 5')
+        Test-Check 'GUI self-test checks the six-tab structure' (($guiText -match 'TabPages.Count -eq 6') -and ($guiText -match "Name = 'branch name rules'") -and ($guiText -match "Name = 'branch hierarchy \+ catalog'"))
+        # v0.0028: local branch create + auto-merge (Branches tab) and local branches buildable.
+        Test-Check 'GUI has a Branches tab builder with branch controls' (($guiText -match 'function Build-BranchesTab') -and ($guiText -match 'clbNewBranchMerge') -and ($guiText -match 'clbMergeSources') -and ($guiText -match 'btnCreateLocalBranch') -and ($guiText -match 'btnMergeBranches'))
+        Test-Check 'GUI exposes the branch repository path setting' (($guiText -match 'txtBranchRepoPath') -and ($guiText -match 'BranchRepoPath') -and ($guiText -match 'Branch repository \(bare\)'))
+        Test-Check 'GUI lists local + remote branches and refreshes the catalog' (($guiText -match 'Get-LocalBranches') -and ($guiText -match 'ConvertFrom-BranchLsRemoteText') -and ($guiText -match 'Start-BranchRefresh') -and ($guiText -match 'lstLocalBranches') -and ($guiText -match 'lstRemoteBranches'))
+        Test-Check 'GUI runs branch create/merge through BranchOps.ps1 with runner streaming' (($guiText -match 'BranchOps\.ps1') -and ($guiText -match "-Operation', 'create'") -and ($guiText -match "-Operation', 'merge'") -and ($guiText -match "Kind = 'branchop'") -and ($guiText -match 'Complete-BranchOpRun'))
+        Test-Check 'Branches tab says local only and auto-merge only' (($guiText -match 'LOCAL ONLY') -and ($guiText -match 'nothing is ever pushed') -and ($guiText -match 'Auto-merge only') -and ($guiText -match 'leaves the target unchanged'))
+        Test-Check 'GUI stages a local branch from the branch repository' (($guiText -match 'Get-LocalBranches') -and ($guiText -match 'effectiveRepoUrl') -and ($guiText -match 'branchRepoPath'))
+        Test-Check 'GUI keeps one-step create+merge atomic wording' (($guiText -match 'no new branch is created') -and ($guiText -match 'No local branch was created'))
+        Test-Check 'GUI merges origin/TARGET hiding in the source list and allows the terminal counterpart' ($guiText -match 'cmbMergeTarget')
         Test-Check 'GUI offers the Visual Studio profile combo with the exact names' (($guiText -match 'Minimal build-only') -and ($guiText -match 'Repository README parity') -and ($guiText -match 'cmbVsProfile'))
         Test-Check 'GUI profile text links the repository README and says it is an attempt' (($guiText -match '<owner>/<game-repo>/blob/2022/README\.md') -and ($guiText -match 'attempt') -and ($guiText -match 'upstream README may change'))
         Test-Check 'GUI has the explicit Apply-profile-to-existing-VS action' (($guiText -match 'Apply profile to existing Visual Studio') -and ($guiText -match 'ModifyExistingVs'))
@@ -203,6 +212,8 @@ try {
         Test-Check 'README documents the five real build configurations' (($readmeText -match 'Fast.*Debug.*Release.*Bench.*Retail') -and ($readmeText -match 'Bench'))
         Test-Check 'README documents the Fast/Bench native zip packager' (($readmeText -match 'native zip packager') -and ($readmeText -match 'Debug/Release/Retail'))
         Test-Check 'README documents the autocrlf-safe managed clone' (($readmeText -match 'core\.autocrlf=false') -and ($readmeText -match 'core\.longpaths'))
+        Test-Check 'README documents the Branches tab (local create + auto-merge)' (($readmeText -match 'Branches tab') -and ($readmeText -match 'BranchRepoPath') -and ($readmeText -match 'auto-merge only') -and ($readmeText -match 'nothing is pushed'))
+        Test-Check 'README documents building a local branch from the branch repository' (($readmeText -match 'local branch') -and ($readmeText -match 'BranchRepoPath') -and ($readmeText -match 'origin/'))
     }
 
     # ------------------------------------------------------------------
@@ -233,6 +244,7 @@ try {
     Test-Check 'default per-game maps exist' (($defaults['InstallTargets'] -is [System.Collections.IDictionary]) -and ($defaults['BaseCopySources'] -is [System.Collections.IDictionary]))
     Test-Check 'default SourceMode is the managed branch (2022)' (([string]$defaults['SourceMode'] -eq 'branch') -and ([string]$defaults['SourceBranch'] -eq '2022') -and ([string]$defaults['SourceRepoMode'] -eq 'managed'))
     Test-Check 'default LocalClonePath is empty' ([string]$defaults['LocalClonePath'] -eq '')
+    Test-Check 'default BranchRepoPath is <drive>\m2tw-branches' ([string]$defaults['BranchRepoPath'] -match '^[A-Z]:\\m2tw-branches$') ([string]$defaults['BranchRepoPath'])
     Test-Check 'default UpdateSourceBeforeBuild is on' ([bool]$defaults['UpdateSourceBeforeBuild'] -eq $true)
     Test-Check 'default VsProfile is unset (ask)' ([string]$defaults['VsProfile'] -eq '')
     Test-Check 'default VsProfilePrompt is ask' ([string]$defaults['VsProfilePrompt'] -eq 'ask')
@@ -273,6 +285,8 @@ try {
     Test-Check 'normalise trims branch list' ((@($normalized['BranchList']) -join ',') -eq '2022,dev')
     Test-Check 'normalise repairs game map' (($normalized['InstallTargets'] -is [System.Collections.IDictionary]) -and ([string]$normalized['InstallTargets']['rex'] -eq ''))
     Test-Check 'normalise trims extra game roots' ((@($normalized['ExtraGameRoots']) -join ',') -eq 'C:\Games')
+    $normalizedBranchRepo = Normalize-ManagerSettings -Settings ([ordered]@{ BranchRepoPath = '  D:\branches  ' })
+    Test-Check 'normalise trims BranchRepoPath' ([string]$normalizedBranchRepo['BranchRepoPath'] -eq 'D:\branches')
     $tooMany = Normalize-ManagerSettings -Settings ([ordered]@{ KeepOutputDirs = 999 })
     Test-Check 'normalise clamps KeepOutputDirs high' ([int]$tooMany['KeepOutputDirs'] -eq 100)
 
@@ -360,6 +374,7 @@ try {
     Test-Check 'stage script fetches the branch with force/prune refspec' (($stageText -match 'git fetch') -and ($stageText -match '--force') -and ($stageText -match 'refs/heads'))
     Test-Check 'stage script force-checks out the fetched branch' ($stageText -match 'checkout -f -B')
     Test-Check 'stage script cleans untracked files' ($stageText -match 'clean -fdq')
+    Test-Check 'stage script syncs the origin URL to the effective source (local branches)' (($stageText -match 'remote get-url origin') -and ($stageText -match 'remote set-url origin \$RepoUrl') -and ($stageText -match 'remote add origin \$RepoUrl'))
     Test-Check 'stage script prints the old HEAD before updating' ($stageText -match 'source HEAD before update')
     Test-Check 'stage script prints old -> new on update' ($stageText -match 'source updated')
     Test-Check 'stage script prints the already-at case' ($stageText -match 'source already at')
@@ -385,6 +400,22 @@ try {
     Test-Check 'HEAD parser reads the already-at line' ((Get-StagedCommitFromText -Text ('source already at ' + $oldSha)) -eq $oldSha)
     Test-Check 'HEAD parser ignores text without a 40-hex hash' ((Get-StagedCommitFromText -Text 'source updated 1111 -> 2222') -eq '')
     Test-Check 'HEAD parser handles empty input' ((Get-StagedCommitFromText -Text '') -eq '')
+
+    # ------------------------------------------------------------------
+    Test-Section 'Local branch helpers (Branches.ps1, pure)'
+    Test-Check 'branch names: valid slash/dot names accepted' ((Test-BranchNameValid -Name 'feature/x') -and (Test-BranchNameValid -Name '2022') -and (Test-BranchNameValid -Name 'v1.2_fix') -and (Test-BranchNameValid -Name 'local/test-integration'))
+    Test-Check 'branch names: git-invalid names refused' ((-not (Test-BranchNameValid -Name '-bad')) -and (-not (Test-BranchNameValid -Name '.bad')) -and (-not (Test-BranchNameValid -Name 'bad/')) -and (-not (Test-BranchNameValid -Name 'bad.lock')) -and (-not (Test-BranchNameValid -Name 'bad..name')) -and (-not (Test-BranchNameValid -Name 'bad name')) -and (-not (Test-BranchNameValid -Name 'HEAD')) -and (-not (Test-BranchNameValid -Name '')))
+    Test-Check 'branch names: too long / @{ / // refused' ((-not (Test-BranchNameValid -Name ('a' * 101))) -and (-not (Test-BranchNameValid -Name 'a@{b')) -and (-not (Test-BranchNameValid -Name 'a//b')))
+    Test-Check 'branch hierarchy conflicts detected (case-insensitive)' (((Get-BranchHierarchyConflict -Name 'foo' -LocalNames @('foo/bar')) -eq 'foo/bar') -and ((Get-BranchHierarchyConflict -Name 'foo/bar/baz' -LocalNames @('foo/bar')) -eq 'foo/bar') -and ((Get-BranchHierarchyConflict -Name 'FOO' -LocalNames @('foo/bar')) -eq 'foo/bar') -and ((Get-BranchHierarchyConflict -Name 'feature/x' -LocalNames @('other', 'feature/y')) -eq ''))
+    $lsRemoteText = "1111111111111111111111111111111111111111`trefs/heads/2022`n2222222222222222222222222222222222222222`trefs/heads/feature/x`n3333333333333333333333333333333333333333`trefs/tags/v1`n"
+    $remoteParsed = @(ConvertFrom-BranchLsRemoteText -Text $lsRemoteText)
+    Test-Check 'ls-remote parser: names/commit/short, sorted, heads only' ((@($remoteParsed).Count -eq 2) -and ($remoteParsed[0].Name -eq '2022') -and ($remoteParsed[0].Short -eq '11111111') -and ($remoteParsed[1].Name -eq 'feature/x') -and ($remoteParsed[1].Commit -eq '2222222222222222222222222222222222222222'))
+    $forEachText = "2022`t1111111111111111111111111111111111111111`tInitial import`nfeature/x`t2222222222222222222222222222222222222222`tFeature X`n"
+    $localParsed = @(ConvertFrom-BranchForEachRefText -Text $forEachText)
+    Test-Check 'for-each-ref parser: name/commit/short/subject sorted' ((@($localParsed).Count -eq 2) -and ($localParsed[0].Name -eq '2022') -and ($localParsed[0].Subject -eq 'Initial import') -and ($localParsed[1].Short -eq '22222222'))
+    $catalogNames = @(Get-BranchCatalogNames -LocalNames @('Foo', 'local-only') -RemoteNames @('foo', '2022', 'remote-only'))
+    Test-Check 'branch catalog: local wins, case-insensitive dedupe, sorted' (($catalogNames -join ',') -eq '2022,Foo,local-only,remote-only') ($catalogNames -join ',')
+    Test-Check 'branch catalog tolerates empty lists' (@(Get-BranchCatalogNames -LocalNames @() -RemoteNames @()).Count -eq 0)
 
     # ------------------------------------------------------------------
     Test-Section 'Steam libraryfolders.vdf / appmanifest parsing'

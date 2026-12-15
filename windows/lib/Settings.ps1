@@ -92,6 +92,9 @@ function Get-DefaultSettings {
         # relative to this windows\ directory.
         EngineScriptPath   = ''
         RepoPath           = ('{0}\m2tw' -f $drive)
+        # v0.0028: tool-managed BARE git repository holding LOCAL branches
+        # (created/merged in the Branches tab).  Local only: never pushed.
+        BranchRepoPath     = ('{0}\m2tw-branches' -f $drive)
         PipelineRoot       = ('{0}\m2tw-ci' -f $drive)
         ToolsDir           = ('{0}\tools' -f $drive)
         DownloadCache      = ('{0}\m2tw-ci\cache' -f $programData)
@@ -211,7 +214,7 @@ function Normalize-ManagerSettings {
     $merged = Merge-SettingsTree -Defaults $defaults -Overrides $Settings
 
     foreach ($key in @(
-            'EngineScriptPath', 'RepoPath', 'PipelineRoot', 'ToolsDir', 'DownloadCache',
+            'EngineScriptPath', 'RepoPath', 'BranchRepoPath', 'PipelineRoot', 'ToolsDir', 'DownloadCache',
             'ManagedInstallRoot', 'SourceZip', 'SourceDir', 'SourceRepoUrl', 'SourceBranch',
             'LocalClonePath', 'SourceRepoMode', 'VsChannel', 'VsProfile', 'VsProfilePrompt',
             'Config', 'Target', 'SourceMode')) {
@@ -526,6 +529,19 @@ try {
         $oldHead = Get-RepoHead
         if ($oldHead) { Write-Host ('source HEAD before update: ' + $oldHead) }
         else { Write-Host 'source HEAD before update: unknown (the clone has no HEAD yet)' }
+        # v0.0028: a local branch is staged from the local branch repository
+        # (BranchRepoPath), a remote branch from the source repository URL.
+        # Keep the managed clone's origin pointing at the effective source.
+        $currentUrl = ((& $GitExe -C $RepoPath remote get-url origin 2>$null | Out-String).Trim())
+        $urlExit = $LASTEXITCODE
+        if ($urlExit -ne 0 -or -not $currentUrl) {
+            & $GitExe -C $RepoPath remote add origin $RepoUrl
+            if ($LASTEXITCODE -ne 0) { Fail ('git remote add origin failed (exit ' + $LASTEXITCODE + ')') }
+        } elseif ($currentUrl -ne $RepoUrl) {
+            Write-Host ('updating origin URL to ' + $RepoUrl)
+            & $GitExe -C $RepoPath remote set-url origin $RepoUrl
+            if ($LASTEXITCODE -ne 0) { Fail ('git remote set-url origin failed (exit ' + $LASTEXITCODE + ')') }
+        }
         Write-Host ('fetching origin/' + $Branch + ' ...')
         & $GitExe -C $RepoPath fetch --force --no-tags --prune origin ('+refs/heads/{0}:refs/remotes/origin/{0}' -f $Branch)
         if ($LASTEXITCODE -ne 0) { Fail ('git fetch failed (exit ' + $LASTEXITCODE + '); if this is an authentication error sign in to GitHub (Git Credential Manager or ''gh auth login'') and retry') }

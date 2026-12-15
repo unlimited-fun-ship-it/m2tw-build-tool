@@ -860,7 +860,8 @@ class MainWindow(QMainWindow):
                 problems.append('Branches tab should immediately follow Build')
             required_branch_widgets = (
                 'branch_repo_edit', 'refresh_button', 'local_table',
-                'remote_list', 'name_edit', 'base_combo', 'create_button',
+                'remote_list', 'name_edit', 'base_combo',
+                'create_source_list', 'create_button',
                 'target_combo', 'source_list', 'merge_button', 'log',
                 'status_label', 'source_repo_label', 'branch_repo_label',
                 'note_label')
@@ -1634,6 +1635,7 @@ class BranchesTab(QWidget):
         self._syncing = False
         self._pending_create = ''
         self._pending_create_base = ''
+        self._pending_create_sources: list[str] = []
         self._pending_merge: dict | None = None
         self._pending_refresh_note = ''
         self._status_summary = ''
@@ -1740,13 +1742,29 @@ class BranchesTab(QWidget):
         create_form.addRow('Base branch', self.base_combo)
         create_layout.addLayout(create_form)
         create_layout.addWidget(_muted(
+            'Also merge these branches into the new branch (optional; local '
+            '+ remote, same entries as the merge form — leave all unticked to '
+            'only create the branch):'))
+        self.create_source_list = QListWidget()
+        self.create_source_list.setMinimumHeight(95)
+        self.create_source_list.setToolTip(
+            'Optional merge sources for the new branch (launcher '
+            '--create-branch NAME --from BASE --merge SOURCE ...). Local '
+            'entries are sent as NAME; remote entries as origin/NAME. Leave '
+            'all unticked to only create the branch. Auto-merge only: a '
+            'conflict removes the new branch again and nothing is changed.')
+        create_layout.addWidget(self.create_source_list, 1)
+        create_layout.addWidget(_muted(
             'Creates a local branch only — nothing is pushed. The base '
             'defaults to 2022, or the first checked branch on the Build tab '
-            'when 2022 is not available.'))
+            'when 2022 is not available. Ticked branches are merged into the '
+            'new branch in the same step (auto-merge only: a conflict or merge '
+            'failure removes the new branch again and nothing is changed).'))
         create_row = QHBoxLayout()
         self.create_button = _button(
             'Create local branch', self.create_branch,
-            'launcher/m2tw-latest-build --create-branch NAME --from BASE')
+            'launcher/m2tw-latest-build --create-branch NAME --from BASE '
+            '[--merge SOURCE ...]')
         create_row.addWidget(self.create_button)
         create_row.addStretch(1)
         create_layout.addLayout(create_row)
@@ -1922,6 +1940,7 @@ class BranchesTab(QWidget):
             _fill_table(self.local_table, [])
             self.remote_list.clear()
             self.base_combo.clear()
+            self.create_source_list.clear()
             self.target_combo.clear()
             self.source_list.clear()
         finally:
@@ -2006,6 +2025,63 @@ class BranchesTab(QWidget):
             if index >= 0:
                 self.base_combo.setCurrentIndex(index)
 
+    def _rebuild_create_sources(self) -> None:
+        """Rebuild the optional create+merge source checklist (v0.0028).
+
+        Offers every local + remote entry (the same ``name`` /
+        ``origin/name`` style as the merge form); nothing is hidden for the
+        create form.  Checked entries are preserved across refreshes by ref.
+        """
+        keep = set(self._selected_create_sources())
+        entries: list[tuple[str, str, bool]] = []
+        for entry in self._local:
+            name = entry['name']
+            entries.append((name, '%s  (local)' % name, name in keep))
+        for entry in self._remote:
+            name = entry['name']
+            ref = 'origin/%s' % name
+            entries.append((ref, '%s  (remote)' % ref, ref in keep))
+        self._syncing = True
+        try:
+            self.create_source_list.clear()
+            for ref, label, checked in entries:
+                item = QListWidgetItem(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                item.setData(Qt.UserRole, ref)
+                self.create_source_list.addItem(item)
+        finally:
+            self._syncing = False
+
+    def _selected_create_sources(self) -> list[str]:
+        sources: list[str] = []
+        for row in range(self.create_source_list.count()):
+            item = self.create_source_list.item(row)
+            if item.checkState() != Qt.Checked:
+                continue
+            ref = item.data(Qt.UserRole) or item.text()
+            if ref and ref not in sources:
+                sources.append(ref)
+        return sources
+
+    def create_source_refs(self) -> list[str]:
+        """Create+merge source references currently offered (tests/diagnostics)."""
+        refs: list[str] = []
+        for row in range(self.create_source_list.count()):
+            item = self.create_source_list.item(row)
+            refs.append(item.data(Qt.UserRole) or item.text())
+        return refs
+
+    def _clear_create_sources(self) -> None:
+        self._syncing = True
+        try:
+            for row in range(self.create_source_list.count()):
+                item = self.create_source_list.item(row)
+                if item.checkState() != Qt.Unchecked:
+                    item.setCheckState(Qt.Unchecked)
+        finally:
+            self._syncing = False
+
     def _rebuild_merge_forms(self) -> None:
         previous_target = self.target_combo.currentData() if self.target_combo.count() else None
         previous_sources = set(self._selected_sources())
@@ -2025,8 +2101,10 @@ class BranchesTab(QWidget):
         self._update_action_buttons()
 
     def _rebuild_sources(self, keep_checked=None) -> None:
-        target = str(self.target_combo.currentData() or '')             if self.target_combo.count() else ''
-        keep = set(keep_checked) if keep_checked is not None             else set(self._selected_sources())
+        target = (str(self.target_combo.currentData() or '')
+                  if self.target_combo.count() else '')
+        keep = (set(keep_checked) if keep_checked is not None
+                else set(self._selected_sources()))
         entries: list[tuple[str, str, bool]] = []
         # No local target (no local branches yet): nothing can be merged, so
         # the source list stays empty and the Merge button is disabled.
@@ -2152,6 +2230,7 @@ class BranchesTab(QWidget):
             self._fill_local_table()
             self._fill_remote_list()
             self._rebuild_base_combo()
+            self._rebuild_create_sources()
             self._rebuild_merge_forms()
         finally:
             self._syncing = False
@@ -2200,6 +2279,16 @@ class BranchesTab(QWidget):
             self._report_error('Enter a name for the new local branch '
                                '(create cancelled).')
             return
+        sources = self._selected_create_sources()
+        # Pre-validate the one plain self-merge the launcher would refuse
+        # anyway (a plain source equal to the new branch name); origin/NAME is
+        # a different ref and is not a self-merge.  Nothing is started.
+        if name in sources:
+            self._report_error(
+                "The new branch name '%s' cannot also be a merge source — "
+                'untick %s or choose another name (nothing was created).'
+                % (name, name))
+            return
         base = self._current_base()
         if not base:
             self._report_error('No base branch is available — press '
@@ -2213,16 +2302,25 @@ class BranchesTab(QWidget):
         if not self.win.save_settings(quiet=True):
             return
         args = list(argv) + ['--create-branch', name, '--from', base]
+        for source in sources:
+            args.extend(['--merge', source])
         env = self.win.launch_env()
         self.log_line('')
         self.log_line('=' * 78)
         self.log_line('[gui] create local branch: %s'
                       % runner.describe_argv(args))
+        if sources:
+            self.log_line('[gui] merge sources: %s (auto-merge only; a conflict '
+                          'removes the new branch again and nothing is changed)'
+                          % ', '.join(sources))
         self.log_line('=' * 78)
         self._pending_create = name
         self._pending_create_base = base
+        self._pending_create_sources = list(sources)
+        merge_note = (' and merging %d source(s)' % len(sources)) if sources else ''
         self._set_busy(True, 'create',
-                       'Creating local branch %s from %s ...' % (name, base))
+                       'Creating local branch %s from %s%s ...'
+                       % (name, base, merge_note))
         self._runner = self.win.start_stream(
             args, env, self.append_log, self._on_create_finished,
             self._on_stream_failed)
@@ -2231,32 +2329,51 @@ class BranchesTab(QWidget):
         self._runner = None
         name = self._pending_create
         base = self._pending_create_base
+        sources = list(self._pending_create_sources)
         self._pending_create = ''
         self._pending_create_base = ''
+        self._pending_create_sources = []
         self._set_busy(False)
         self.log_line('')
         if exit_code == 0:
-            self.log_line('[gui] local branch %s created; adding it to the Build '
-                          'tab branch list and refreshing.' % name)
+            if sources:
+                self.log_line('[gui] local branch %s created with %d merge '
+                              'source(s); adding it to the Build tab branch '
+                              'list and refreshing.' % (name, len(sources)))
+            else:
+                self.log_line('[gui] local branch %s created; adding it to the '
+                              'Build tab branch list and refreshing.' % name)
             added = self.win.build_tab.add_branch_selection(name, checked=True)
             self.name_edit.clear()
-            self._pending_refresh_note = (
-                'Created local branch %s from %s%s.'
-                % (name, base,
-                   '' if added else ' (it was already in the Build branch list)'))
+            self._clear_create_sources()
+            note = 'Created local branch %s from %s' % (name, base)
+            if sources:
+                note += ' (merge sources: %s)' % ', '.join(sources)
+            if not added:
+                note += ' (it was already in the Build branch list)'
+            self._pending_refresh_note = note + '.'
             self.refresh_branches()
             return
-        self.log_line('[gui] create failed with exit code %d — no branch was '
-                      'created.' % exit_code)
-        self._set_status('Create failed (exit %d) — no local branch was created; '
-                         'the local branch repository is unchanged. See the log.'
-                         % exit_code, error=True)
+        if sources:
+            self.log_line('[gui] create+merge failed with exit code %d — no new '
+                          'local branch was kept; nothing was changed.'
+                          % exit_code)
+            message = ('Create failed (exit %d) — no local branch was created '
+                       '(a failed create+merge removes the new branch again); '
+                       'nothing was changed. See the log.' % exit_code)
+        else:
+            self.log_line('[gui] create failed with exit code %d — no branch '
+                          'was created.' % exit_code)
+            message = ('Create failed (exit %d) — no local branch was created; '
+                       'nothing was changed. See the log.' % exit_code)
+        self._set_status(message, error=True)
 
     # -- auto-merge -------------------------------------------------------
     def merge_branches(self) -> None:
         if self._busy:
             return
-        target = str(self.target_combo.currentData() or '')             if self.target_combo.count() else ''
+        target = (str(self.target_combo.currentData() or '')
+                  if self.target_combo.count() else '')
         if not target:
             self._report_error('No local branch to merge into — create a local '
                                'branch first.')

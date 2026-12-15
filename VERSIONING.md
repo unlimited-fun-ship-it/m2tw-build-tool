@@ -654,6 +654,79 @@ drift without changing anything.
   - **Verification:** new self-contained offline branch suite (`launcher/tests/branch-tests.sh`;
     temp dirs and local git repos only, no network/VM/real build) **683 pass** (0 fail);
     existing launcher suite **406 pass** (0 fail); GUI smoke **40 pass** (was 35; 8 tabs).
+- `v0.0028` (2026-12-15): merge remote branches into a NEW branch in one step + Windows
+  Build Manager branch create/merge.
+  - User request answered: "allow users to merge remote branches into new branches through
+    the tool" and "add this merge feature to the Windows build manager (at least for local
+    branches, and also for remote branches if feasible)". v0.0027 could only create a
+    branch and then merge into it as a separate step, and the Windows manager had no
+    branch create/merge.
+  - **Linux CLI — one-step create + merge** (`launcher/m2tw-latest-build`):
+    `--create-branch NAME [--from BASE] [--merge SOURCE ...]` (repeatable `--merge`;
+    sources local or `origin/NAME`, remote fetched on demand; every base and source is
+    resolved BEFORE the branch is created). Creates with `git branch --no-track`, then
+    auto-merges each source into the new branch using the `--merge-into` rules
+    (fast-forward allowed, "already up to date" is success, merge message
+    `Merge branch '<source>' into <name>`). It is **atomic**: a missing/unresolvable base
+    or source exits `4` and leaves no new branch (`New local branch '<name>' was not
+    created.`); any merge failure deletes the new branch again, removes the worktree and
+    exits `4` (`auto-merge failed for source '<s>' into new branch '<name>' (conflict or
+    merge error); the new branch was removed and NOTHING was changed` + hint `New local
+    branch '<name>' was removed again; nothing was changed.`). A plain self-source is
+    refused (exit `2`); a new name colliding with an existing remote branch is still
+    refused (exit `2`), so `--create-branch foo --merge origin/foo` is refused while
+    remote `foo` exists. No `--merge` = unchanged v0.0027 output. `--merge` remains valid
+    with `--merge-into`; with neither create nor merge-into it is a usage error.
+    `--help` and the env template document the one-step form.
+  - **Linux GUI** (version `1.5`): the **Branches** tab **Create local branch** form has an
+    optional merge-source checklist (local + remote entries); Create runs
+    `--create-branch NAME --from BASE --merge SRC ...`. A failure reports that no local
+    branch was created (the operation is atomic); success adds the branch to the Build tab
+    as before. `gui/README.md` documents it.
+  - **Windows Build Manager** (version `1.1.0`): new **Branches** tab — tab order is now
+    Build, Branches, Dependencies, Storage, Games, Settings / About (6 tabs); new setting
+    `BranchRepoPath` (default `F:\m2tw-branches`), a tool-managed **bare** branch
+    repository (`core.autocrlf=false`, `core.longpaths=true`, `origin` = `SourceRepoUrl`);
+    an existing empty folder is initialised in place, a non-empty non-bare path is
+    refused. Local branches are `refs/heads/<name>`; remote branches are fetched on
+    demand; nothing is pushed. The tab lists local and remote branches (refreshed through
+    the Build tab's *Refresh list* / the tab's *Refresh branches*; a remote failure is
+    tolerated while local branches exist), creates a local branch from a local or
+    `origin/NAME` base with an optional auto-merge source checklist (one step, `git branch
+    --no-track`; name/hierarchy checks case-insensitive on Windows), and merges
+    local/remote sources into an existing local branch (auto-merge only; fast-forward
+    allowed; conflict restores the target; a target checked out in another worktree is
+    refused exit `2`; `origin/TARGET` allowed, plain self-source refused; lock file
+    `${BranchRepoPath}.lock` -> exit `75` when busy, or exit `4` with `cannot open the
+    local branch repository lock: <path>` on a permission/path problem). A failed one-step
+    create removes the new branch and leaves no conflict markers or temporary
+    `.m2tw-merge-<guid>` worktree. The
+    Build tab branch list includes local branches (local wins over a same-named remote);
+    selecting a local branch stages the managed clone from the branch repository (its
+    `origin` is synced to it) and builds the committed tip; remote branches remain the
+    default source from `SourceRepoUrl`.
+  - **Windows library/terminal**: new `windows/lib/Branches.ps1` (name validation,
+    hierarchy conflicts, ls-remote/for-each-ref parsing, inventory, repo init, source
+    resolution, `New-LocalBranchWithMerge`, `Merge-BranchesIntoLocal`, worktree-safe lock)
+    and `windows/lib/BranchOps.ps1` command-line wrapper (`-Operation list|create|merge`,
+    `-Json`, exit codes 0/2/4/75; list JSON uses the same fields as the Linux
+    `--branch-list --json`; create/merge output mirrors the manager log). Both are
+    PowerShell 5.1/7 compatible and usable directly from a terminal.
+  - **Tests**: new offline `windows/tests/branch-tests.ps1` (pwsh 5.1/7, temp dirs, local
+    git repos only) **736 pass** (0 fail); `windows/tests/validate.ps1` extended
+    (Branches tab, `BranchRepoPath`, branch API, 6-tab layout, README checks)
+    **398/398 checks**; the manager self-test now defines **17 checks**; Linux suites:
+    launcher run-tests **406 pass** (0 fail), branch-tests **961 pass** (0 fail), GUI
+    smoke **41 pass** (was 40; GUI 1.5). The Windows branch helpers and BranchOps wrapper were
+    exercised cross-platform on PowerShell 7 on Linux; the WinForms Branches tab is
+    validated statically/self-test definition, so a real-Windows manager run remains the
+    end-to-end validation step.
+  - **Files**: `launcher/m2tw-latest-build`, `launcher/m2tw-latest-build.env`, `gui/**`
+    (create-form merge sources, smoke tests, `gui/README.md`), `windows/lib/Branches.ps1`,
+    `windows/lib/BranchOps.ps1`, `windows/M2TW-Build-Manager.ps1`,
+    `windows/lib/Settings.ps1`, `windows/tests/validate.ps1`, new
+    `windows/tests/branch-tests.ps1`, `windows/README.md`, `VERSION` (`v0.0028`), and the
+    root docs `README.md`, `START-HERE.md`, `TLDR.md`, `VERSIONING.md`.
 - v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
   REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
   by the real Release/all build listed above (run `20261111T234813Z-245544`).

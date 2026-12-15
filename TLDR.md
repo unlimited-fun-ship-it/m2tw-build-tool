@@ -30,13 +30,16 @@ Then open **M2TW Build Manager** from the menu/Desktop (or run
 (see "Both cases" below) — the launcher fetches the source from the private repository.
 Read next: `gui/README.md`, `launcher/VM-SETUP.md`, then `pipeline/RUNBOOK.md`.
 
-**Local branches (Linux, new in v0.0027):** branch creation/merging was not in the tool
-before. The Build Manager's **Branches** tab creates a local branch and auto-merges
-branches into an existing local branch (`--create-branch NAME [--from BASE]`,
+**Local branches (Linux, v0.0027; one-step create+merge in v0.0028):** branch
+creation/merging was not in the tool before. The Build Manager's **Branches** tab creates
+a local branch from a local/remote base — optionally auto-merging selected branches into
+the new branch in one step — and auto-merges branches into an existing local branch
+(`--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
 `--merge-into TARGET --merge SOURCE ...`, `--branch-list [--json]` on the command line).
-Everything stays local — nothing is pushed — and a conflicting merge is cancelled with
-the target left unchanged. Local branches can be built like any other branch
-(`--branch NAME`). Details in `README.md` §"Local branches: create and auto-merge".
+Everything stays local — nothing is pushed — and a conflict cancels the operation: the
+target is left unchanged, and a failed create+merge creates no branch. Local branches can
+be built like any other branch (`--branch NAME`). Details in `README.md` §"Local
+branches: create and auto-merge".
 
 ## Windows-only package (no VM, no Linux)
 
@@ -52,6 +55,12 @@ the target left unchanged. Local branches can be built like any other branch
    `2022`** and the manager fetches the newest commit of it before every build; a zip file, an
    extracted folder, or your own local clone (which the tool never updates) are also available.
    **Storage** tab = retention; **Games** tab = install a finished build.
+5. **Branches** tab (v0.0028) → create a local branch from a local/remote base (optionally
+   auto-merging local/remote branches into it in one step) or merge branches into an
+   existing local branch. Local only — nothing is pushed; a conflict cancels the whole
+   operation (no new branch / target unchanged). Local branches are listed on the Build
+   tab and built from the tool-managed branch repository (`BranchRepoPath`, default
+   `F:\m2tw-branches`); remote branches remain the default source.
    Read next: `windows\README.md`, then `pipeline\PROVISION-BUILD.md`.
 
 ## Both cases

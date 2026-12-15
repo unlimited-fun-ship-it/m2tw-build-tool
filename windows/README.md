@@ -28,6 +28,16 @@ upstream `build.py` packaging. The managed clone is created with
 `core.autocrlf=false` and the setting is persisted in the clone
 (`core.longpaths=true` is set as before).
 
+As of **v0.0028** the manager (version **1.1.0**) can create and merge **local
+branches** and build them: a new **Branches** tab manages a tool-managed **bare**
+branch repository at **BranchRepoPath** (default `F:\m2tw-branches`, local only —
+nothing is pushed), creates a local branch from a local or remote base with optional
+auto-merge sources in one step, and auto-merges local/remote branches into an existing
+local branch (auto-merge only, atomic; a conflict leaves the target unchanged or
+removes a newly created branch). Local branches are listed on the Build tab and built
+from the branch repository; remote branches remain the default source. See
+[Branches tab (local create + auto-merge)](#branches-tab-local-create--auto-merge).
+
 ## Files
 
 Ship/keep this folder layout together — the manager finds the build engine
@@ -42,11 +52,14 @@ windows/
     Prereqs.ps1               prerequisite detection + size estimates + install args
     GameDirs.ps1              Steam/game detection, install-target safety, 7z install
     GameLoadTests.ps1         opt-in headless REX/M2EX game-load smoke-test runner
+    Branches.ps1              local branch repository helpers (v0.0028: create, merge, list, lock)
+    BranchOps.ps1             terminal command-line wrapper for Branches.ps1 (list/create/merge)
     Settings.ps1              settings.json, source/build-argument helpers, retention helpers
     Runner.ps1                child-process streaming/stopping/quoting
     Space.ps1                 pure predicted build-space planner (estimated need vs free space)
   tests/
     validate.ps1              cross-platform validation checks (optional)
+    branch-tests.ps1          cross-platform local-branch test suite (offline, temp git repos)
     game-load-tests.ps1       cross-platform game-load test suite (fake fixtures, no game launch)
 pipeline/guest/
   provision-and-build.ps1     Windows build engine (drives build.ps1)
@@ -77,6 +90,11 @@ If you keep the files somewhere else, point the manager at the engine script in
   `gh auth login` if the fetch/clone fails. **GitHub Desktop is optional**: it
   can help with sign-in/cloning interactively but is never required and is never
   installed automatically during a build.
+- For the optional **local branches** workflow (v0.0028): Git and a path for the
+  tool-managed bare branch repository (`BranchRepoPath`, default `F:\m2tw-branches`).
+  The manager initialises it on first use (an existing empty folder is fine); it needs
+  only a little disk space. Local branches are local only — nothing is pushed — and
+  remote branches remain the default build source.
 - Disk space (approximate):
 
 | What | Download | Installed |
@@ -127,6 +145,14 @@ As of v0.0012 the Build tab defaults to **Git branch (managed clone)** on branch
   manager builds that clone **as-is** and **never fetches, checks out, resets,
   cleans or otherwise modifies it** — you manage git updates yourself. Use this
   when you have your own checkout/branch workflow.
+- **Local branches (v0.0028):** the Build tab's branch list also includes local
+  branches from the tool-managed branch repository (`BranchRepoPath`, default
+  `F:\m2tw-branches`). When the selected branch exists there, the managed clone is
+  staged from the branch repository instead of `SourceRepoUrl`: its `origin` is pointed
+  at the branch repository (or updated when you switch back), the branch is
+  fetched/checked out/cleaned and the **committed** local tip is built. Remote branches
+  still come from `SourceRepoUrl` and remain the default. Creating/merging local
+  branches is described under [Branches tab](#branches-tab-local-create--auto-merge).
 - **Zip / folder:** unchanged; the engine imports the archive/folder as before.
 
 A **dry run** (readiness check) never fetches anything: with no managed clone yet
@@ -197,10 +223,15 @@ differ. The preview never blocks a build on its own and never writes anything.
    each real Build fetches the newest 2022 commit first. Choose your own
    **Local clone** (never auto-updated), a zip or a folder if you prefer; pick
    the build configuration and the target → **Build**. The log streams live.
-5. **Games** tab (optional) → **Detect game folders** → choose an install target
+5. **Branches** tab (optional, v0.0028) → create a local branch from a local or remote
+   base (optionally auto-merging local/remote branches into it in one step) or merge
+   branches into an existing local branch; see
+   [Branches tab](#branches-tab-local-create--auto-merge). Local branches then appear in
+   the Build tab's branch list and can be built normally.
+6. **Games** tab (optional) → **Detect game folders** → choose an install target
    → **Install latest now...**, or tick *Install the latest package into these
    targets after each successful build*.
-6. Optional: `M2TW-Build-Manager.cmd -TestAll` runs the opt-in headless
+7. Optional: `M2TW-Build-Manager.cmd -TestAll` runs the opt-in headless
    game-load smoke tests in the console and exits without opening the GUI (see
    [Headless game load tests](#headless-game-load-tests-opt-in) below).
 
@@ -210,7 +241,8 @@ A validation/self-check of the GUI itself:
 powershell -STA -NoProfile -ExecutionPolicy Bypass -File .\windows\M2TW-Build-Manager.ps1 -SelfTest
 ```
 
-It builds the window without showing it and exits 0 (`SELFTEST_OK`). It needs
+It builds the window without showing it and exits 0 (`SELFTEST_OK`); it currently
+defines **17 checks** (including the 6-tab layout and the branch helpers). It needs
 Windows and an STA PowerShell host, so it cannot run on Linux.
 
 ### Build tab
@@ -226,7 +258,9 @@ Windows and an STA PowerShell host, so it cannot run on Linux.
   folder sources still work unchanged. Git credential prompts are disabled in
   this manager process; if the fetch/clone fails with an authentication error,
   sign in with Git Credential Manager / `gh auth login` in a normal terminal
-  once, use your own local clone, or use the zip/folder source.
+  once, use your own local clone, or use the zip/folder source. The branch combo
+  includes **local branches** from the branch repository (v0.0028); selecting one stages
+  the managed clone from the branch repository instead of *Repository URL*.
 - **Update the managed clone to the latest 2022 commit before building**: shown
   in managed branch mode, ticked by default; untick it to build the existing
   managed clone as-is. It has no effect on a local clone (which is never
@@ -252,6 +286,142 @@ Windows and an STA PowerShell host, so it cannot run on Linux.
   [Estimated space](#estimated-space-predicted-need-vs-free-space) above). If the
   prediction is insufficient, Build asks for confirmation and offers an explicit
   **Build anyway** override (default: cancel).
+
+### Branches tab (local create + auto-merge)
+
+**As of v0.0028** the manager can create and merge **local** branches and build them.
+Everything happens in a tool-managed **bare** git repository at **Branch repo path**
+(`BranchRepoPath` in settings, default `F:\m2tw-branches`); remote branches are fetched
+into it on demand. The tool **never pushes** — no push, no PR, no release — and the
+remote repository is read-only (listed and used as a base/source).
+
+Tab order is now **Build, Branches, Dependencies, Storage, Games, Settings / About**
+(6 tabs; Branches right after Build). The tab contains:
+
+- **Branch repository (bare)** — editable path, **Browse...** and **Refresh branches**,
+  with the "Local only — nothing is ever pushed." note and a catalog/status line;
+- **Local branches (local only)** — name, short commit hash and subject; **Remote
+  branches (source repository, read-only)** — name and short hash;
+- **Create local branch** — new branch name, base combo (local names and
+  `origin/NAME` remote entries; default `2022` when present, otherwise the selected
+  `SourceBranch`), an optional **merge-sources** checklist (local names and
+  `origin/NAME` remote entries) and **Create local branch**;
+- **Merge into existing local branch** — target combo (local branches only), source
+  checklist (local + remote; any entry whose plain name equals the target is hidden,
+  case-insensitively, so both the local target and `origin/TARGET` are excluded) and
+  **Merge into target**.
+
+**Branch repository.** The repository is bare, so local branches are
+`refs/heads/<name>` and there is no working tree. A missing path or an existing **empty**
+directory is initialised as the bare repository on first create/merge (with
+`core.autocrlf=false` and `core.longpaths=true`), and its `origin` remote is added or
+updated to the Build tab's **Repository URL** (`SourceRepoUrl`). A non-empty path that
+is not a bare repository is refused with a clear message; an unreadable path (permissions
+/ ACL) is reported as `the local branch repository is not readable: <path> (permission
+denied or access denied)` with exit code 4, and a missing path is simply initialised on
+first use. The same errors are reported by `BranchOps.ps1`. The `BranchRepoPath` field is
+saved to `settings.json` when edited and used by the next refresh/create/merge. The Linux
+`M2TW_BRANCH_REPO`
+(`$M2TW_CLONES_DIR/branch-repo`) and the Windows `BranchRepoPath` are separate
+repositories, each local to its machine.
+
+**Refresh.** *Refresh branches* on this tab and *Refresh list* on the Build tab run the
+same refresh: `git ls-remote --heads <SourceRepoUrl>` for the remote list plus the local
+branches from the branch repository. The Build tab's branch combo lists the union (local
+wins over a same-named remote branch; plain branch names). If the remote cannot be read
+but local branches exist, the refresh still succeeds: local branches are listed and a
+remote-unavailable warning is shown. The startup auto-refresh also includes local
+branches.
+
+**Create local branch (one step).** The manager runs
+`windows/lib/BranchOps.ps1 -Operation create` in a child PowerShell; its output streams
+into the log and the branch buttons are disabled while the operation runs.
+
+- The name follows the same rules as the Linux launcher (`git check-ref-format --branch`
+  semantics: `[A-Za-z0-9._/-]`, max 100, no `..`, no leading `-`/`.`/`/`, no trailing
+  `/`/`.`, no `.lock` component, not `HEAD`). Duplicate and hierarchy checks are
+  **case-insensitive** on Windows: with local `foo/bar`, creating `foo` or `foo/bar/baz`
+  is refused ("branch names form a hierarchy"). A name that already exists locally or on
+  the remote is refused (exit 2; a failed remote probe only warns).
+- The base resolves like a merge source: `origin/NAME` forces the remote branch;
+  otherwise a local branch if it exists, else the remote branch (fetched on demand). The
+  new branch is created with `git branch --no-track` (**no upstream tracking**).
+- Any ticked sources are auto-merged into the new branch in the same operation, using
+  the same auto-merge rules as *Merge into target*. Sources are local names or
+  `origin/NAME`; a plain source equal to the new branch name is refused.
+- **Atomic:** every base and source is resolved before the branch is created, so a
+  missing/unresolvable source leaves **no** new branch; if any merge fails the new
+  branch is deleted again (exit 4). Nothing is left half-merged: no conflict markers and
+  no temporary worktree remain. On success the log shows the create/merge output, the
+  lists refresh and the new branch is selected in the Build tab so it can be built
+  immediately. On failure the dialog/status say **no local branch was created**.
+
+**Merge into existing local branch.** The target must be a local branch (create one
+first). Sources are local names or `origin/NAME`; a plain source equal to the target is
+refused (self-merge), while `origin/TARGET` is a different ref and is allowed by
+`BranchOps.ps1` (the tab's checklist hides it; use `BranchOps.ps1` for that merge).
+Fast-forward merges are allowed and "already up to date" counts as success. **Auto-merge
+only:** the merge runs in a temporary worktree next to the branch repository
+(`.m2tw-merge-<guid>`), removed on exit. On any failure (conflict, missing git identity,
+…) the in-progress merge is aborted, the target is restored to its previous tip, and the
+command exits 4 — the tab reports that the target is unchanged. A target that is checked
+out in another worktree is refused before anything is fetched or changed (exit 2), so
+the tool never moves a branch out from under your worktree. Create/merge operations are
+serialised by an exclusive lock file `${BranchRepoPath}.lock`; a busy lock (another
+branch operation holds it) exits **75** and the tab reports that another branch operation
+is running. A permission/path problem opening or creating the lock file exits **4** with
+`cannot open the local branch repository lock: <path>` — it is not misreported as busy.
+
+**Building a local branch.** Local branches appear in the Build tab's branch list. When
+the selected branch exists in the branch repository, the managed-clone stage runs with
+the branch repository as the source: the clone's `origin` is pointed at it (or updated
+when switching), then the branch is fetched/checked out/cleaned and built from its
+**committed** tip. Selecting a remote branch points `origin` back at `SourceRepoUrl`, so
+remote branches remain the default source. The rest of the source/build flow is
+unchanged. Commit your changes in a worktree before building; uncommitted edits are not
+part of the branch tip.
+
+**Terminal: `windows/lib/BranchOps.ps1`.** The same helpers are available without the
+GUI (`Branches.ps1` holds the logic; `BranchOps.ps1` is the command-line wrapper):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation list -BranchRepoPath F:\m2tw-branches `
+    -RepoUrl https://github.com/<owner>/<game-repo>.git
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation create -Name integration -Base 2022 -Merge origin/feature-a,origin/feature-b `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation merge -Target integration -Merge origin/feature-c `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+```
+
+`-Operation list|create|merge`, `-GitExe`, `-BranchRepoPath`, `-RepoUrl`, `-Name`,
+`-Base` (default `2022`), `-Merge` (one comma-separated value, e.g.
+`-Merge origin/a,origin/b`; **do not repeat `-Merge`** — PowerShell's parameter binder
+rejects a repeated `-Merge a -Merge b` with a binding error; the manager passes one
+comma-joined value), `-Target` and `-Json`. `list` prints local branches (name, short
+hash, subject) and remote
+branches (name, short hash); a failed remote query prints a warning and still exits 0.
+`-Json` for `list` returns `repo_url`, `branch_repo`, `branch_repo_exists`, `local`
+(objects with `name`, `commit`, `short`, `subject`), `remote` (objects with `name`,
+`commit`, `short`) and `remote_error`; `create` and `merge` also support `-Json`.
+Exit codes: **0** ok, **2** usage/validation, **4** fetch/merge, **75** another branch
+operation is running. A missing or unknown `-Operation` is a usage error (exit 2,
+`unknown -Operation: '<value>'`). Output uses the same wording the log shows: `created local
+branch '<name>' at <12> (base: <local|remote> <base> @ <8>)`; `source '<s>': merged` /
+`already up to date`; `merged N source(s) into new branch '<name>'` or `into local
+branch '<target>'`; `new tip: <12> (was <12>)` (a create whose sources were already
+merged says `(unchanged; sources were already merged)`, and a create without merge
+sources prints just the created and local-only lines); `local only: nothing was
+pushed...`; and `ERROR: ...` plus hints on failure.
+
+**Safety.** Local only: nothing is pushed, no pull request or release is created, and
+the remote refs are never written. Merge conflicts never leave conflict markers or a
+partial merge: the target is restored (or the new branch removed), and the temporary
+`.m2tw-merge-<guid>` worktree is removed on exit. A user worktree with the target
+checked out is never modified (the merge is refused). Windows branch names are
+case-insensitive (NTFS refs), so `Foo` and `foo` are the same branch.
 
 ### Dependencies tab
 
@@ -422,9 +592,10 @@ Advanced/testing only: `M2TW_TEST_SKIP_STEAM=1` skips the Steam process check
 
 ### Settings / About
 
-Paths (repo/build/tools/download cache/managed install root), engine override,
-settings reload/reset, opening the settings/log folders, stale build-lock
-cleanup, the **Visual Studio 2026 profile** selector (description, estimates,
+Paths (repo/build/tools/download cache/managed install root; the branch repository path
+lives on the Branches tab), engine override, settings reload/reset, opening the
+settings/log folders, stale build-lock cleanup, the **Visual Studio 2026 profile**
+selector (description, estimates,
 **Open the repository README**, **Apply profile to existing Visual Studio...**
 and the ask-before-modifying checkbox), and the validation-status note.
 Settings live in:
@@ -440,8 +611,13 @@ The v0.0012 source/profile keys are `SourceMode` (default `branch`),
 `VsChannel` is used only by the minimal profile. `Config` accepts the five real
 upstream configurations (`Fast`, `Debug`, `Release`, `Bench`, `Retail`); the two
 development configurations produce native `.zip` packages through the tool's
-native packager. Old `settings.json` files keep loading: missing keys fall back
-to the defaults and invalid values are normalised.
+native packager. The v0.0028 local-branch key is `BranchRepoPath` (default
+`F:\m2tw-branches`, editable on the Branches tab; the tool-managed bare branch
+repository, initialised on first use). Old `settings.json` files keep loading: missing
+keys fall back to the defaults and invalid values are normalised.
+
+The manager version is **1.1.0** (shown in the window title and the About text; the tool
+version comes from the package's `VERSION` file).
 
 Manager logs (redirected child output and a transcript copy) live in
 `%APPDATA%\M2TW-Build-Manager\logs\`; engine logs/results stay under
@@ -519,6 +695,20 @@ option parsing and the Steam test hook), and `windows/tests/validate.ps1` stays
 green. A real Windows run with Steam and an installed build is still the
 end-to-end validation step for these tests.
 
+**v0.0028 status (2026-12-15):** again **no new real-Windows execution** in this
+authoring session (the WinForms window still needs Windows). The new local-branch
+library (`windows/lib/Branches.ps1`) and terminal wrapper (`windows/lib/BranchOps.ps1`)
+are covered by the new offline cross-platform suite `windows/tests/branch-tests.ps1`
+(temp dirs and local git repos only, no network, no WinForms; run with
+`pwsh -NoProfile -File windows/tests/branch-tests.ps1`): **736 pass** (0 fail) on
+PowerShell 7 on Linux. The extended `windows/tests/validate.ps1` passes
+**398** checks (including static checks for the Branches tab, the
+`BranchRepoPath` setting, the branch API and the 6-tab layout, plus the baseline
+checks). The self-test now defines **17 checks** (including the 6-tab layout and the
+branch helpers) and needs a real Windows/STA host. A run of the v0.0028 manager
+(Branches tab and building a local branch on a real Windows machine) remains the
+end-to-end validation step.
+
 ## Known limitations
 
 - The manager runs elevated, so the GUI and the child processes share the
@@ -562,6 +752,14 @@ end-to-end validation step for these tests.
   In this authoring environment (no Steam, no game install) they were validated
   with fake game dirs/logs and the pure-helper test suite only, so a run on a
   real Windows machine is still the end-to-end validation step.
+- **Local branches** (v0.0028) exist only in the tool-managed branch repository on
+  this machine: create/merge never push, so sharing a branch or updating the remote
+  still needs normal git. A local branch build uses the branch's **committed** tip
+  (uncommitted edits in a worktree are not built), and a merge target that is checked
+  out in another worktree is refused rather than moved. The branch helpers/BranchOps
+  wrapper are covered by the offline branch-test suite on PowerShell 7; the WinForms
+  Branches tab itself is validated statically/self-test and a real-Windows GUI run is
+  still the end-to-end check.
 - Steam app ids are `4700` (Medieval II) and `4760` (Rome); a non-Steam copy is
   detected only if it contains `medieval2.exe` / `RomeTW.exe` or is listed in
   `ExtraGameRoots`.
@@ -591,6 +789,13 @@ end-to-end validation step for these tests.
 - The optional game-load tests only close the process tree they started
   (`taskkill /PID <pid> /T /F`, then a `Stop-Process` fallback), never kill by
   image name, and copy the game log instead of moving or deleting it.
+- Local branches (v0.0028) are local only: the branch repository at `BranchRepoPath` is
+  a bare git repo on this machine, create/merge never push or write to the remote, and
+  the remote is only read (listed / fetched as a base or source). A merge conflict
+  restores the target to its previous tip (or removes a newly created branch), leaves
+  no conflict markers and no temporary `.m2tw-merge-<guid>` worktree, and a target
+  checked out in another worktree is refused rather than moved. Branch operations are
+  serialised by `${BranchRepoPath}.lock`.
 
 ## License and distribution
 
@@ -612,7 +817,15 @@ data.
 | Build fails with "another build appears to be running (lock …)" | A previous build was killed; use Settings / About → **Remove stale build lock...** after making sure no build is running elsewhere. |
 | "Updating the managed source clone failed" / "git fetch failed" | Sign in for the private repo in a normal terminal (`gh auth login` or Git Credential Manager), then retry. Or tick *Use my own local clone* (never updated), or use the zip/folder source. |
 | A build used an unexpected/old commit | The managed clone is fetched before every Build; check the log line `source updated <old> -> <new>` / `source already at <sha>`. In local-clone mode the manager never updates the clone — run `git pull` yourself. |
-| Git clone/branch refresh fails | Sign in for the private repo in a normal terminal (`gh auth login` or Git Credential Manager), then retry; the zip/folder source always works without Git. |
+| Git clone/branch refresh fails | Sign in for the private repo in a normal terminal (`gh auth login` or Git Credential Manager), then retry; the zip/folder source always works without Git. If only the remote list fails, local branches in the branch repository still list and build. |
+| Branch create fails with "already exists" / "branch names form a hierarchy" | Pick a different branch name: local and remote names are compared case-insensitively, and `foo` / `foo/bar` cannot both exist. The Branches tab shows the current local and remote names. |
+| Branch operation fails with exit 75 / "another local branch operation is running" | Another create/merge holds the branch-repository lock (`.lock` next to the branch repo); wait for it to finish and retry. |
+| "the local branch repository path exists but is not a bare git repository" | Move the existing folder away or set **Branch repository** on the Branches tab to a new/empty path; the manager initialises an empty folder as the bare repo on first use. |
+| "the local branch repository is not readable ... (permission denied or access denied)" | Fix the folder's permissions/ACL for the user running the manager, or set **Branch repository** on the Branches tab to a readable/new path (exit 4). |
+| "cannot open the local branch repository lock" | A permission/path problem opening `${BranchRepoPath}.lock` (exit 4 — this is not the busy case); fix the folder permissions or point the branch repository at a writable path. The busy case is exit 75 and names another running branch operation. |
+| Merge refused: "local branch 'X' is checked out in another worktree" | A worktree (or your own checkout) has the target branch checked out; switch that worktree away or remove it (`git -C "<BranchRepoPath>" worktree remove <path>`), then merge again. |
+| Merge fails: "git author identity is not configured" | Merges that create a commit need a git identity: `git config --global user.name "..."` and `git config --global user.email "..."` once, then retry. |
+| Building a local branch uses the wrong commit | Local branches are built from their **committed** tip; commit edits in your worktree first. The log shows the source stage fetching the local branch from the branch repository. |
 | Visual Studio installer asks for a reboot (exit 3010 / 0) | Reboot, then **Install / repair missing...** again. |
 | The manager keeps asking about modifying an existing Visual Studio install | Leave **Don't ask me again** ticked (records `VsProfilePrompt=never`) or untick *Ask before modifying...* on the Settings tab; the explicit **Apply profile to existing Visual Studio...** button always works. |
 | Visual Studio README-parity install is not complete | It is an attempt to mirror the upstream README, which may change: use **Apply profile to existing Visual Studio...** on the Settings tab to add the missing components, or switch the profile to Minimal build-only. |

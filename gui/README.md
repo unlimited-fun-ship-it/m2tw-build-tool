@@ -14,14 +14,14 @@ builds, installs or deletes anything by itself.
   unknown keys and user lines are preserved byte-for-byte.
 - Versions: the **tool version** comes from the repository's `VERSION` file.
   The **GUI program version** is the separate `__version__` in
-  `gui/m2tw_build_manager/__init__.py` (currently `1.4`); both are shown
+  `gui/m2tw_build_manager/__init__.py` (currently `1.5`); both are shown
   distinctly.
 
 ## Version display (v0.0015)
 
 | Surface | What it shows |
 | --- | --- |
-| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.4)` |
+| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.5)` |
 | Initial status bar | the same tool version + GUI version + settings file |
 | About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, and the `git describe --tags` refresh as a fallback |
 | GitHub tab | header with the tool version plus a `Tool version` row |
@@ -48,7 +48,7 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 | Tab | What it does |
 | --- | --- |
 | Build | **source repository URL** (`M2TW_REPO_URL`, editable; Default resets it to the upstream default), branch checkboxes (`M2TW_BRANCHES`, "Refresh from remote" via `launcher/m2tw-latest-build --branch-list --json` with a `git ls-remote --heads` fallback — local branches are included and marked via tooltip), config Fast/Debug/Release/Bench/Retail, target REX-only/M2EX-only/Both, force, Build / Dry run / Stop, streaming log; a one-line note explains that **Fast/Bench** use the tool's native zip packager (`<GAME>-<Config>.zip`) because upstream `build.py` cannot select them; **space budget panel** from `launcher/m2tw-latest-build --space-plan --json` (host need vs free, guest estimate, auto-refresh) and a blocking "Build anyway" confirmation when the plan says the build may not fit |
-| Branches | **v0.0027** local branch repository: read-only info (source repository URL, branch repo path, "Local only — nothing is pushed."), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE`) and **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`, auto-merge only, atomic) with a streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
+| Branches | **v0.0027/v0.0028** local branch repository: read-only info (source repository URL, branch repo path, "Local only — nothing is pushed."), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE [--merge SOURCE ...]` — optional merge-source checklist for one-step create+merge, v0.0028) and **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`, auto-merge only, atomic) with a streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
 | Storage | copies per branch (`M2TW_RETENTION_PER_BRANCH`) and newest runs overall (`M2TW_RETENTION_RUNS`), published-build table from `${ARTIFACTS_ROOT}/index.tsv`, cleanup via `pipeline/rex-cleanup.sh --dry-run --json` -> confirm -> run |
 | Games | "Detect game folders" via `pipeline/rex-install-build.sh detect --json`, per-game target + base-copy-source choosers, install-after-build toggle, "Install latest now" with dry-run preview + confirm. **v0.0017: "Per-branch install folders (auto-install)" table** (Branch \| REX folder \| M2EX folder, each a line edit + "Browse...") mapping to `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS` — see [Per-branch install folders](#per-branch-install-folders-v0017). The dry-run `required_bytes`/`target_free_bytes`/`space_ok` fields are checked against the target filesystem before the real install (explicit "Install anyway" when it may not fit). Steam entries are shown read-only and refused as install targets |
 | Headless Tests | **v0.0022** opt-in headless REX/M2EX game-load tests after a successful build + install: master switch, games (REX/M2EX), tests (main menu/campaign/battle) and the optional campaign/battle/mod/timeout/output-root/display settings (`M2TW_HEADLESS_TESTS` + eight `M2TW_HEADLESS_TEST_*` keys) — see [Headless Tests tab](#headless-tests-tab-v0022). The tab only holds read-only information and settings; it never launches a test itself |
@@ -76,7 +76,11 @@ front-end: every action runs `launcher/m2tw-latest-build` with an argv list
 (never a shell), and the GUI issues no git branch command of its own.  The
 launcher owns the branch repository; the GUI only edits `M2TW_BRANCH_REPO`,
 passes it to child launchers through `launch_env()` and displays what
-`--branch-list --json` reports.
+`--branch-list --json` reports.  Since v0.0028 the create form can also merge
+local and/or remote branches into the new branch in the same action (one-step
+create+merge, atomic — see [Create local branch](#create-local-branch)); the
+separate **Merge into local branch** form below still merges into an existing
+local branch.
 
 **Local only — nothing is pushed.**  Creating or merging a branch never writes
 to the remote: no push, no PR, no release.  The remote source repository is
@@ -136,35 +140,76 @@ inert and offscreen).
 
 ### Create local branch
 
-The form has a **New branch name** field and a **Base branch** combo populated
-from local + remote branches:
+The form has a **New branch name** field, a **Base branch** combo populated
+from local + remote branches, and an optional **"Also merge these branches into
+the new branch"** checklist (v0.0028) in the same local + `origin/NAME` style as
+the merge form:
 
-| Combo entry | Sent as `--from` | Meaning |
+| Entry (base combo and create checklist) | Sent as | Meaning |
 | --- | --- | --- |
 | `NAME  (local)` | `NAME` | a local branch (local wins by name) |
 | `origin/NAME  (remote)` | `origin/NAME` | force the remote branch, even when a local branch with that name exists |
 
+The create checklist offers **every local + remote entry** (nothing is hidden
+there, and all entries start unticked; ticks are preserved across **Refresh
+branches** by source ref).  Leave it empty to only create the branch — the
+v0.0027 behaviour.  Ticked entries are merged into the new branch in the same
+action (the **Merge into local branch** form below is separate and hides the
+target).
+
 The default base is `2022` when it exists locally or remotely; otherwise the
 first checked branch on the Build tab (remote-only selections become
 `origin/NAME`); otherwise the first local branch, else the first remote branch.
-**Create local branch** runs:
+**Create local branch** runs, with the launcher env from `launch_env()` and the
+launcher's argv list (one `--merge` per ticked source, in checklist order:
+local entries first, then remote entries, each group sorted by name):
 
 ```
 launcher/m2tw-latest-build --create-branch NAME --from BASE
+launcher/m2tw-latest-build --create-branch NAME --from BASE --merge SRC [--merge SRC ...]
 ```
 
-with the launcher env from `launch_env()`.  On exit 0 the launcher output is
-shown in the monospace **Branches log**, the branch list is refreshed, and the
-new branch is **added (checked) to the Build tab branch list** so it can be
-built immediately (the exact name is the item text, with the local tooltip; the
-Games tab per-branch rows follow).  The follow-up refresh saves the settings
-first, so the new branch selection is also persisted in the managed block.  On
-failure the log and status show the
-launcher error and that no branch was created; nothing is added to the Build
-tab.  An empty name is refused in the GUI (no process is started).  Note: the
-launcher refuses names that already exist locally or remotely (exit 2) and
-missing/invalid bases (exit 2/4); it creates the branch with
-`git branch --no-track` so it has no upstream tracking.
+The launcher accepts the repeated `--merge` option; `origin/NAME` sources merge
+the remote branch.  If the typed name exactly equals a ticked *plain* source,
+the GUI refuses before starting the launcher: *"The new branch name 'X' cannot
+also be a merge source — untick X or choose another name (nothing was
+created)"*.  The launcher itself refuses a plain source equal to the new branch
+(exit 2); `origin/NAME` is the remote counterpart, not a self-merge.
+
+One-step create+merge is **auto-merge only and atomic** (same auto-merge rules
+as `--merge-into`): fast-forward merges are allowed, "already up to date" is
+success, and if any source cannot be resolved the new branch is **never
+created**; if a merge fails (e.g. a conflict) the launcher deletes the new
+branch again and nothing is changed.  Nothing is pushed.
+
+On exit 0 the launcher output is shown in the monospace **Branches log**
+(`created local branch ...`, per-source `source '<s>': merged` /
+`already up to date`, the `merged N source(s) into new branch '<name>' (...)` /
+`new tip:` / `local only:` lines), the branch list is refreshed, and the new
+branch is **added (checked) to the Build tab branch list** so it can be built
+immediately (the exact name is the item text, with the local tooltip; the
+Games tab per-branch rows follow).  The name field and the ticked create
+sources are cleared after success, and the follow-up refresh saves the settings
+first, so the new branch selection is also persisted in the managed block.  The
+status names the base and, when used, the merge sources, e.g. `Created local
+branch merged-feature from 2022 (merge sources: feature/local, origin/beta).`
+
+On failure the log shows the launcher error and the status makes the atomic
+outcome clear; nothing is added to the Build tab, the typed name and ticked
+sources stay in the form for a retry, and no refresh is done:
+
+- create without merge sources: `Create failed (exit N) — no local branch was
+  created; nothing was changed. See the log.`
+- create+merge: `Create failed (exit N) — no local branch was created (a failed
+  create+merge removes the new branch again); nothing was changed. See the
+  log.`  (missing/unresolvable source: branch never created, exit 4; merge
+  failure/conflict: new branch removed again, exit 4; lock busy: exit 75.)
+
+An empty name or a plain self-source is refused in the GUI (no process is
+started).  Note: the launcher refuses names that already exist locally or
+remotely (exit 2), a plain self-merge source (exit 2) and missing/invalid
+bases (exit 2/4); it creates the branch with `git branch --no-track` so it has
+no upstream tracking.
 
 ### Merge into local branch (auto-merge only)
 
@@ -202,7 +247,8 @@ launcher.  Nothing is ever pushed.
 ### Log and busy state
 
 The right-hand **Branches log** is a read-only monospace pane that receives the
-launcher output of create/merge (streamed through `MainWindow.start_stream()`)
+launcher output of create / create+merge / merge (streamed through
+`MainWindow.start_stream()`)
 and the commands/status lines written by the tab (the `--branch-list` refresh
 uses `MainWindow.start_capture()` because its JSON is parsed).  Every launcher
 argv is shown as a shell-quoted line; no shell is used to run it.  While a
@@ -444,7 +490,7 @@ python3 -m py_compile gui/m2tw_build_manager/*.py
 bash -n gui/m2tw-build-manager
 ```
 
-The smoke test (40 checks) covers the launcher-env round-trip, JSON fixtures,
+The smoke test (41 checks) covers the launcher-env round-trip, JSON fixtures,
 the **installed-symlink and desktop-`Exec=`** launch paths, the space-budget
 fixtures and both insufficient-space guards (with fake CLI scripts), the
 **version surfaces** (window title, status bar, About, GitHub header,
@@ -468,7 +514,18 @@ argv (`--create-branch NAME --from BASE`, including `origin/NAME`), create
 success adding the branch to the Build tab selection + refresh, create failure
 leaving the selection unchanged, merge argv order (`--merge-into TARGET
 --merge SRC ...`), no-source/no-target refusals, post-merge refresh, atomic
-merge failure ("unchanged", no refresh), and the button busy-state.  The Build
+merge failure ("unchanged", no refresh), and the button busy-state.  The
+v0.0028 **one-step create+merge** is covered too: the create checklist's refs
+and labels (all local + remote entries, same style as the merge form), ticks
+preserved across a refresh, plain self-source pre-validation (no process
+started), argv with repeated `--merge` in checklist order (`--create-branch
+NAME --from BASE --merge feature/local --merge origin/beta`), success
+output/log/status (per-source lines, summary, new tip) + name/source clearing
++ Build selection + persisted `M2TW_BRANCHES` + refresh, conflict exit 4
+("no local branch was created ... nothing was changed", "new branch was
+removed again" output in the log, new branch not added anywhere, no refresh,
+typed name + ticks kept for a retry), and an unresolvable source (exit 4, "New
+local branch ... was not created", no branch row/Build item).  The Build
 tab refresh is checked both for `--branch-list --json` (local branches with
 exact names + local tooltips, `M2TW_BRANCH_REPO` pass-through) and for the
 `git ls-remote --heads` fallback (older launcher rejects the option, or the
@@ -495,15 +552,25 @@ network is the 127.0.0.1 mock server.
 
 ## Known limitations
 
-- The Branches tab (v0.0027) is a front-end for
+- The Branches tab (v0.0027, extended in v0.0028) is a front-end for
   `launcher/m2tw-latest-build`: local branches only exist in the local branch
   repository, and nothing is pushed.  **Merge is auto-merge only** (no manual
   conflict resolution in the GUI): a conflict or any other merge failure
   cancels the entire merge and the launcher restores the target to its
-  original tip; the GUI shows the log and that the target is unchanged.  The
-  GUI itself never runs git for branch operations; the only git command it may
-  run is the read-only `git ls-remote --heads` fallback of the Build tab
-  refresh when the launcher is missing or does not support `--branch-list`.
+  original tip; for a one-step create+merge a failure deletes the new branch
+  again (or never creates it when a source cannot be resolved), so nothing is
+  changed.  The GUI shows the log and the status (target unchanged / no local
+  branch was created) and does not refresh after a failure.  The GUI itself
+  never runs git for branch operations; the only git command it may run is the
+  read-only `git ls-remote --heads` fallback of the Build tab refresh when the
+  launcher is missing or does not support `--branch-list`.
+- The create form's optional merge-source checklist offers every local +
+  remote entry (nothing hidden); a plain source equal to the typed new branch
+  name is refused in the GUI before launching, and the launcher also refuses
+  it (exit 2).  `origin/NAME` is the remote counterpart, not a self-merge, but
+  creating `NAME` still fails with exit 2 when a remote branch `NAME` exists
+  (the launcher refuses names that already exist remotely), so a remote source
+  of the same name as the new branch cannot be used in one step.
 - Merge sources in the GUI intentionally exclude any entry whose plain name
   equals the target — both the local target branch and the remote
   `origin/TARGET` entry.  This is a GUI-side choice only: the terminal command

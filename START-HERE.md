@@ -72,15 +72,16 @@ platform; everything is in the repository root.
    **Build**: tick branches, pick the build config (`Fast`, `Debug`, `Release`, `Bench`,
    `Retail`) and target, press **Dry run** first, then **Build**.
    The space panel tells you before a build whether it will fit.
-   Want to work on a **local branch**? The **Branches** tab (new in v0.0027) creates a
-   local branch from a base and auto-merges branches into an existing local branch.
-   It is local only — nothing is pushed — and a merge with a conflict is cancelled
-   with the target left unchanged. Local branches then appear on the Build tab.
+   Want to work on a **local branch**? The **Branches** tab (v0.0027) creates a
+   local branch from a base, optionally auto-merges selected local/remote branches
+   into the new branch in one step (v0.0028), and auto-merges branches into an
+   existing local branch. It is local only — nothing is pushed — and a merge with a
+   conflict is cancelled with the target left unchanged (a failed create+merge
+   creates no branch). Local branches then appear on the Build tab.
    Terminal equivalents: `m2tw-latest-build --branch-list`,
-   `--create-branch NAME [--from BASE]`,
+   `--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
    `--merge-into TARGET --merge SOURCE ...`. Details:
-   `README.md` §"Local branches: create and auto-merge". (Windows package: branch
-   creation/merge is not part of the Windows Build Manager.)
+   `README.md` §"Local branches: create and auto-merge".
 7. **Games** tab: detect game folders and (optionally) install finished builds automatically.
    **"Per-branch install folders (auto-install)"** lets each built branch go to its own REX/M2EX
    game folder after every build (settings keys `M2TW_BRANCH_REX_DIRS` /
@@ -114,6 +115,13 @@ Read next (in order): `gui/README.md` → `launcher/VM-SETUP.md` → `pipeline/R
    `Bench`, `Retail`) and the target; press **Build** and watch the log.
    **Storage** controls how many build outputs are kept; **Games** detects game folders and
    installs a finished build into a managed copy of your choice (Steam folders are read-only).
+5. **Branches** tab (v0.0028): create a local branch from a local or remote base — optionally
+   auto-merging local/remote branches into it in one step — or auto-merge branches into an
+   existing local branch. Everything stays in the tool-managed branch repository
+   (`BranchRepoPath`, default `F:\m2tw-branches`); nothing is pushed. A conflict cancels the
+   whole operation (no new branch is created / the target is unchanged). Local branches are
+   listed on the Build tab and built from the branch repository; remote branches remain the
+   default source.
 
 Read next (in order): `windows\README.md` → `pipeline\PROVISION-BUILD.md`.
 

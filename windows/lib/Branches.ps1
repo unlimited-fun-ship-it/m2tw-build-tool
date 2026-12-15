@@ -1,0 +1,872 @@
+# Branches.ps1 - local branch repository helpers for the Windows build manager (v0.0028).
+#
+# Model (same as the Linux launcher's v0.0027 local branches):
+#   * a tool-managed BARE git repository at BranchRepoPath holds LOCAL branches
+#     under refs/heads/<name>;
+#   * remote branches are fetched on demand into refs/remotes/origin/<name>;
+#   * nothing here ever pushes to a remote;
+#   * --create / merge are local-only; auto-merge only, atomic: a conflict or
+#     any other failure leaves the target unchanged (or removes a newly
+#     created branch), never a partial merge;
+#   * a target that is checked out in another worktree is refused (the tool
+#     never moves a branch out from under a user's worktree).
+#
+# This module has no WinForms dependency and works on Windows PowerShell 5.1
+# and PowerShell 7 (it is also exercised on Linux PowerShell 7 by
+# windows/tests/branch-tests.ps1).  Errors are thrown as System.Exception with
+# Data['ExitCode'] (2 usage/validation, 4 fetch/merge, 75 busy) and optional
+# Data['Hints'] (string[]) so BranchOps.ps1 / the manager can report them.
+
+function New-BranchException {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [int]$Code = 4,
+        [string[]]$Hints = @()
+    )
+    $exception = New-Object System.Exception($Message)
+    $exception.Data['ExitCode'] = [int]$Code
+    $exception.Data['Hints'] = @($Hints)
+    return $exception
+}
+
+function Test-BranchNameValid {
+    <#
+    .SYNOPSIS
+      Branch-name rule used for local branch creation/merging: the same rule as
+      the Linux launcher (git check-ref-format --branch semantics): non-empty,
+      at most 100 characters, [A-Za-z0-9._/-], no '..', no '@{', no '//', no
+      component starting with '.', ending with '.' or '.lock', no leading '-'
+      and not HEAD.
+    #>
+    param([string]$Name)
+    if ($null -eq $Name) { return $false }
+    $name = [string]$Name
+    if ($name.Length -lt 1 -or $name.Length -gt 100) { return $false }
+    if ($name -notmatch '^[A-Za-z0-9._/-]+$') { return $false }
+    if ($name.Contains('..') -or $name.Contains('@{') -or $name.Contains('//')) { return $false }
+    if ($name.StartsWith('/') -or $name.StartsWith('.') -or $name.StartsWith('-')) { return $false }
+    if ($name.EndsWith('/') -or $name.EndsWith('.')) { return $false }
+    if ([string]::Equals($name, 'HEAD', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    foreach ($part in $name.Split('/')) {
+        if (-not $part) { return $false }
+        if ($part.StartsWith('.')) { return $false }
+        if ($part.EndsWith('.')) { return $false }
+        if ($part.EndsWith('.lock', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
+function Get-BranchHierarchyConflict {
+    <#
+    .SYNOPSIS
+      Returns the existing local branch that conflicts with Name because branch
+      refs form a hierarchy ('foo' and 'foo/bar' cannot both exist), or '' when
+      there is no conflict.  Comparisons are case-insensitive (Windows refs).
+    #>
+    param([string]$Name, [string[]]$LocalNames = @())
+    if (-not $Name) { return '' }
+    foreach ($existing in @($LocalNames)) {
+        if (-not $existing) { continue }
+        $other = [string]$existing
+        if ([string]::Equals($other, $Name, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($other.StartsWith($Name + '/', [StringComparison]::OrdinalIgnoreCase)) { return $other }
+        if ($Name.StartsWith($other + '/', [StringComparison]::OrdinalIgnoreCase)) { return $other }
+    }
+    return ''
+}
+
+function ConvertFrom-BranchLsRemoteText {
+    <#
+    .SYNOPSIS
+      Parses 'git ls-remote --heads' output into {Name, Commit, Short} objects
+      sorted by name.
+    #>
+    param([string]$Text = '')
+    $items = @()
+    foreach ($line in @(([string]$Text) -split "`r?`n")) {
+        if (-not $line) { continue }
+        $match = [regex]::Match($line, '^([0-9a-fA-F]{40})\s+refs/heads/(.+)$')
+        if (-not $match.Success) { continue }
+        $name = $match.Groups[2].Value.Trim()
+        if (-not $name) { continue }
+        $commit = $match.Groups[1].Value.ToLowerInvariant()
+        $items += [pscustomobject]@{ Name = $name; Commit = $commit; Short = $commit.Substring(0, 8) }
+    }
+    return @($items | Sort-Object -Property @{ Expression = { $_.Name.ToLowerInvariant() } }, @{ Expression = { $_.Name } })
+}
+
+function ConvertFrom-BranchForEachRefText {
+    <#
+    .SYNOPSIS
+      Parses the 'name<TAB>sha<TAB>subject' lines produced by
+      'git for-each-ref --format=%(refname:short)%09%(objectname)%09%(subject)'
+      into {Name, Commit, Short, Subject} objects sorted by name.
+    #>
+    param([string]$Text = '')
+    $items = @()
+    foreach ($line in @(([string]$Text) -split "`r?`n")) {
+        if (-not $line) { continue }
+        $parts = $line.Split("`t")
+        if ($parts.Count -lt 2) { continue }
+        $name = $parts[0].Trim()
+        $commit = $parts[1].Trim()
+        if (-not $name -or $commit -notmatch '^[0-9a-fA-F]{7,40}$') { continue }
+        $commit = $commit.ToLowerInvariant()
+        $subject = ''
+        if ($parts.Count -ge 3) { $subject = ($parts[2..($parts.Count - 1)] -join "`t").Trim() }
+        $items += [pscustomobject]@{
+            Name = $name
+            Commit = $commit
+            Short = $commit.Substring(0, [Math]::Min(8, $commit.Length))
+            Subject = $subject
+        }
+    }
+    return @($items | Sort-Object -Property @{ Expression = { $_.Name.ToLowerInvariant() } }, @{ Expression = { $_.Name } })
+}
+
+function Get-BranchCatalogNames {
+    <#
+    .SYNOPSIS
+      Sorted unique plain branch names from local and remote lists (local wins
+      for display; comparisons are case-insensitive).
+    #>
+    param([string[]]$LocalNames = @(), [string[]]$RemoteNames = @())
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in @($LocalNames)) {
+        if ($name -and $seen.Add([string]$name)) { [void]$names.Add([string]$name) }
+    }
+    foreach ($name in @($RemoteNames)) {
+        if ($name -and $seen.Add([string]$name)) { [void]$names.Add([string]$name) }
+    }
+    $result = @($names | Sort-Object -Property @{ Expression = { $_.ToLowerInvariant() } }, @{ Expression = { $_ } })
+    return $result
+}
+
+function Invoke-BranchGit {
+    <#
+    .SYNOPSIS
+      Runs git and captures exit code + combined output lines (stdout+stderr
+      in order).  Never prompts: GIT_TERMINAL_PROMPT=0 unless overridden.
+      Internal helper; returns {ExitCode, Lines, Text}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = '',
+        [hashtable]$Environment = @{}
+    )
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $effective = @{}
+    foreach ($key in @($Environment.Keys)) { $effective[[string]$key] = [string]$Environment[$key] }
+    if (-not $effective.ContainsKey('GIT_TERMINAL_PROMPT')) { $effective['GIT_TERMINAL_PROMPT'] = '0' }
+    $saved = @{}
+    $original = @{}
+    foreach ($key in @($effective.Keys)) {
+        $original[$key] = [Environment]::GetEnvironmentVariable([string]$key)
+        $saved[$key] = $original[$key]
+        [Environment]::SetEnvironmentVariable([string]$key, [string]$effective[$key])
+    }
+    try {
+        $raw = @()
+        if ($WorkingDirectory) { $raw = @(& $GitExe -C $WorkingDirectory @Arguments 2>&1) }
+        else { $raw = @(& $GitExe @Arguments 2>&1) }
+        $code = $LASTEXITCODE
+        $lines = @()
+        foreach ($item in $raw) {
+            if ($null -eq $item) { continue }
+            $lines += [string]$item
+        }
+        return [pscustomobject]@{ ExitCode = [int]$code; Lines = $lines; Text = ($lines -join "`n") }
+    } catch {
+        $message = [string]$_.Exception.Message
+        return [pscustomobject]@{ ExitCode = 127; Lines = @($message); Text = $message }
+    } finally {
+        foreach ($key in @($saved.Keys)) { [Environment]::SetEnvironmentVariable([string]$key, $saved[$key]) }
+        $ErrorActionPreference = $previous
+    }
+}
+
+function Get-BranchRepositoryState {
+    <#
+    .SYNOPSIS
+      'missing' | 'empty' | 'valid' (bare git repository) | 'invalid' (exists
+      but is not a bare repository) | 'unreadable' (access denied).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath
+    )
+    if (-not $BranchRepoPath) { return 'missing' }
+    if (-not (Test-Path -LiteralPath $BranchRepoPath)) { return 'missing' }
+    if (-not (Test-Path -LiteralPath $BranchRepoPath -PathType Container)) { return 'invalid' }
+    $entries = @()
+    try {
+        $entries = @(Get-ChildItem -LiteralPath $BranchRepoPath -Force -ErrorAction Stop)
+    } catch {
+        # Access denied / ACL: do not misreport an unreadable repo as empty.
+        return 'unreadable'
+    }
+    if ($entries.Count -eq 0) { return 'empty' }
+    $probe = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--is-bare-repository') -WorkingDirectory $BranchRepoPath
+    if ($probe.ExitCode -eq 0 -and $probe.Text.Trim() -eq 'true') { return 'valid' }
+    return 'invalid'
+}
+
+function Get-LocalBranches {
+    <#
+    .SYNOPSIS
+      Local branches in the tool-managed bare branch repository, as
+      {Name, Commit, Short, Subject} objects.  Returns @() when the repository
+      does not exist / is not a valid bare repo / cannot be read.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath
+    )
+    if ((Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath) -ne 'valid') { return @() }
+    $result = Invoke-BranchGit -GitExe $GitExe -Arguments @(
+        'for-each-ref', '--format=%(refname:short)%09%(objectname)%09%(subject)', 'refs/heads'
+    ) -WorkingDirectory $BranchRepoPath
+    if ($result.ExitCode -ne 0) { return @() }
+    return @(ConvertFrom-BranchForEachRefText -Text $result.Text)
+}
+
+function Get-RemoteBranches {
+    <#
+    .SYNOPSIS
+      Remote branches from 'git ls-remote --heads <RepoUrl>', as
+      {Name, Commit, Short} objects.  Throws a branch exception (exit 4) when
+      the remote cannot be read.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$RepoUrl
+    )
+    if (-not $RepoUrl) {
+        throw (New-BranchException -Message 'the source repository URL is empty' -Code 4 -Hints @('Set the Repository URL on the Build tab (or SourceRepoUrl in settings.json).'))
+    }
+    $result = Invoke-BranchGit -GitExe $GitExe -Arguments @('ls-remote', '--heads', $RepoUrl)
+    if ($result.ExitCode -ne 0) {
+        $detail = ($result.Text.Trim() -replace "`r?`n", ' ')
+        if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+        throw (New-BranchException -Message ("cannot list remote branches from $RepoUrl") -Code 4 -Hints @(
+                "git said: $detail",
+                'Check the network connection and the GitHub login (Git Credential Manager or gh auth login).'
+            ))
+    }
+    return @(ConvertFrom-BranchLsRemoteText -Text $result.Text)
+}
+
+function Get-BranchInventory {
+    <#
+    .SYNOPSIS
+      Local branches plus the remote branch list; a remote failure is reported
+      in RemoteError instead of throwing (the local list is still returned).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = ''
+    )
+    $state = Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath
+    $local = @()
+    if ($state -eq 'valid') { $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath) }
+    $remote = @()
+    $remoteError = ''
+    if ($RepoUrl) {
+        try { $remote = @(Get-RemoteBranches -GitExe $GitExe -RepoUrl $RepoUrl) }
+        catch { $remoteError = [string]$_.Exception.Message; $remote = @() }
+    } else {
+        $remoteError = 'the source repository URL is empty'
+    }
+    return [pscustomobject]@{
+        BranchRepo = $BranchRepoPath
+        BranchRepoState = $state
+        BranchRepoExists = ($state -eq 'valid')
+        Local = @($local)
+        Remote = @($remote)
+        RemoteError = $remoteError
+    }
+}
+
+function Initialize-BranchRepository {
+    <#
+    .SYNOPSIS
+      Creates/validates the tool-managed BARE branch repository and points its
+      'origin' remote at RepoUrl.  An existing EMPTY directory is initialised in
+      place; a non-empty non-bare path is refused; the repo gets
+      core.autocrlf=false and core.longpaths=true (the game source mixes
+      CRLF/LF and has long paths).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = ''
+    )
+    if (-not $BranchRepoPath) {
+        throw (New-BranchException -Message 'the local branch repository path is empty' -Code 2 -Hints @('Set BranchRepoPath (Branches tab / settings.json).'))
+    }
+    $state = Get-BranchRepositoryState -GitExe $GitExe -BranchRepoPath $BranchRepoPath
+    if ($state -eq 'unreadable') {
+        throw (New-BranchException -Message ("the local branch repository is not readable: $BranchRepoPath (permission denied or access denied)") -Code 4 -Hints @(
+                'Fix the directory permissions/ACL or set BranchRepoPath to a readable path.'
+            ))
+    }
+    if ($state -eq 'invalid') {
+        throw (New-BranchException -Message ("the local branch repository path exists but is not a bare git repository: $BranchRepoPath") -Code 4 -Hints @(
+                'It must be the tool-managed BARE repo (default: <drive>\m2tw-branches).',
+                'Move the existing path away or set BranchRepoPath to a new directory.'
+            ))
+    }
+    if ($state -eq 'missing' -or $state -eq 'empty') {
+        $parent = Split-Path -Parent $BranchRepoPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            try { [void](New-Item -ItemType Directory -Path $parent -Force) }
+            catch { throw (New-BranchException -Message ("cannot create the parent directory of BranchRepoPath: $parent") -Code 4 -Hints @($_.Exception.Message)) }
+        }
+        $init = Invoke-BranchGit -GitExe $GitExe -Arguments @('init', '--bare', '--quiet', $BranchRepoPath)
+        if ($init.ExitCode -ne 0) {
+            throw (New-BranchException -Message ("cannot create the local branch repository: $BranchRepoPath") -Code 4 -Hints @(('git said: ' + $init.Text.Trim())))
+        }
+    }
+    foreach ($configItem in @(@('core.autocrlf', 'false'), @('core.longpaths', 'true'))) {
+        $config = Invoke-BranchGit -GitExe $GitExe -Arguments @('config', $configItem[0], $configItem[1]) -WorkingDirectory $BranchRepoPath
+        if ($config.ExitCode -ne 0) {
+            throw (New-BranchException -Message ("cannot configure the local branch repository ($($configItem[0])): $BranchRepoPath") -Code 4 -Hints @(('git said: ' + $config.Text.Trim())))
+        }
+    }
+    if ($RepoUrl) {
+        $current = Invoke-BranchGit -GitExe $GitExe -Arguments @('remote', 'get-url', 'origin') -WorkingDirectory $BranchRepoPath
+        if ($current.ExitCode -ne 0 -or -not $current.Text.Trim()) {
+            $add = Invoke-BranchGit -GitExe $GitExe -Arguments @('remote', 'add', 'origin', $RepoUrl) -WorkingDirectory $BranchRepoPath
+            if ($add.ExitCode -ne 0) {
+                throw (New-BranchException -Message ("cannot add the origin remote to the local branch repository: $BranchRepoPath") -Code 4 -Hints @(('git said: ' + $add.Text.Trim())))
+            }
+        } elseif ($current.Text.Trim() -ne $RepoUrl) {
+            $set = Invoke-BranchGit -GitExe $GitExe -Arguments @('remote', 'set-url', 'origin', $RepoUrl) -WorkingDirectory $BranchRepoPath
+            if ($set.ExitCode -ne 0) {
+                throw (New-BranchException -Message ("cannot update the origin remote of the local branch repository: $BranchRepoPath") -Code 4 -Hints @(('git said: ' + $set.Text.Trim())))
+            }
+        }
+    }
+    return $BranchRepoPath
+}
+
+function Resolve-BranchSource {
+    <#
+    .SYNOPSIS
+      Resolves a base/source spec for create/merge.  'origin/NAME' forces the
+      remote branch NAME; otherwise a local branch (case-insensitive) wins over
+      a remote branch of the same name.  Remote branches are fetched into
+      refs/remotes/origin/NAME.  Returns {Name, Kind, Ref, Commit}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Spec
+    )
+    $spec = [string]$Spec
+    if ($spec) { $spec = $spec.Trim() }
+    if (-not $spec) {
+        throw (New-BranchException -Message 'a branch name is empty' -Code 2 -Hints @('Use a local branch name, or origin/NAME for a remote branch.'))
+    }
+    $forceRemote = $false
+    $name = $spec
+    if ($spec.StartsWith('origin/')) {
+        $forceRemote = $true
+        $name = $spec.Substring(7)
+    }
+    if (-not (Test-BranchNameValid -Name $name)) {
+        throw (New-BranchException -Message ("invalid branch name: $name") -Code 2)
+    }
+    if (-not $forceRemote) {
+        $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+        $match = @($local | Where-Object { [string]::Equals([string]$_.Name, $name, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+        if ($match.Count -gt 0) {
+            return [pscustomobject]@{
+                Name = [string]$match[0].Name
+                Kind = 'local'
+                Ref = ('refs/heads/' + [string]$match[0].Name)
+                Commit = [string]$match[0].Commit
+            }
+        }
+    }
+    if (-not $RepoUrl) {
+        throw (New-BranchException -Message ("no source repository URL is configured for remote branch '$name'") -Code 4 -Hints @('Set the Repository URL on the Build tab (SourceRepoUrl).'))
+    }
+    $fetch = Invoke-BranchGit -GitExe $GitExe -Arguments @(
+        'fetch', '--force', '--no-tags', '--quiet', 'origin', ('+refs/heads/{0}:refs/remotes/origin/{0}' -f $name)
+    ) -WorkingDirectory $BranchRepoPath
+    if ($fetch.ExitCode -ne 0) {
+        $detail = ($fetch.Text.Trim() -replace "`r?`n", ' ')
+        if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+        throw (New-BranchException -Message ("branch '$name' was not found in $RepoUrl or could not be fetched") -Code 4 -Hints @(
+                "git said: $detail",
+                'Check the name (Refresh branches), the network and the GitHub login; local branches in the local branch repository keep working.'
+            ))
+    }
+    $rev = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', '--quiet', ("refs/remotes/origin/{0}^{{commit}}" -f $name)) -WorkingDirectory $BranchRepoPath
+    if ($rev.ExitCode -ne 0 -or -not $rev.Text.Trim()) {
+        throw (New-BranchException -Message ("cannot resolve the fetched remote branch '$name'") -Code 4)
+    }
+    return [pscustomobject]@{
+        Name = $name
+        Kind = 'remote'
+        Ref = ('refs/remotes/origin/' + $name)
+        Commit = $rev.Text.Trim()
+    }
+}
+
+function Test-RemoteBranchExists {
+    <#
+    .SYNOPSIS
+      Best-effort remote branch-name collision probe.  Returns
+      {Status = 'exists'|'missing'|'error'; Error = ''}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if (-not $RepoUrl) { return [pscustomobject]@{ Status = 'error'; Error = 'the source repository URL is empty' } }
+    # List all heads and compare case-insensitively: a plain ls-remote with
+    # 'refs/heads/BETA' would miss a remote 'beta', but on Windows the local
+    # ref and the catalog are case-insensitive, so 'BETA' would shadow 'beta'.
+    $probe = Invoke-BranchGit -GitExe $GitExe -Arguments @('ls-remote', '--heads', $RepoUrl)
+    if ($probe.ExitCode -ne 0) {
+        $detail = ($probe.Text.Trim() -replace "`r?`n", ' ')
+        if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) }
+        return [pscustomobject]@{ Status = 'error'; Error = $detail }
+    }
+    foreach ($entry in @(ConvertFrom-BranchLsRemoteText -Text $probe.Text)) {
+        if ([string]::Equals([string]$entry.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) {
+            return [pscustomobject]@{ Status = 'exists'; Error = '' }
+        }
+    }
+    return [pscustomobject]@{ Status = 'missing'; Error = '' }
+}
+
+function Invoke-WithBranchLock {
+    <#
+    .SYNOPSIS
+      Serialises create/merge with an exclusive lock file next to the branch
+      repository (${BranchRepoPath}.lock).  A second concurrent operation
+      throws an exception with ExitCode 75.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock
+    )
+    $parent = Split-Path -Parent $BranchRepoPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        try { [void](New-Item -ItemType Directory -Path $parent -Force) }
+        catch { throw (New-BranchException -Message ("cannot create the parent directory of BranchRepoPath: $parent") -Code 4 -Hints @($_.Exception.Message)) }
+    }
+    $lockPath = $BranchRepoPath + '.lock'
+    $stream = $null
+    try {
+        try {
+            $stream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch {
+            # Distinguish "another operation holds the lock" (sharing violation,
+            # exit 75) from a permission/path problem opening the lock file
+            # (exit 4): PowerShell wraps the real exception in an inner one.
+            $inner = $_.Exception
+            if ($inner.InnerException) { $inner = $inner.InnerException }
+            $isBusy = $false
+            if (-not ($inner -is [System.UnauthorizedAccessException])) {
+                $detail = [string]$inner.Message
+                if (($detail -match 'being used by another process|used by another process|sharing violation|resource busy|Resource temporarily unavailable') -or ([int]$inner.HResult -eq -2147024864)) {
+                    $isBusy = $true
+                }
+            }
+            if ($isBusy) {
+                throw (New-BranchException -Message ("another local branch operation is running (lock: $lockPath)") -Code 75 -Hints @('Wait for it to finish and try again.'))
+            }
+            throw (New-BranchException -Message ("cannot open the local branch repository lock: $lockPath") -Code 4 -Hints @(
+                    [string]$inner.Message,
+                    'Check the permissions of the branch repository folder and its .lock file.'
+                ))
+        }
+        return (& $ScriptBlock)
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Get-BranchWorktreeEntry {
+    <#
+    .SYNOPSIS
+      Returns the worktree path that currently has $BranchRef checked out, or ''
+      when none does.  Reads 'git worktree list --porcelain'.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [Parameter(Mandatory = $true)][string]$BranchRef
+    )
+    $result = Invoke-BranchGit -GitExe $GitExe -Arguments @('worktree', 'list', '--porcelain') -WorkingDirectory $BranchRepoPath
+    if ($result.ExitCode -ne 0) { return '' }
+    $path = ''
+    foreach ($line in @($result.Lines)) {
+        $text = [string]$line
+        if ($text -match '^worktree\s+(.+)$') { $path = $Matches[1]; continue }
+        if ($text -match '^branch\s+(.+)$') {
+            if ([string]::Equals($Matches[1].Trim(), $BranchRef, [StringComparison]::Ordinal)) { return $path }
+        }
+        if (-not $text.Trim()) { $path = '' }
+    }
+    return ''
+}
+
+function Invoke-BranchMergeLoop {
+    <#
+    .SYNOPSIS
+      Internal: merges already-resolved sources into Target using a unique
+      temporary worktree next to the branch repository.  On any failure the
+      worktree is removed, Target is restored to OrigTip (or deleted when
+      DeleteOnFailure is set) and a branch exception is thrown.  On success
+      returns {Target, OldTip, NewTip, Merged, UpToDate}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [Parameter(Mandatory = $true)][string]$Target,
+        [object[]]$ResolvedSources = @(),
+        [Parameter(Mandatory = $true)][string]$OrigTip,
+        [switch]$DeleteOnFailure
+    )
+    $parent = Split-Path -Parent $BranchRepoPath
+    if (-not $parent) { $parent = (Get-Location).Path }
+    $worktree = [IO.Path]::Combine($parent, ('.m2tw-merge-' + [guid]::NewGuid().ToString('N')))
+    $worktreeAdded = $false
+    $merged = @()
+    $upToDate = @()
+    $failedSource = ''
+    $failureText = ''
+    $failureStage = ''
+    $newTip = ''
+    try {
+        $add = Invoke-BranchGit -GitExe $GitExe -Arguments @('worktree', 'add', '--quiet', $worktree, $Target) -WorkingDirectory $BranchRepoPath
+        if ($add.ExitCode -ne 0) {
+            $failureStage = 'worktree'
+            $failureText = $add.Text.Trim()
+        } else {
+            $worktreeAdded = $true
+            foreach ($source in @($ResolvedSources)) {
+                $merge = Invoke-BranchGit -GitExe $GitExe -Environment @{ GIT_MERGE_AUTOEDIT = 'no' } -Arguments @(
+                    'merge', '--no-edit', '-m', ("Merge branch '{0}' into {1}" -f [string]$source.Name, $Target), [string]$source.Ref
+                ) -WorkingDirectory $worktree
+                if ($merge.ExitCode -ne 0) {
+                    $failedSource = [string]$source.Name
+                    $failureText = $merge.Text.Trim()
+                    [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('merge', '--abort') -WorkingDirectory $worktree)
+                    break
+                }
+                if ($merge.Text -match 'Already up[- ]to[- ]date') { $upToDate += [string]$source.Name }
+                else { $merged += [string]$source.Name }
+            }
+            if (-not $failedSource) {
+                $rev = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', 'HEAD') -WorkingDirectory $worktree
+                if ($rev.ExitCode -ne 0) {
+                    $failureStage = 'head'
+                    $failureText = $rev.Text.Trim()
+                } else {
+                    $newTip = $rev.Text.Trim()
+                }
+                $status = Invoke-BranchGit -GitExe $GitExe -Arguments @('status', '--porcelain') -WorkingDirectory $worktree
+                if ($status.ExitCode -eq 0 -and $status.Text.Trim()) {
+                    $failureStage = 'dirty'
+                    $failureText = $status.Text.Trim()
+                }
+            }
+        }
+    } catch {
+        if (-not $failureStage) { $failureStage = 'unexpected' }
+        if (-not $failureText) { $failureText = [string]$_.Exception.Message }
+    } finally {
+        if ($worktreeAdded -or (Test-Path -LiteralPath $worktree)) {
+            if (Test-Path -LiteralPath $worktree) {
+                [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('merge', '--abort') -WorkingDirectory $worktree)
+            }
+            [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('worktree', 'remove', '--force', $worktree) -WorkingDirectory $BranchRepoPath)
+            if (Test-Path -LiteralPath $worktree) {
+                try { Remove-Item -LiteralPath $worktree -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('worktree', 'prune') -WorkingDirectory $BranchRepoPath)
+        }
+        $failed = (($failureStage -ne '') -or ($failedSource -ne ''))
+        if ($failed) {
+            if ($DeleteOnFailure) {
+                [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '-D', $Target) -WorkingDirectory $BranchRepoPath)
+            } elseif ($OrigTip) {
+                [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '-f', $Target, $OrigTip) -WorkingDirectory $BranchRepoPath)
+            }
+        }
+    }
+    if ($failureStage -eq 'worktree') {
+        $worktreeHint = 'The target branch was not changed.'
+        if ($DeleteOnFailure) { $worktreeHint = "The new branch '$Target' was not kept; NOTHING was changed." }
+        throw (New-BranchException -Message ("cannot check out local branch '$Target' in a temporary worktree") -Code 4 -Hints @(
+                ('' + $failureText),
+                ("Inspect: git -C `"$BranchRepoPath`" worktree list"),
+                $worktreeHint
+            ))
+    }
+    if ($failedSource) {
+        $hints = @()
+        if ($failureText) {
+            $hintLines = @($failureText -split "`r?`n" | Select-Object -First 8)
+            foreach ($line in $hintLines) { $hints += ('git said: ' + [string]$line) }
+        }
+        if ($DeleteOnFailure) {
+            $hints += ("The new branch '$Target' was removed; NOTHING was changed.")
+        } else {
+            $hints += ("Target '$Target' was restored to " + $OrigTip.Substring(0, [Math]::Min(12, $OrigTip.Length)) + '.')
+        }
+        $hints += 'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.'
+        $kindText = 'new branch'
+        if (-not $DeleteOnFailure) { $kindText = 'branch' }
+        throw (New-BranchException -Message ("auto-merge failed for source '$failedSource' into $kindText '$Target' (conflict or merge error); NOTHING was changed") -Code 4 -Hints $hints)
+    }
+    if ($failureStage) {
+        $hints = @()
+        if ($failureText) {
+            $hintLines = @($failureText -split "`r?`n" | Select-Object -First 8)
+            foreach ($line in $hintLines) { $hints += ('git said: ' + [string]$line) }
+        }
+        throw (New-BranchException -Message ("merge into '$Target' failed; NOTHING was changed") -Code 4 -Hints $hints)
+    }
+    $oldShort = $OrigTip
+    if ($oldShort.Length -gt 12) { $oldShort = $oldShort.Substring(0, 12) }
+    return [pscustomobject]@{
+        Target = $Target
+        OldTip = $OrigTip
+        NewTip = $newTip
+        Merged = @($merged)
+        UpToDate = @($upToDate)
+    }
+}
+
+function New-LocalBranchWithMerge {
+    <#
+    .SYNOPSIS
+      Creates the local branch Name at From and (optionally) auto-merges
+      Sources into it.  Atomic: if any merge fails the new branch is deleted;
+      if a base/source cannot be resolved the branch is not created at all.
+      Returns {Name, Base, BaseKind, BaseCommit, Tip, Merged, UpToDate,
+      Warnings, OldTip}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$From,
+        [string[]]$Sources = @()
+    )
+    $branchName = ([string]$Name).Trim()
+    if (-not (Test-BranchNameValid -Name $branchName)) {
+        throw (New-BranchException -Message ("invalid branch name: $branchName") -Code 2 -Hints @('Use [A-Za-z0-9._/-], no "..", no leading "-"/"."/"/", no trailing "/", not HEAD.'))
+    }
+    $baseSpec = ([string]$From).Trim()
+    if (-not $baseSpec) {
+        throw (New-BranchException -Message 'no base branch was given for the new branch' -Code 2 -Hints @('Pass -Base / --from BASE (for example 2022 or origin/2022).'))
+    }
+    $sourceList = @()
+    foreach ($item in @($Sources)) {
+        foreach ($part in @(([string]$item) -split ',')) {
+            $trimmed = ([string]$part).Trim()
+            if ($trimmed) { $sourceList += $trimmed }
+        }
+    }
+    $script:NewBranchResult = $null
+    $result = Invoke-WithBranchLock -BranchRepoPath $BranchRepoPath -ScriptBlock {
+        [void](Initialize-BranchRepository -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl)
+        $warnings = @()
+        $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+        $localNames = @($local | ForEach-Object { [string]$_.Name })
+        foreach ($existing in $localNames) {
+            if ([string]::Equals($existing, $branchName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw (New-BranchException -Message ("local branch '$branchName' already exists in $BranchRepoPath") -Code 2 -Hints @('Choose another name, or build it with --branch/''Source branch''. '))
+            }
+        }
+        $conflict = Get-BranchHierarchyConflict -Name $branchName -LocalNames $localNames
+        if ($conflict) {
+            throw (New-BranchException -Message ("cannot create local branch '$branchName': it conflicts with existing local branch '$conflict' (branch names form a hierarchy)") -Code 2 -Hints @("Choose a name that is not a parent/child of an existing local branch, for example '${branchName}-new'."))
+        }
+        $remoteProbe = Test-RemoteBranchExists -GitExe $GitExe -RepoUrl $RepoUrl -Name $branchName
+        if ($remoteProbe.Status -eq 'exists') {
+            throw (New-BranchException -Message ("a remote branch named '$branchName' already exists in $RepoUrl") -Code 2 -Hints @("Choose another local name (for example '${branchName}-local'): a local branch with the same name would shadow the remote branch when building."))
+        }
+        if ($remoteProbe.Status -eq 'error') {
+            $warnings += ("could not check whether a remote branch named '$branchName' exists ($($remoteProbe.Error)); creating the local branch anyway")
+        }
+        # Resolve the base and ALL sources BEFORE creating anything: a missing
+        # source must leave no new branch behind.
+        $base = Resolve-BranchSource -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Spec $baseSpec
+        $resolvedSources = @()
+        foreach ($source in $sourceList) {
+            if ([string]::Equals($source, $branchName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw (New-BranchException -Message ("cannot merge branch '$branchName' into itself") -Code 2)
+            }
+            $resolvedSources += (Resolve-BranchSource -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Spec $source)
+        }
+        # Merge commits need a git identity; report it BEFORE creating the
+        # branch so the clear error leaves no new branch behind.
+        if (@($resolvedSources).Count -gt 0) {
+            $ident = Invoke-BranchGit -GitExe $GitExe -Arguments @('var', 'GIT_COMMITTER_IDENT') -WorkingDirectory $BranchRepoPath
+            if ($ident.ExitCode -ne 0) {
+                throw (New-BranchException -Message 'git author identity is not configured; a merge that creates a commit needs user.name and user.email' -Code 4 -Hints @("Set them once with: git config --global user.name `"...`" ; git config --global user.email `"...`""))
+            }
+        }
+        $create = Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '--no-track', $branchName, $base.Ref) -WorkingDirectory $BranchRepoPath
+        if ($create.ExitCode -ne 0) {
+            throw (New-BranchException -Message ("cannot create local branch '$branchName' in $BranchRepoPath") -Code 4 -Hints @(('git said: ' + $create.Text.Trim()), ("Inspect the branch repository: git -C `"$BranchRepoPath`" branch -a")))
+        }
+        $tipResult = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', ("refs/heads/{0}^{{commit}}" -f $branchName)) -WorkingDirectory $BranchRepoPath
+        if ($tipResult.ExitCode -ne 0 -or -not $tipResult.Text.Trim()) {
+            throw (New-BranchException -Message ("local branch '$branchName' was created but cannot be read back from $BranchRepoPath") -Code 4)
+        }
+        $createdTip = $tipResult.Text.Trim()
+        $merged = @()
+        $upToDate = @()
+        $finalTip = $createdTip
+        if (@($resolvedSources).Count -gt 0) {
+            $mergeResult = Invoke-BranchMergeLoop -GitExe $GitExe -BranchRepoPath $BranchRepoPath -Target $branchName -ResolvedSources @($resolvedSources) -OrigTip $createdTip -DeleteOnFailure
+            $merged = @($mergeResult.Merged)
+            $upToDate = @($mergeResult.UpToDate)
+            $finalTip = [string]$mergeResult.NewTip
+        }
+        [pscustomobject]@{
+            Name = $branchName
+            Base = [string]$base.Name
+            BaseKind = [string]$base.Kind
+            BaseCommit = [string]$base.Commit
+            OldTip = $createdTip
+            Tip = $finalTip
+            Merged = @($merged)
+            UpToDate = @($upToDate)
+            Warnings = @($warnings)
+        }
+    }
+    return $result
+}
+
+function New-LocalBranch {
+    <#
+    .SYNOPSIS
+      Creates a local branch without merging (convenience wrapper around
+      New-LocalBranchWithMerge).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$From
+    )
+    return (New-LocalBranchWithMerge -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Name $Name -From $From -Sources @())
+}
+
+function Merge-BranchesIntoLocal {
+    <#
+    .SYNOPSIS
+      Auto-merges Sources (local and/or remote; 'origin/NAME' forces remote)
+      into the existing local branch Target.  Atomic: on a conflict or any
+      other failure Target is restored to its previous tip and no worktree /
+      partial merge is left behind.  Returns {Target, OldTip, NewTip, Merged,
+      UpToDate}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Target,
+        [string[]]$Sources = @()
+    )
+    $targetSpec = ([string]$Target).Trim()
+    if (-not $targetSpec) {
+        throw (New-BranchException -Message 'no target local branch was given' -Code 2 -Hints @('Create a local branch first.'))
+    }
+    if (-not (Test-BranchNameValid -Name $targetSpec)) {
+        throw (New-BranchException -Message ("invalid target branch name: $targetSpec") -Code 2)
+    }
+    $sourceList = @()
+    foreach ($item in @($Sources)) {
+        foreach ($part in @(([string]$item) -split ',')) {
+            $trimmed = ([string]$part).Trim()
+            if ($trimmed) { $sourceList += $trimmed }
+        }
+    }
+    if ($sourceList.Count -eq 0) {
+        throw (New-BranchException -Message 'no source branch was given to merge' -Code 2 -Hints @('Select at least one branch to merge.'))
+    }
+    $result = Invoke-WithBranchLock -BranchRepoPath $BranchRepoPath -ScriptBlock {
+        [void](Initialize-BranchRepository -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl)
+        $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+        $match = @($local | Where-Object { [string]::Equals([string]$_.Name, $targetSpec, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+        if ($match.Count -eq 0) {
+            throw (New-BranchException -Message ("'$targetSpec' is not a local branch in $BranchRepoPath") -Code 2 -Hints @(
+                    "Create it first (new branch from a base), or merge into a different local target.",
+                    'Only local branches can be merged into; remote branches are never modified.'
+                ))
+        }
+        $targetName = [string]$match[0].Name
+        $targetRef = 'refs/heads/' + $targetName
+        # Dedupe sources and refuse a plain self-merge (origin/TARGET is a
+        # different ref and is allowed: it updates the local branch from its
+        # remote counterpart).
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $unique = @()
+        foreach ($source in $sourceList) {
+            if ([string]::Equals($source, $targetName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw (New-BranchException -Message ("cannot merge branch '$targetName' into itself") -Code 2)
+            }
+            if ($seen.Add($source)) { $unique += $source }
+        }
+        # Merge commits need a git identity; report it before touching TARGET.
+        $ident = Invoke-BranchGit -GitExe $GitExe -Arguments @('var', 'GIT_COMMITTER_IDENT') -WorkingDirectory $BranchRepoPath
+        if ($ident.ExitCode -ne 0) {
+            throw (New-BranchException -Message 'git author identity is not configured; a merge that creates a commit needs user.name and user.email' -Code 4 -Hints @("Set them once with: git config --global user.name `"...`" ; git config --global user.email `"...`""))
+        }
+        # Never move a branch out from under a worktree the user is working in.
+        [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('worktree', 'prune') -WorkingDirectory $BranchRepoPath)
+        $checkedOutAt = Get-BranchWorktreeEntry -GitExe $GitExe -BranchRepoPath $BranchRepoPath -BranchRef $targetRef
+        if ($checkedOutAt) {
+            throw (New-BranchException -Message ("local branch '$targetName' is checked out in another worktree: $checkedOutAt") -Code 2 -Hints @(
+                    "Switch that worktree away from '$targetName' or remove it first, then merge again.",
+                    ("Inspect: git -C `"$BranchRepoPath`" worktree list"),
+                    'TARGET was not changed.'
+                ))
+        }
+        # Resolve/fetch every source BEFORE mutating TARGET.
+        $resolvedSources = @()
+        foreach ($source in $unique) {
+            $resolvedSources += (Resolve-BranchSource -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Spec $source)
+        }
+        $origResult = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', ("refs/heads/{0}^{{commit}}" -f $targetName)) -WorkingDirectory $BranchRepoPath
+        if ($origResult.ExitCode -ne 0 -or -not $origResult.Text.Trim()) {
+            throw (New-BranchException -Message ("cannot read the current tip of local branch '$targetName'") -Code 4)
+        }
+        $origTip = $origResult.Text.Trim()
+        $mergeResult = Invoke-BranchMergeLoop -GitExe $GitExe -BranchRepoPath $BranchRepoPath -Target $targetName -ResolvedSources @($resolvedSources) -OrigTip $origTip
+        $final = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', ("refs/heads/{0}^{{commit}}" -f $targetName)) -WorkingDirectory $BranchRepoPath
+        if ($final.ExitCode -ne 0 -or $final.Text.Trim() -ne [string]$mergeResult.NewTip) {
+            throw (New-BranchException -Message ("local branch '$targetName' does not point at the merged commit after cleanup") -Code 4 -Hints @(
+                    ("expected " + ([string]$mergeResult.NewTip)), ("found " + $final.Text.Trim())
+                ))
+        }
+        [pscustomobject]@{
+            Target = $targetName
+            OldTip = $origTip
+            NewTip = [string]$mergeResult.NewTip
+            Merged = @($mergeResult.Merged)
+            UpToDate = @($mergeResult.UpToDate)
+        }
+    }
+    return $result
+}

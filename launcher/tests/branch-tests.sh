@@ -19,6 +19,18 @@
 #     target refused, source == target refused, no sources refused, missing
 #     source, missing git identity, lock busy (exit 75), merge needs no remote,
 #     and a merged local branch can be merged further / used as a source;
+#   * one-step --create-branch NAME [--from BASE] [--merge SOURCE ...] (v0.0028):
+#     local/remote/origin sources, CLI order, fast-forward + merge commits,
+#     already-up-to-date, identical-string dedupe vs origin/NAME + NAME,
+#     byte-identical no-merge output, atomic conflict (new branch deleted again,
+#     exit 4, "new branch was removed and NOTHING was changed", no worktree/
+#     markers/ref changes/origin writes, base + sources untouched), missing or
+#     unresolvable base/source (exit 4, branch never created, "not created"
+#     hint), self-source exit 2 before repo/lock/name checks, remote-name
+#     collision with origin/NEW, origin/NEW missing (exit 4, not self-merge),
+#     lock 75 with no branch, missing identity (even when all merges would be
+#     up to date; plain create needs none), --merge usage errors, and
+#     --help/env-template wording;
 #   * build integration with a fake pipeline: local branch build passes
 #     --source <mirror> --branch <local> --ref <local>, mirror comes from
 #     M2TW_BRANCH_REPO with HEAD == local tip, works when origin has no such
@@ -589,6 +601,15 @@ done
 expect_grep '--help documents the create/merge local-only behaviour' 'nothing is pushed' "$OUT"
 expect_grep '--help documents the atomic auto-merge behaviour' 'auto-merge only' "$OUT"
 expect_grep '--help documents --ref being passed to the pipeline' '--ref' "$OUT"
+# v0.0028 one-step create+merge
+expect_grep_fixed '--help documents create+merge in one step' '--create-branch NAME [--from BASE] [--merge SOURCE ...]' "$OUT"
+expect_grep_fixed '--help says the sources are merged in one step' 'one step' "$OUT"
+expect_grep_fixed '--help says a failed merge deletes the new branch' 'new branch is deleted' "$OUT"
+expect_grep_fixed '--help says a missing source means the branch is not created' 'not created' "$OUT"
+expect_grep_fixed '--help says origin/NAME is not a self-merge' 'not a self-merge' "$OUT"
+expect_grep_fixed '--help mentions origin/NAME sources' 'origin/NAME' "$OUT"
+expect_grep_fixed 'env template documents create+merge' '--create-branch NAME [--from BASE] [--merge SOURCE ...]' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template says a merge conflict deletes the new branch' 'deletes the new branch' "$LAUNCHER_DIR/m2tw-latest-build.env"
 
 # ===========================================================================
 # 2. --branch-list
@@ -1554,6 +1575,455 @@ for bad in foo foo/bar/baz bb/child; do
 done
 expect_eq 'hierarchy collisions change no branch-repo refs' "$refs_before" "$(branch_refs)"
 expect_eq 'hierarchy collisions do not write to origin' "$up_before" "$(upstream_refs)"
+
+# ===========================================================================
+# 4c. one-step --create-branch NAME [--from BASE] [--merge SOURCE ...]
+# ===========================================================================
+printf '\n--- one-step --create-branch --merge ---\n'
+
+# --- clean create+merge: FF source + already-up-to-date source, exact output --
+new_case create-merge-clean
+expect_ok 'fixture: create-merge local loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+loc_tip=$(branch_tip loc)
+base_tip=$(upstream_tip 2022)
+up_before=$(upstream_refs)
+run_l --create-branch feat --from 2022 --merge loc --merge 2022 >"$CASE/create-merge.log" 2>&1
+rc=$?
+OUT="$CASE/create-merge.log"
+expect_eq 'create+merge clean exits 0' 0 "$rc"
+feat_tip=$(branch_tip feat)
+expect_eq 'create+merge fast-forwards the new branch to the source tip' "$loc_tip" "$feat_tip"
+expect_eq 'create+merge fast-forward records no merge commit' 0 "$(git -C "$BR" rev-list --merges --count feat 2>/dev/null || echo 0)"
+expect_eq 'create+merge new branch contains the merged content' 'loc content' "$(git -C "$BR" show feat:loc.txt 2>/dev/null)"
+expect_eq 'create+merge new branch contains the base content' 'base content' "$(git -C "$BR" show feat:base.txt 2>/dev/null)"
+expect_ancestor 'create+merge merged source tip is an ancestor of the new branch' "$loc_tip" feat
+expect_grep_fixed 'create+merge prints the created line' "created local branch 'feat' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})" "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge prints the merged source line' "source 'loc': merged" "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge prints the up-to-date source line' "source '2022': already up to date" "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge summary names the new branch' "merged 1 source(s) into new branch 'feat' (1 already up to date)" "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge prints the merged detail line' '  merged: loc' "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge prints the up-to-date detail line' '  already up to date: 2022' "$CASE/create-merge.log"
+expect_grep_fixed 'create+merge prints the new tip' "new tip: ${feat_tip:0:12}" "$CASE/create-merge.log"
+expect_no_grep 'create+merge new tip has no (was ...) suffix' '\(was ' "$CASE/create-merge.log"
+expect_eq 'create+merge local-only line is last' "[m2tw] local only: nothing was pushed. Build it with: m2tw-latest-build --branch 'feat'" "$(tail -n 1 "$CASE/create-merge.log")"
+expect_eq 'create+merge new branch has no branch.<name>.remote tracking' '' "$(git -C "$BR" config --get branch.feat.remote 2>/dev/null || true)"
+expect_eq 'create+merge new branch has no branch.<name>.merge tracking' '' "$(git -C "$BR" config --get branch.feat.merge 2>/dev/null || true)"
+if git -C "$BR" rev-parse --abbrev-ref 'feat@{upstream}' >/dev/null 2>&1; then
+    fail 'create+merge new branch has no upstream'
+else
+    pass 'create+merge new branch has no upstream'
+fi
+expect_eq 'create+merge does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge clean'
+
+# --- sources merge in CLI order; non-FF merge commit message ------------------
+new_case create-merge-nonff
+expect_ok 'fixture: create-merge-nonff loc1' run_l --create-branch loc1 --from 2022
+add_local_commit loc1 loc1.txt 'loc1 content' 'loc1 commit'
+loc1_tip=$(branch_tip loc1)
+expect_ok 'fixture: create-merge-nonff loc2' run_l --create-branch loc2 --from 2022
+add_local_commit loc2 loc2.txt 'loc2 content' 'loc2 commit'
+loc2_tip=$(branch_tip loc2)
+base_tip=$(upstream_tip 2022)
+up_before=$(upstream_refs)
+run_l --create-branch feat --from 2022 --merge loc2 --merge loc1 >"$CASE/nonff.log" 2>&1
+rc=$?
+OUT="$CASE/nonff.log"
+expect_eq 'create+merge two diverged sources exits 0' 0 "$rc"
+feat_tip=$(branch_tip feat)
+expect_grep_fixed 'create+merge prints the created line at the base tip' "created local branch 'feat' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})" "$CASE/nonff.log"
+expect_grep_fixed 'create+merge prints the first source in CLI order as merged' "source 'loc2': merged" "$CASE/nonff.log"
+expect_grep_fixed 'create+merge prints the second source as merged' "source 'loc1': merged" "$CASE/nonff.log"
+expect_grep_fixed 'create+merge prints the merged sources in CLI order' '  merged: loc2 loc1' "$CASE/nonff.log"
+expect_grep_fixed 'create+merge counts both merged sources' "merged 2 source(s) into new branch 'feat' (0 already up to date)" "$CASE/nonff.log"
+expect_no_grep 'create+merge omits the empty up-to-date detail line' 'already up to date:' "$CASE/nonff.log"
+expect_grep_fixed 'create+merge prints the new merged tip' "new tip: ${feat_tip:0:12}" "$CASE/nonff.log"
+expect_eq 'create+merge makes a merge commit for the second source with the resolved name' "Merge branch 'loc1' into feat" "$(git -C "$BR" log -1 --format='%s' feat 2>/dev/null)"
+expect_eq 'create+merge new branch contains loc1 content' 'loc1 content' "$(git -C "$BR" show feat:loc1.txt 2>/dev/null)"
+expect_eq 'create+merge new branch contains loc2 content' 'loc2 content' "$(git -C "$BR" show feat:loc2.txt 2>/dev/null)"
+expect_ancestor 'create+merge first source tip is an ancestor of the new branch' "$loc2_tip" feat
+expect_ancestor 'create+merge second source tip is an ancestor of the new branch' "$loc1_tip" feat
+expect_eq 'create+merge two sources produces one merge commit' 1 "$(git -C "$BR" rev-list --merges --count feat 2>/dev/null || echo 0)"
+expect_eq 'create+merge does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge two diverged sources'
+
+# --- all sources already up to date: new branch stays at the base tip --------
+new_case create-merge-uptodate
+base_tip=$(upstream_tip 2022)
+up_before=$(upstream_refs)
+run_l --create-branch feat --from 2022 --merge 2022 >"$CASE/uptodate.log" 2>&1
+rc=$?
+OUT="$CASE/uptodate.log"
+expect_eq 'create+merge all up to date exits 0' 0 "$rc"
+expect_eq 'create+merge all up to date leaves the new branch at the base tip' "$base_tip" "$(branch_tip feat)"
+expect_grep_fixed 'create+merge all up to date prints the source line' "source '2022': already up to date" "$CASE/uptodate.log"
+expect_grep_fixed 'create+merge all up to date summary counts 0 merged and 1 up to date' "merged 0 source(s) into new branch 'feat' (1 already up to date)" "$CASE/uptodate.log"
+expect_grep_fixed 'create+merge all up to date prints the up-to-date detail line' '  already up to date: 2022' "$CASE/uptodate.log"
+expect_no_grep 'create+merge all up to date omits the empty merged detail line' 'merged: ' "$CASE/uptodate.log"
+expect_grep_fixed 'create+merge all up to date prints the base tip as the new tip' "new tip: ${base_tip:0:12}" "$CASE/uptodate.log"
+expect_no_grep 'create+merge all up to date new tip has no (was ...) suffix' '\(was ' "$CASE/uptodate.log"
+expect_eq 'create+merge all up to date local-only line is last' "[m2tw] local only: nothing was pushed. Build it with: m2tw-latest-build --branch 'feat'" "$(tail -n 1 "$CASE/uptodate.log")"
+expect_eq 'create+merge all up to date does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge all up to date'
+
+# --- origin/NAME source prints the resolved name; only identical strings dedupe
+new_case create-merge-origin-source
+base_gamma=$(upstream_tip gamma)
+beta_tip=$(upstream_tip beta)
+up_before=$(upstream_refs)
+run_l --create-branch feat --from gamma --merge origin/beta >"$CASE/origin-source.log" 2>&1
+rc=$?
+OUT="$CASE/origin-source.log"
+expect_eq 'create+merge with an origin/ source exits 0' 0 "$rc"
+expect_grep_fixed 'create+merge origin/ source prints the resolved name' "source 'beta': merged" "$CASE/origin-source.log"
+expect_no_grep 'create+merge origin/ source does not print origin/ in the source line' "source 'origin/beta'" "$CASE/origin-source.log"
+expect_grep_fixed 'create+merge origin/ source summary' "merged 1 source(s) into new branch 'feat' (0 already up to date)" "$CASE/origin-source.log"
+expect_grep_fixed 'create+merge origin/ source merged detail' '  merged: beta' "$CASE/origin-source.log"
+expect_no_grep 'create+merge origin/ source omits the empty up-to-date detail line' 'already up to date:' "$CASE/origin-source.log"
+expect_eq 'create+merge origin/ source merge commit uses the resolved name' "Merge branch 'beta' into feat" "$(git -C "$BR" log -1 --format='%s' feat 2>/dev/null)"
+expect_eq 'create+merge origin/ source new branch has beta content' 'beta content' "$(git -C "$BR" show feat:beta.txt 2>/dev/null)"
+expect_eq 'create+merge origin/ source new branch has gamma base content' 'gamma content' "$(git -C "$BR" show feat:gamma.txt 2>/dev/null)"
+expect_ancestor 'create+merge origin/ source beta tip is an ancestor' "$beta_tip" feat
+expect_ancestor 'create+merge origin/ source gamma base tip is an ancestor' "$base_gamma" feat
+if [ "$(branch_tip feat)" != "$beta_tip" ]; then
+    pass 'create+merge origin/ source into a diverged base creates a merge commit'
+else
+    fail 'create+merge origin/ source into a diverged base creates a merge commit'
+fi
+expect_eq 'create+merge origin/ source does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge origin/ source'
+
+run_l --create-branch feat2 --from 2022 --merge origin/beta --merge beta >"$CASE/dedupe.log" 2>&1
+rc=$?
+OUT="$CASE/dedupe.log"
+expect_eq 'create+merge origin/beta + beta (different source strings) exits 0' 0 "$rc"
+expect_eq 'create+merge origin/beta + beta prints two source lines' 2 "$(grep -cF "source 'beta':" "$CASE/dedupe.log" 2>/dev/null || true)"
+expect_grep_fixed 'create+merge origin/beta + beta first source is merged' "source 'beta': merged" "$CASE/dedupe.log"
+expect_grep_fixed 'create+merge origin/beta + beta second source is already up to date' "source 'beta': already up to date" "$CASE/dedupe.log"
+expect_grep_fixed 'create+merge origin/beta + beta summary counts 1 merged and 1 up to date' "merged 1 source(s) into new branch 'feat2' (1 already up to date)" "$CASE/dedupe.log"
+expect_grep_fixed 'create+merge origin/beta + beta merged detail' '  merged: beta' "$CASE/dedupe.log"
+expect_grep_fixed 'create+merge origin/beta + beta up-to-date detail' '  already up to date: beta' "$CASE/dedupe.log"
+expect_eq 'create+merge origin/beta + beta fast-forwards to the remote beta tip' "$beta_tip" "$(branch_tip feat2)"
+expect_eq 'create+merge origin/beta + beta new branch has beta content' 'beta content' "$(git -C "$BR" show feat2:beta.txt 2>/dev/null)"
+expect_eq 'create+merge origin/beta + beta does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge origin/beta + beta'
+
+# identical source strings are deduplicated (merged once)
+run_l --create-branch feat3 --from 2022 --merge beta --merge beta >"$CASE/dedupe-identical.log" 2>&1
+rc=$?
+OUT="$CASE/dedupe-identical.log"
+expect_eq 'create+merge with identical source strings exits 0' 0 "$rc"
+expect_eq 'create+merge identical source strings print one source line' 1 "$(grep -cF "source 'beta':" "$CASE/dedupe-identical.log" 2>/dev/null || true)"
+expect_grep_fixed 'create+merge identical source strings summary counts 1 merged and 0 up to date' "merged 1 source(s) into new branch 'feat3' (0 already up to date)" "$CASE/dedupe-identical.log"
+expect_grep_fixed 'create+merge identical source strings merged detail' '  merged: beta' "$CASE/dedupe-identical.log"
+expect_no_grep 'create+merge identical source strings omit the empty up-to-date detail line' 'already up to date:' "$CASE/dedupe-identical.log"
+expect_eq 'create+merge identical source strings fast-forward to the remote beta tip' "$beta_tip" "$(branch_tip feat3)"
+expect_eq 'create+merge identical source strings do not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge identical source strings'
+
+# --- atomic conflict: the new branch is deleted again, nothing is changed ----
+new_case create-merge-conflict
+expect_ok 'fixture: create-merge base_mod' run_l --create-branch base_mod --from 2022
+add_local_commit base_mod base.txt 'base mod content' 'base mod commit'
+base_mod_tip=$(branch_tip base_mod)
+expect_ok 'fixture: create-merge c_clean' run_l --create-branch c_clean --from 2022
+add_local_commit c_clean clean.txt 'clean content' 'c_clean commit'
+clean_tip=$(branch_tip c_clean)
+expect_ok 'fixture: create-merge c_conflict' run_l --create-branch c_conflict --from 2022
+add_local_commit c_conflict base.txt 'conflicting change' 'c_conflict commit'
+conflict_tip=$(branch_tip c_conflict)
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+run_l --create-branch bad --from base_mod --merge c_clean --merge c_conflict >"$CASE/conflict.log" 2>&1
+rc=$?
+OUT="$CASE/conflict.log"
+expect_eq 'create+merge with a conflict exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge conflict output shows the earlier clean source merged' "source 'c_clean': merged" "$CASE/conflict.log"
+expect_grep_fixed 'create+merge conflict names the failed source and the new branch' "auto-merge failed for source 'c_conflict' into new branch 'bad'" "$CASE/conflict.log"
+expect_grep_fixed 'create+merge conflict title says the new branch was removed' 'the new branch was removed and NOTHING was changed' "$CASE/conflict.log"
+expect_grep_fixed 'create+merge conflict rollback hint says the new branch was removed again' "New local branch 'bad' was removed again; nothing was changed." "$CASE/conflict.log"
+expect_grep_fixed 'create+merge conflict hint says only clean merges are performed' 'Only clean/auto-merge-able merges are performed' "$CASE/conflict.log"
+expect_grep_fixed 'create+merge conflict hint points at --branch-list' 'Inspect the source branch: m2tw-latest-build --branch-list' "$CASE/conflict.log"
+expect_grep 'create+merge conflict output includes the git merge output' 'CONFLICT|Merge conflict' "$CASE/conflict.log"
+if git -C "$BR" show-ref --verify refs/heads/bad >/dev/null 2>&1; then
+    fail 'create+merge conflict removes the new branch'
+else
+    pass 'create+merge conflict removes the new branch'
+fi
+expect_eq 'create+merge conflict leaves the base branch tip unchanged' "$base_mod_tip" "$(branch_tip base_mod)"
+expect_eq 'create+merge conflict leaves the clean source tip unchanged' "$clean_tip" "$(branch_tip c_clean)"
+expect_eq 'create+merge conflict leaves the conflicting source tip unchanged' "$conflict_tip" "$(branch_tip c_conflict)"
+if git -C "$BR" cat-file -e base_mod:clean.txt 2>/dev/null; then
+    fail 'create+merge conflict discards the earlier clean source content from the remaining branches'
+else
+    pass 'create+merge conflict discards the earlier clean source content from the remaining branches'
+fi
+expect_eq 'create+merge conflict changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge conflict does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge conflict rollback'
+
+# a single conflicting source is equally atomic
+run_l --create-branch bad2 --from base_mod --merge c_conflict >"$CASE/conflict-single.log" 2>&1
+rc=$?
+OUT="$CASE/conflict-single.log"
+expect_eq 'create+merge with a single conflicting source exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge single conflict names the failed source and new branch' "auto-merge failed for source 'c_conflict' into new branch 'bad2'" "$CASE/conflict-single.log"
+expect_grep_fixed 'create+merge single conflict says the new branch was removed again' "New local branch 'bad2' was removed again; nothing was changed." "$CASE/conflict-single.log"
+if git -C "$BR" show-ref --verify refs/heads/bad2 >/dev/null 2>&1; then
+    fail 'create+merge single conflict removes the new branch'
+else
+    pass 'create+merge single conflict removes the new branch'
+fi
+expect_eq 'create+merge single conflict changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_merge_clean 'create+merge single conflict rollback'
+
+# --- missing/unresolvable source: the new branch is not created at all ------
+new_case create-merge-missing
+expect_ok 'fixture: create-merge-missing loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+run_l --create-branch miss --from 2022 --merge loc --merge no-such >"$CASE/missing-source.log" 2>&1
+rc=$?
+OUT="$CASE/missing-source.log"
+expect_eq 'create+merge with a missing source exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge missing source reports the missing branch' "branch 'no-such' was not found" "$CASE/missing-source.log"
+expect_grep_fixed 'create+merge missing source hints at --branch-list' 'List branches with: m2tw-latest-build --branch-list' "$CASE/missing-source.log"
+expect_grep_fixed 'create+merge missing source hints at creating from an existing base' 'Create a local branch from an existing base first: --create-branch NAME --from BASE' "$CASE/missing-source.log"
+expect_grep_fixed 'create+merge missing source says the new branch was not created' "New local branch 'miss' was not created." "$CASE/missing-source.log"
+expect_no_grep 'create+merge missing source does not merge the earlier clean source' "source 'loc'" "$CASE/missing-source.log"
+if git -C "$BR" show-ref --verify refs/heads/miss >/dev/null 2>&1; then
+    fail 'create+merge missing source creates no new branch'
+else
+    pass 'create+merge missing source creates no new branch'
+fi
+expect_eq 'create+merge missing source changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge missing source does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge missing source'
+
+run_l --create-branch missbase --from no-such-base --merge loc >"$CASE/missing-base.log" 2>&1
+rc=$?
+OUT="$CASE/missing-base.log"
+expect_eq 'create+merge with a missing base exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge missing base reports the missing branch' "branch 'no-such-base' was not found" "$CASE/missing-base.log"
+expect_grep_fixed 'create+merge missing base says the new branch was not created' "New local branch 'missbase' was not created." "$CASE/missing-base.log"
+if git -C "$BR" show-ref --verify refs/heads/missbase >/dev/null 2>&1; then
+    fail 'create+merge missing base creates no new branch'
+else
+    pass 'create+merge missing base creates no new branch'
+fi
+expect_eq 'create+merge missing base changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge missing base does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge missing base'
+
+REPO_URL="$CASE/no-such-remote"
+run_l --create-branch missremote --from loc --merge origin/2022 >"$CASE/missing-remote.log" 2>&1
+rc=$?
+OUT="$CASE/missing-remote.log"
+expect_eq 'create+merge with an unreachable remote source exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge unreachable remote reports the query failure' "cannot query the remote repository for branch '2022'" "$CASE/missing-remote.log"
+expect_grep_fixed 'create+merge unreachable remote says the new branch was not created' "New local branch 'missremote' was not created." "$CASE/missing-remote.log"
+if git -C "$BR" show-ref --verify refs/heads/missremote >/dev/null 2>&1; then
+    fail 'create+merge unreachable remote creates no new branch'
+else
+    pass 'create+merge unreachable remote creates no new branch'
+fi
+expect_eq 'create+merge unreachable remote changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge unreachable remote does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge unreachable remote'
+
+# a fetch failure while resolving the base/source also says "not created"
+REPO_URL=""
+FAKEBIN="$CASE/fakebin"
+mkdir -p "$FAKEBIN"
+REAL_GIT=$(command -v git)
+cat >"$FAKEBIN/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+    if [ "\$a" = fetch ]; then
+        printf 'fatal: simulated fetch failure\n' >&2
+        exit 128
+    fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$FAKEBIN/git"
+EXTRA_ENV=(PATH="$FAKEBIN:$PATH")
+run_l --create-branch missfetch --from 2022 --merge loc >"$CASE/fetch-failure.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/fetch-failure.log"
+expect_eq 'create+merge with a fetch failure exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge fetch failure reports the failed fetch' "cannot fetch remote branch '2022'" "$CASE/fetch-failure.log"
+expect_grep_fixed 'create+merge fetch failure says the new branch was not created' "New local branch 'missfetch' was not created." "$CASE/fetch-failure.log"
+if git -C "$BR" show-ref --verify refs/heads/missfetch >/dev/null 2>&1; then
+    fail 'create+merge fetch failure creates no new branch'
+else
+    pass 'create+merge fetch failure creates no new branch'
+fi
+expect_eq 'create+merge fetch failure changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge fetch failure does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge fetch failure'
+
+# --- refusals: self-source, invalid source, usage errors --------------------
+new_case create-merge-refusals
+up_before=$(upstream_refs)
+# plain self-source validation runs before lock/ensure/name checks: nothing is created
+expect_rc 'create+merge with the new branch as its own source is refused' 2 run_l --create-branch selfy --from 2022 --merge selfy
+expect_grep_fixed 'create+merge self-source refusal says self merge' "cannot merge branch 'selfy' into itself" "$OUT"
+expect_no_file 'create+merge self-source refusal creates no branch repository' "$BR"
+expect_no_file 'create+merge self-source refusal creates no lock' "${BR}.lock"
+expect_eq 'create+merge self-source refusal leaves the state dir untouched' '' "$(ls -A "$ST" 2>/dev/null)"
+expect_no_merge_temp 'create+merge self-source refusal leaves no temp worktree'
+
+# invalid source name is refused before any repo/lock
+expect_rc 'create+merge with an invalid source name is refused' 2 run_l --create-branch badsrc --from 2022 --merge 'bad..x'
+expect_grep_fixed 'create+merge invalid source refusal names the source' 'invalid source branch name: bad..x' "$OUT"
+expect_no_file 'create+merge invalid source refusal creates no branch repository' "$BR"
+expect_no_file 'create+merge invalid source refusal creates no lock' "${BR}.lock"
+
+# --merge usage errors (changed message) and unchanged combinations
+expect_rc '--merge without --create-branch/--merge-into is still refused' 2 run_l --merge 2022
+expect_grep_fixed '--merge misuse names both valid commands' '--merge is only valid with --create-branch or --merge-into' "$OUT"
+expect_rc '--branch-list --merge is refused' 2 run_l --branch-list --merge 2022
+expect_grep_fixed '--branch-list --merge misuse names both valid commands' '--merge is only valid with --create-branch or --merge-into' "$OUT"
+expect_rc '--from with --merge-into is still refused' 2 run_l --merge-into t --from 2022 --merge 2022
+expect_grep_fixed '--from with --merge-into error is unchanged' '--from is only valid with --create-branch' "$OUT"
+expect_rc '--branch with --create-branch is still refused' 2 run_l --branch 2022 --create-branch x --from 2022
+expect_grep_fixed '--branch with --create-branch error is unchanged' '--branch/--branches cannot be combined with --create-branch' "$OUT"
+expect_rc '--merge-into without --merge is still refused' 2 run_l --merge-into t
+expect_no_file 'usage refusals create no branch repository' "$BR"
+
+# self-source validation beats the "already exists" name check
+expect_ok 'fixture: create-merge existing' run_l --create-branch existing --from 2022
+existing_tip=$(branch_tip existing)
+expect_rc 'create+merge existing + self-source is refused as a self-merge' 2 run_l --create-branch existing --from 2022 --merge existing
+expect_grep_fixed 'create+merge existing + self-source says self merge' "cannot merge branch 'existing' into itself" "$OUT"
+expect_no_grep 'create+merge existing + self-source is not the already-exists error' 'already exists' "$OUT"
+expect_eq 'create+merge existing + self-source leaves the existing tip unchanged' "$existing_tip" "$(branch_tip existing)"
+expect_eq 'create+merge existing + self-source does not write to origin' "$up_before" "$(upstream_refs)"
+
+# --- origin/NEW-NAME: remote-name collision still beats source resolution ----
+new_case create-merge-origin-collision clone-upstream
+add_upstream_branch foo 2022 foo-remote.txt 'remote foo content' 'remote foo commit'
+up_before=$(upstream_refs)
+run_l --create-branch foo --from 2022 --merge origin/foo >"$CASE/collision.log" 2>&1
+rc=$?
+OUT="$CASE/collision.log"
+expect_eq 'create+merge origin/NEW with remote NEW existing fails with the collision (exit 2)' 2 "$rc"
+expect_grep_fixed 'create+merge origin/NEW collision reports the existing remote branch' "a remote branch named 'foo' already exists" "$CASE/collision.log"
+expect_grep_fixed 'create+merge origin/NEW collision names the repo url' "$UP" "$CASE/collision.log"
+expect_no_grep 'create+merge origin/NEW collision does not report a missing source' 'was not found' "$CASE/collision.log"
+if git -C "$BR" show-ref --verify refs/heads/foo >/dev/null 2>&1; then
+    fail 'create+merge origin/NEW collision creates no new branch'
+else
+    pass 'create+merge origin/NEW collision creates no new branch'
+fi
+expect_eq 'create+merge origin/NEW collision does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge origin/NEW collision'
+
+# --- origin/NEW-NAME with no remote NEW: exit 4 "not found", not self-merge ---
+new_case create-merge-origin-missing
+up_before=$(upstream_refs)
+run_l --create-branch foo --from 2022 --merge origin/foo >"$CASE/origin-missing.log" 2>&1
+rc=$?
+OUT="$CASE/origin-missing.log"
+expect_eq 'create+merge origin/NEW with no remote NEW exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge origin/NEW missing reports the missing source' "branch 'foo' was not found" "$CASE/origin-missing.log"
+expect_grep_fixed 'create+merge origin/NEW missing says the new branch was not created' "New local branch 'foo' was not created." "$CASE/origin-missing.log"
+expect_no_grep 'create+merge origin/NEW missing is not rejected as a self-merge' 'into itself' "$CASE/origin-missing.log"
+if git -C "$BR" show-ref --verify refs/heads/foo >/dev/null 2>&1; then
+    fail 'create+merge origin/NEW missing creates no new branch'
+else
+    pass 'create+merge origin/NEW missing creates no new branch'
+fi
+expect_eq 'create+merge origin/NEW missing does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge origin/NEW missing'
+
+# --- lock busy: exit 75, no new branch ---------------------------------------
+new_case create-merge-lock
+expect_ok 'fixture: create-merge-lock loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'lock content'
+refs_before=$(branch_refs)
+exec 8>"${BR}.lock"
+if flock -n 8; then
+    run_l --create-branch locked --from 2022 --merge loc >"$CASE/lock.log" 2>&1
+    rc=$?
+    OUT="$CASE/lock.log"
+    expect_eq 'create+merge exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'create+merge busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/lock.log"
+    if git -C "$BR" show-ref --verify refs/heads/locked >/dev/null 2>&1; then
+        fail 'create+merge busy-lock creates no new branch'
+    else
+        pass 'create+merge busy-lock creates no new branch'
+    fi
+    expect_eq 'create+merge busy-lock changes no branch-repo refs' "$refs_before" "$(branch_refs)"
+    expect_merge_clean 'create+merge busy-lock refusal'
+else
+    fail 'fixture: could not hold the branch-repository lock for create+merge'
+fi
+exec 8>&-
+
+# --- missing identity: exit 4, no branch (even for up-to-date merges) --------
+new_case create-merge-identity
+expect_ok 'fixture: create-merge-identity loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'identity content'
+refs_before=$(branch_refs)
+up_before=$(upstream_refs)
+EXTRA_ENV=(
+    GIT_AUTHOR_NAME=
+    GIT_AUTHOR_EMAIL=
+    GIT_COMMITTER_NAME=
+    GIT_COMMITTER_EMAIL=
+    GIT_CONFIG_NOSYSTEM=1
+    GIT_CONFIG_GLOBAL=/dev/null
+)
+run_l --create-branch feats --from 2022 --merge loc >"$CASE/identity.log" 2>&1
+rc=$?
+OUT="$CASE/identity.log"
+expect_eq 'create+merge without a git identity exits 4' 4 "$rc"
+expect_grep_i 'create+merge missing-identity failure explains the identity' 'identity|user\.name|user\.email' "$CASE/identity.log"
+if git -C "$BR" show-ref --verify refs/heads/feats >/dev/null 2>&1; then
+    fail 'create+merge missing-identity failure creates no new branch'
+else
+    pass 'create+merge missing-identity failure creates no new branch'
+fi
+expect_eq 'create+merge missing-identity failure changes no refs' "$refs_before" "$(branch_refs)"
+expect_eq 'create+merge missing-identity failure does not write to origin' "$up_before" "$(upstream_refs)"
+expect_merge_clean 'create+merge missing-identity failure'
+
+run_l --create-branch feats2 --from 2022 --merge 2022 >"$CASE/identity-uptodate.log" 2>&1
+rc=$?
+OUT="$CASE/identity-uptodate.log"
+expect_eq 'create+merge all-up-to-date still requires a git identity (exit 4)' 4 "$rc"
+expect_grep_i 'create+merge all-up-to-date identity failure explains the identity' 'identity|user\.name|user\.email' "$CASE/identity-uptodate.log"
+if git -C "$BR" show-ref --verify refs/heads/feats2 >/dev/null 2>&1; then
+    fail 'create+merge all-up-to-date identity failure creates no new branch'
+else
+    pass 'create+merge all-up-to-date identity failure creates no new branch'
+fi
+expect_eq 'create+merge all-up-to-date identity failure changes no refs' "$refs_before" "$(branch_refs)"
+
+# plain create (no --merge) still needs no git identity
+run_l --create-branch noident --from 2022 >"$CASE/noident.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/noident.log"
+expect_eq 'plain --create-branch (no --merge) needs no git identity' 0 "$rc"
+expect_eq 'plain --create-branch created the branch without an identity' "$(upstream_tip 2022)" "$(branch_tip noident)"
+expect_merge_clean 'plain create without identity'
+
+# --- no --merge: output remains exactly the two v0.0027 lines ---------------
+new_case create-plain-exact
+base_tip=$(upstream_tip 2022)
+run_l --create-branch plain --from 2022 >"$CASE/plain.log" 2>&1
+rc=$?
+OUT="$CASE/plain.log"
+expect_eq 'plain --create-branch still exits 0' 0 "$rc"
+expected_plain="[m2tw] created local branch 'plain' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})
+[m2tw] local only: nothing was pushed. Build it with: m2tw-latest-build --branch 'plain'"
+expect_eq 'plain --create-branch output is exactly the two v0.0027 lines' "$expected_plain" "$(cat "$CASE/plain.log")"
 
 # ===========================================================================
 # 5. Build integration (fake pipeline, no network / VM / real build)
