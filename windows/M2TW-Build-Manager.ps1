@@ -188,7 +188,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:WindowsDir = $PSScriptRoot
 $script:ManagerName = 'M2TW Build Manager'
-$script:ManagerVersion = '1.1.0'
+$script:ManagerVersion = '1.2.0'
 
 # ---------------------------------------------------------------------------
 # Module loading (order matters only for the comment blocks; PowerShell
@@ -253,6 +253,7 @@ $script:LastPrereqSummary = $null
 $script:LastSpacePlan = $null
 $script:BranchCatalog = @{ Local = @(); Remote = @(); RemoteError = ''; Loaded = $false }
 $script:PendingSelectBranch = ''
+$script:BranchLocalNames = @()
 $script:SpaceDialogForm = $null
 $script:SpaceDialogChoice = 'cancel'
 $script:VsProfileDialogForm = $null
@@ -343,7 +344,7 @@ function Set-ManagerRunningUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         try { $progress.MarqueeAnimationSpeed = 60 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $false }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $true }
@@ -356,7 +357,7 @@ function Set-ManagerIdleUi {
         $progress.Style = [System.Windows.Forms.ProgressBarStyle]::Blocks
         try { $progress.Value = 0 } catch { }
     }
-    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
+    foreach ($name in @('btnBuild', 'btnDryRun', 'btnInstallPrereqs', 'btnInstallGithubDesktop', 'btnApplyVsProfile', 'btnRefreshBranches', 'btnRefreshBranchCatalog', 'btnCreateLocalBranch', 'btnMergeBranches', 'btnPushLocalBranch', 'btnMergeRemoteBranches', 'btnPruneOutputs', 'btnDetectGames', 'btnRefreshSpace')) {
         if ($script:Ui[$name]) { $script:Ui[$name].Enabled = $true }
     }
     if ($script:Ui['btnStop']) { $script:Ui['btnStop'].Enabled = $false }
@@ -1909,6 +1910,19 @@ function Update-BranchSourceChecklists {
         $keep = @(Get-CheckedListValues -List $script:Ui['clbMergeSources'])
         Set-BranchCheckedList -List $script:Ui['clbMergeSources'] -Values $values -Checked $keep
     }
+    if ($script:Ui['clbRemoteMergeSources']) {
+        # Remote -> remote merge: sources are remote branch names (plain); the
+        # selected target is excluded.
+        $remoteTarget = ''
+        if ($script:Ui['cmbRemoteMergeTarget']) { $remoteTarget = ([string]$script:Ui['cmbRemoteMergeTarget'].Text).Trim() }
+        $remoteValues = @()
+        foreach ($name in $remoteNames) {
+            if ($remoteTarget -and [string]::Equals($name, $remoteTarget, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $remoteValues += $name
+        }
+        $keep = @(Get-CheckedListValues -List $script:Ui['clbRemoteMergeSources'])
+        Set-BranchCheckedList -List $script:Ui['clbRemoteMergeSources'] -Values $remoteValues -Checked $keep
+    }
 }
 
 function Set-BranchTabLists {
@@ -1917,6 +1931,8 @@ function Set-BranchTabLists {
     foreach ($entry in @($Local)) { $localNames += [string]$entry.Name }
     $remoteNames = @()
     foreach ($entry in @($Remote)) { $remoteNames += [string]$entry.Name }
+    # Index used by "Push selected local branch" (ListBox items are display text).
+    $script:BranchLocalNames = @($localNames)
     if ($script:Ui['lstLocalBranches']) {
         $list = $script:Ui['lstLocalBranches']
         $list.Items.Clear()
@@ -1943,6 +1959,9 @@ function Set-BranchTabLists {
     }
     if ($script:Ui['cmbMergeTarget']) {
         Set-BranchComboBoxValues -ComboBox $script:Ui['cmbMergeTarget'] -Values $localNames -Preferred ''
+    }
+    if ($script:Ui['cmbRemoteMergeTarget']) {
+        Set-BranchComboBoxValues -ComboBox $script:Ui['cmbRemoteMergeTarget'] -Values $remoteNames -Preferred ''
     }
     Update-BranchSourceChecklists
 }
@@ -2035,25 +2054,37 @@ function Start-BranchCreateAction {
     if (-not $branchRepo) { Show-ManagerError 'The local branch repository path (Branches tab) is empty.'; return }
     $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
     if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $pushNew = $false
+    if ($script:Ui['chkPushNewBranch']) { $pushNew = [bool]$script:Ui['chkPushNewBranch'].Checked }
+    if ($pushNew) {
+        $remoteUrl = [string]$script:Settings['SourceRepoUrl']
+        $mergePart = ''
+        if (@($merge).Count -gt 0) { $mergePart = (' (merging ' + (@($merge) -join ', ') + ')') }
+        $ok = Confirm-ManagerAction -Message ("Create local branch '$name' from '$base'$mergePart AND create the remote branch '$name' on:`r`n$remoteUrl`r`n`r`nThe push is fast-forward only and never force-pushes. If the push fails, the local branch is kept and the remote branch is not created. Continue?") -Caption 'Create remote branch?'
+        if (-not $ok) { Set-ManagerStatus 'Create cancelled.'; return }
+    }
     $logDirectory = Get-ManagerLogDirectory
     $logPaths = New-ManagedProcessLogPaths -Name 'branch-create' -LogDirectory $logDirectory
     $arguments = @('-Operation', 'create', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', ([string]$script:Settings['SourceRepoUrl']), '-Name', $name, '-Base', $base)
     # One -Merge value, comma-separated: BranchOps.ps1 splits it (a repeated
     # named parameter would not bind reliably for a [string[]] parameter).
     if (@($merge).Count -gt 0) { $arguments += @('-Merge', (@($merge) -join ',')) }
+    if ($pushNew) { $arguments += '-Push' }
     try {
         $runner = Start-EngineScriptProcess -Name 'branch-create' -ScriptPath $branchOps -ScriptArguments $arguments `
             -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
             -Environment @{ GIT_TERMINAL_PROMPT = '0' } `
-            -Tag @{ Kind = 'branchop'; Operation = 'create'; Name = $name; Base = $base; Merge = @($merge); BranchRepo = $branchRepo }
+            -Tag @{ Kind = 'branchop'; Operation = 'create'; Name = $name; Base = $base; Merge = @($merge); BranchRepo = $branchRepo; Push = $pushNew }
     } catch {
         Show-ManagerError ('Could not start the local branch creation: ' + $_.Exception.Message)
         return
     }
     $mergeNote = ''
     if (@($merge).Count -gt 0) { $mergeNote = (' and merging ' + (@($merge) -join ', ') + ' into it (auto-merge only)') }
-    Write-ManagerEvent ('creating local branch ' + $name + ' from ' + $base + $mergeNote)
-    Set-ActiveRunner -Runner $runner -StatusText ('Creating local branch ' + $name + ' (auto-merge only)...')
+    $pushNote = ''
+    if ($pushNew) { $pushNote = ' and pushing it to create the remote branch (fast-forward only)' }
+    Write-ManagerEvent ('creating local branch ' + $name + ' from ' + $base + $mergeNote + $pushNote)
+    Set-ActiveRunner -Runner $runner -StatusText ('Creating local branch ' + $name + $pushNote + '...')
 }
 
 function Start-BranchMergeAction {
@@ -2096,23 +2127,117 @@ function Start-BranchMergeAction {
     Set-ActiveRunner -Runner $runner -StatusText ('Merging ' + (@($selected) -join ', ') + ' into ' + $target + ' (auto-merge only)...')
 }
 
+function Start-BranchPushAction {
+    if ($script:ActiveRunner) { Show-ManagerInfo 'A build, installation or branch operation is already running.'; return }
+    if (-not $script:Settings) { return }
+    $name = ''
+    $index = -1
+    if ($script:Ui['lstLocalBranches']) { $index = [int]$script:Ui['lstLocalBranches'].SelectedIndex }
+    if ($index -lt 0 -or $index -ge @($script:BranchLocalNames).Count) {
+        Show-ManagerError 'Select a local branch in the Local branches list first, then press "Push selected local branch to remote...".'
+        return
+    }
+    $name = [string]@($script:BranchLocalNames)[$index]
+    $git = Get-ManagerGitExe
+    if (-not $git) { Show-ManagerError 'Git is not installed, so local branches cannot be pushed. Install the prerequisites first.'; return }
+    Update-SettingsFromUi
+    Save-SettingsQuietly
+    $remoteUrl = [string]$script:Settings['SourceRepoUrl']
+    if (-not $remoteUrl) { Show-ManagerError 'The Repository URL (Build tab) is empty; nowhere to upload the branch.'; return }
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path (Branches tab) is empty.'; return }
+    $ok = Confirm-ManagerAction -Message ("Upload local branch '$name' to remote branch '$name' on:`r`n$remoteUrl`r`n`r`nFast-forward only, never force-pushed: a missing remote branch is created; if the remote has commits your local branch does not, the upload is refused. Nothing else is pushed. Continue?") -Caption 'Push local branch to remote?'
+    if (-not $ok) { Set-ManagerStatus 'Push cancelled.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $logDirectory = Get-ManagerLogDirectory
+    $logPaths = New-ManagedProcessLogPaths -Name 'branch-push' -LogDirectory $logDirectory
+    $arguments = @('-Operation', 'push', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', $remoteUrl, '-Name', $name)
+    try {
+        $runner = Start-EngineScriptProcess -Name 'branch-push' -ScriptPath $branchOps -ScriptArguments $arguments `
+            -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
+            -Environment @{ GIT_TERMINAL_PROMPT = '0' } `
+            -Tag @{ Kind = 'branchop'; Operation = 'push'; Name = $name; BranchRepo = $branchRepo; RemoteUrl = $remoteUrl }
+    } catch {
+        Show-ManagerError ('Could not start the branch upload: ' + $_.Exception.Message)
+        return
+    }
+    Write-ManagerEvent ('uploading local branch ' + $name + ' to remote ' + $remoteUrl + ' (fast-forward only, no force)')
+    Set-ActiveRunner -Runner $runner -StatusText ('Uploading local branch ' + $name + ' to the remote (fast-forward only)...')
+}
+
+function Start-BranchRemoteMergeAction {
+    if ($script:ActiveRunner) { Show-ManagerInfo 'A build, installation or branch operation is already running.'; return }
+    if (-not $script:Settings) { return }
+    $target = ''
+    if ($script:Ui['cmbRemoteMergeTarget']) { $target = ([string]$script:Ui['cmbRemoteMergeTarget'].Text).Trim() }
+    if (-not $target) { Show-ManagerError 'No remote target branch selected. Press "Refresh branches" first, then choose a remote target branch.'; return }
+    $sources = @()
+    foreach ($source in @(Get-CheckedListValues -List $script:Ui['clbRemoteMergeSources'])) {
+        $trimmed = ([string]$source).Trim()
+        if (-not $trimmed) { continue }
+        if ([string]::Equals($trimmed, $target, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $sources += $trimmed
+    }
+    if (@($sources).Count -eq 0) { Show-ManagerError ('Tick at least one remote source branch to merge into ' + $target + '.'); return }
+    $git = Get-ManagerGitExe
+    if (-not $git) { Show-ManagerError 'Git is not installed, so remote branches cannot be merged. Install the prerequisites first.'; return }
+    Update-SettingsFromUi
+    Save-SettingsQuietly
+    $remoteUrl = [string]$script:Settings['SourceRepoUrl']
+    if (-not $remoteUrl) { Show-ManagerError 'The Repository URL (Build tab) is empty; nowhere to merge/push.'; return }
+    $branchRepo = Get-ManagerBranchRepoPath
+    if (-not $branchRepo) { Show-ManagerError 'The local branch repository path (Branches tab) is empty.'; return }
+    $ok = Confirm-ManagerAction -Message ("Merge remote branch(es):`r`n  " + (@($sources) -join "`r`n  ") + "`r`ninto remote branch '$target' on:`r`n$remoteUrl`r`n`r`nAuto-merge only (fast-forward allowed) and never force-pushed. ONLY remote branch '$target' is pushed. A conflict or any failure leaves the remote branch unchanged and restores/removes the local branch '$target'. Continue?") -Caption 'Merge remote branches?'
+    if (-not $ok) { Set-ManagerStatus 'Remote merge cancelled.'; return }
+    $branchOps = [IO.Path]::Combine($script:WindowsDir, 'lib', 'BranchOps.ps1')
+    if (-not (Test-Path -LiteralPath $branchOps)) { Show-ManagerError ('Branch helper not found: ' + $branchOps); return }
+    $logDirectory = Get-ManagerLogDirectory
+    $logPaths = New-ManagedProcessLogPaths -Name 'branch-merge-remote' -LogDirectory $logDirectory
+    $arguments = @('-Operation', 'merge-remote', '-GitExe', $git, '-BranchRepoPath', $branchRepo, '-RepoUrl', $remoteUrl, '-Target', $target, '-Merge', (@($sources) -join ','))
+    try {
+        $runner = Start-EngineScriptProcess -Name 'branch-merge-remote' -ScriptPath $branchOps -ScriptArguments $arguments `
+            -StdOutPath $logPaths.StdOutPath -StdErrPath $logPaths.StdErrPath -WorkingDirectory $script:WindowsDir `
+            -Environment @{ GIT_TERMINAL_PROMPT = '0' } `
+            -Tag @{ Kind = 'branchop'; Operation = 'merge-remote'; Target = $target; Merge = @($sources); BranchRepo = $branchRepo; RemoteUrl = $remoteUrl }
+    } catch {
+        Show-ManagerError ('Could not start the remote branch merge: ' + $_.Exception.Message)
+        return
+    }
+    Write-ManagerEvent ('merging remote branch(es) ' + (@($sources) -join ', ') + ' into remote branch ' + $target + ' (auto-merge only; pushing only ' + $target + ')')
+    Set-ActiveRunner -Runner $runner -StatusText ('Merging remote branches into ' + $target + ' and pushing only that branch...')
+}
+
 function Complete-BranchOpRun {
     param($Runner, $ExitCode)
     $tag = $Runner.Tag
     $operation = ''
     $name = ''
     $target = ''
+    $pushed = $false
     if ($tag) {
         if ($tag['Operation']) { $operation = [string]$tag['Operation'] }
         if ($tag['Name']) { $name = [string]$tag['Name'] }
         if ($tag['Target']) { $target = [string]$tag['Target'] }
+        if ($tag.ContainsKey('Push')) { $pushed = [bool]$tag['Push'] }
     }
     if ($ExitCode -eq 0) {
         if ($operation -eq 'create') {
-            Write-ManagerEvent ('local branch ' + $name + ' created (and any selected sources merged); refreshing the branch lists')
-            Set-ManagerStatus ('Local branch ' + $name + ' created.')
+            if ($pushed) {
+                Write-ManagerEvent ('local branch ' + $name + ' created and pushed to the remote (remote branch created/updated); refreshing the branch lists')
+                Set-ManagerStatus ('Local branch ' + $name + ' created and pushed to the remote.')
+            } else {
+                Write-ManagerEvent ('local branch ' + $name + ' created (and any selected sources merged); refreshing the branch lists')
+                Set-ManagerStatus ('Local branch ' + $name + ' created.')
+            }
             $script:PendingSelectBranch = $name
             if ($script:Ui['txtNewBranchName']) { $script:Ui['txtNewBranchName'].Text = '' }
+        } elseif ($operation -eq 'push') {
+            Write-ManagerEvent ('local branch ' + $name + ' uploaded to the remote; refreshing the branch lists')
+            Set-ManagerStatus ('Local branch ' + $name + ' uploaded to the remote.')
+        } elseif ($operation -eq 'merge-remote') {
+            Write-ManagerEvent ('remote branch ' + $target + ' merged and pushed; refreshing the branch lists')
+            Set-ManagerStatus ('Remote branch ' + $target + ' merged and pushed.')
         } else {
             Write-ManagerEvent ('merged into local branch ' + $target + '; refreshing the branch lists')
             Set-ManagerStatus ('Local branch ' + $target + ' updated.')
@@ -2121,11 +2246,21 @@ function Complete-BranchOpRun {
         return
     }
     $hint = ''
-    if ($ExitCode -eq 75) { $hint = 'Another local branch operation is running; wait for it to finish and try again.' }
-    elseif ($operation -eq 'create') { $hint = 'No local branch was created (a conflict or any other failure cancels the whole create+merge operation).' }
-    else { $hint = 'The target local branch is unchanged (auto-merge only: a conflict or any other failure cancels the whole merge).' }
+    if ($ExitCode -eq 75) {
+        $hint = 'Another local branch operation is running; wait for it to finish and try again.'
+    } elseif ($operation -eq 'push') {
+        $hint = 'The remote branch is unchanged (nothing was pushed). Your local branch is unchanged too.'
+    } elseif ($operation -eq 'merge-remote') {
+        $hint = 'The remote branch is unchanged (nothing was pushed); the local branch named like the target was restored, or removed if it had just been created.'
+    } elseif ($operation -eq 'create' -and $pushed) {
+        $hint = 'If the local branch was created it is still local; the remote branch was NOT created. See the log for whether the local create succeeded.'
+    } elseif ($operation -eq 'create') {
+        $hint = 'No local branch was created (a conflict or any other failure cancels the whole create+merge operation).'
+    } else {
+        $hint = 'The target local branch is unchanged (auto-merge only: a conflict or any other failure cancels the whole merge).'
+    }
     $label = $name
-    if ($operation -ne 'create') { $label = $target }
+    if ($operation -eq 'merge' -or $operation -eq 'merge-remote') { $label = $target }
     Write-ManagerEvent ('branch operation failed (exit ' + $ExitCode + '): ' + $operation + ' ' + $label)
     Set-ManagerStatus ('Branch operation failed (exit ' + $ExitCode + ').')
     Show-ManagerError -Message ("The branch operation failed (exit $ExitCode).`r`n`r`n$hint`r`n`r`nSee the log pane for the git output and hints.") -Caption 'Branch operation failed'
@@ -3007,7 +3142,7 @@ function Build-BuildTab {
 
 function Build-BranchesTab {
     param($Page)
-    $info = Add-UiLabel -Parent $Page -Text 'Local branch repository — LOCAL ONLY: nothing is ever pushed. Create a local branch from any base (local or remote), optionally auto-merging selected local/remote branches into the new branch, or auto-merge branches into an existing local branch.' -X 12 -Y 8 -Width 1044 -Height 34
+    $info = Add-UiLabel -Parent $Page -Text 'Local branch repository — LOCAL ONLY for create/merge; remote writes are explicit, fast-forward-only and confirmed (no force-push). Create remote branches, merge remote branches into a remote branch, and upload local branches to the configured remote repository.' -X 12 -Y 8 -Width 1044 -Height 34
     $info.ForeColor = [System.Drawing.Color]::DimGray
     [void](Add-UiLabel -Parent $Page -Text 'Branch repository (bare):' -X 12 -Y 50 -Width 170)
     $script:Ui['txtBranchRepoPath'] = Add-UiTextBox -Parent $Page -X 182 -Y 47 -Width 600
@@ -3016,20 +3151,25 @@ function Build-BranchesTab {
     $script:Ui['lblBranchCatalogInfo'] = Add-UiLabel -Parent $Page -Text 'Press "Refresh branches" to list local and remote branches.' -X 12 -Y 78 -Width 1044 -Height 32
     $script:Ui['lblBranchCatalogInfo'].ForeColor = [System.Drawing.Color]::DimGray
 
-    $localGroup = Add-UiGroupBox -Parent $Page -Text 'Local branches (local only)' -X 12 -Y 114 -Width 510 -Height 152
+    $localGroup = Add-UiGroupBox -Parent $Page -Text 'Local branches (local only)' -X 12 -Y 114 -Width 510 -Height 188
     $localList = New-Object System.Windows.Forms.ListBox
     $localList.Location = New-Object System.Drawing.Point(12, 22)
     $localList.Size = New-Object System.Drawing.Size(486, 118)
     [void]$localGroup.Controls.Add($localList)
     $script:Ui['lstLocalBranches'] = $localList
-    $remoteGroup = Add-UiGroupBox -Parent $Page -Text 'Remote branches (source repository, read-only)' -X 530 -Y 114 -Width 526 -Height 152
+    $script:Ui['btnPushLocalBranch'] = Add-UiButton -Parent $localGroup -Text 'Push selected local branch to remote...' -X 12 -Y 148 -Width 300 -Height 28
+    $pushHint = Add-UiLabel -Parent $localGroup -Text 'Select a local branch, then upload it to the remote repository (fast-forward only; never force-pushed).' -X 320 -Y 146 -Width 180 -Height 34
+    $pushHint.ForeColor = [System.Drawing.Color]::DimGray
+    $remoteGroup = Add-UiGroupBox -Parent $Page -Text 'Remote branches (source repository)' -X 530 -Y 114 -Width 526 -Height 188
     $remoteList = New-Object System.Windows.Forms.ListBox
     $remoteList.Location = New-Object System.Drawing.Point(12, 22)
     $remoteList.Size = New-Object System.Drawing.Size(502, 118)
     [void]$remoteGroup.Controls.Add($remoteList)
     $script:Ui['lstRemoteBranches'] = $remoteList
+    $remoteHint = Add-UiLabel -Parent $remoteGroup -Text 'Remote branches are used as bases/sources and are only written by the confirmed push / remote-merge actions (fast-forward only).' -X 12 -Y 146 -Width 502 -Height 34
+    $remoteHint.ForeColor = [System.Drawing.Color]::DimGray
 
-    $createGroup = Add-UiGroupBox -Parent $Page -Text 'Create local branch (from a base; optional auto-merge of sources into the new branch)' -X 12 -Y 274 -Width 1044 -Height 198
+    $createGroup = Add-UiGroupBox -Parent $Page -Text 'Create local branch (from a base; optional auto-merge of sources into the new branch; optional push)' -X 12 -Y 314 -Width 1044 -Height 198
     [void](Add-UiLabel -Parent $createGroup -Text 'New branch name:' -X 16 -Y 28 -Width 104)
     $script:Ui['txtNewBranchName'] = Add-UiTextBox -Parent $createGroup -X 124 -Y 25 -Width 210
     [void](Add-UiLabel -Parent $createGroup -Text 'Base branch:' -X 352 -Y 28 -Width 76)
@@ -3037,16 +3177,17 @@ function Build-BranchesTab {
     [void](Add-UiLabel -Parent $createGroup -Text 'Also merge these branches into the new branch (optional; local names, remote entries start with origin/):' -X 16 -Y 58 -Width 800)
     $newMerge = New-Object System.Windows.Forms.CheckedListBox
     $newMerge.Location = New-Object System.Drawing.Point(16, 80)
-    $newMerge.Size = New-Object System.Drawing.Size(430, 102)
+    $newMerge.Size = New-Object System.Drawing.Size(430, 76)
     $newMerge.CheckOnClick = $true
     $newMerge.IntegralHeight = $false
     [void]$createGroup.Controls.Add($newMerge)
     $script:Ui['clbNewBranchMerge'] = $newMerge
+    $script:Ui['chkPushNewBranch'] = Add-UiCheckBox -Parent $createGroup -Text 'Also create the remote branch (push the new branch to the remote)' -X 16 -Y 162 -Width 470 -Height 24
     $script:Ui['btnCreateLocalBranch'] = Add-UiButton -Parent $createGroup -Text 'Create local branch' -X 470 -Y 80 -Width 200 -Height 30
-    $createHint = Add-UiLabel -Parent $createGroup -Text 'Creates a local branch only (nothing is pushed). All ticked sources are merged (auto-merge only): a conflict or any other failure cancels the whole operation and no new branch is created. Remote entries are fetched on demand; local branches win over same-named remote branches.' -X 470 -Y 116 -Width 556 -Height 72
+    $createHint = Add-UiLabel -Parent $createGroup -Text 'Creates a local branch only unless the push box is ticked (then the remote branch is created too; confirmed first). All ticked sources are merged (auto-merge only): a conflict cancels the whole operation and no new branch is created. A failed push keeps the local branch and reports the remote was not created.' -X 470 -Y 116 -Width 556 -Height 60
     $createHint.ForeColor = [System.Drawing.Color]::DimGray
 
-    $mergeGroup = Add-UiGroupBox -Parent $Page -Text 'Merge into existing local branch (auto-merge only)' -X 12 -Y 480 -Width 1044 -Height 202
+    $mergeGroup = Add-UiGroupBox -Parent $Page -Text 'Merge into existing local branch (auto-merge only)' -X 12 -Y 524 -Width 1044 -Height 202
     [void](Add-UiLabel -Parent $mergeGroup -Text 'Target local branch:' -X 16 -Y 28 -Width 130)
     $script:Ui['cmbMergeTarget'] = Add-UiComboBox -Parent $mergeGroup -X 150 -Y 25 -Width 280
     [void](Add-UiLabel -Parent $mergeGroup -Text 'Sources to merge into the target (local + remote; the target itself is excluded):' -X 16 -Y 58 -Width 700)
@@ -3058,10 +3199,25 @@ function Build-BranchesTab {
     [void]$mergeGroup.Controls.Add($sources)
     $script:Ui['clbMergeSources'] = $sources
     $script:Ui['btnMergeBranches'] = Add-UiButton -Parent $mergeGroup -Text 'Merge into target' -X 470 -Y 80 -Width 200 -Height 30
-    $mergeHint = Add-UiLabel -Parent $mergeGroup -Text 'Auto-merge only: a conflict or any merge failure cancels the whole merge and leaves the target unchanged (no partial merge, no conflict markers). Fast-forward merges are allowed. Remote entries start with origin/; a target checked out in another worktree is refused.' -X 470 -Y 116 -Width 556 -Height 76
+    $mergeHint = Add-UiLabel -Parent $mergeGroup -Text 'Auto-merge only: a conflict or any merge failure cancels the whole merge and leaves the target unchanged (no partial merge, no conflict markers). Fast-forward merges are allowed. This merges into a LOCAL branch (nothing is pushed); use the remote merge below to push.' -X 470 -Y 116 -Width 556 -Height 76
     $mergeHint.ForeColor = [System.Drawing.Color]::DimGray
 
-    $script:Ui['lblBranchTabStatus'] = Add-UiLabel -Parent $Page -Text 'Branches not loaded yet — press "Refresh branches".' -X 12 -Y 688 -Width 1044 -Height 34
+    $remoteMergeGroup = Add-UiGroupBox -Parent $Page -Text 'Merge remote branches into a remote branch (push; confirmed, fast-forward only)' -X 12 -Y 738 -Width 1044 -Height 214
+    [void](Add-UiLabel -Parent $remoteMergeGroup -Text 'Remote target branch:' -X 16 -Y 28 -Width 150)
+    $script:Ui['cmbRemoteMergeTarget'] = Add-UiComboBox -Parent $remoteMergeGroup -X 176 -Y 25 -Width 300
+    [void](Add-UiLabel -Parent $remoteMergeGroup -Text 'Remote sources to merge into the target (remote branch names; the target itself is excluded):' -X 16 -Y 58 -Width 700)
+    $remoteSources = New-Object System.Windows.Forms.CheckedListBox
+    $remoteSources.Location = New-Object System.Drawing.Point(16, 80)
+    $remoteSources.Size = New-Object System.Drawing.Size(430, 86)
+    $remoteSources.CheckOnClick = $true
+    $remoteSources.IntegralHeight = $false
+    [void]$remoteMergeGroup.Controls.Add($remoteSources)
+    $script:Ui['clbRemoteMergeSources'] = $remoteSources
+    $script:Ui['btnMergeRemoteBranches'] = Add-UiButton -Parent $remoteMergeGroup -Text 'Merge remote branches...' -X 470 -Y 80 -Width 230 -Height 30
+    $remoteMergeHint = Add-UiLabel -Parent $remoteMergeGroup -Text 'Confirmed first. Fetches the remote target and sources, merges (auto-merge only, fast-forward allowed) and pushes ONLY the target branch (never force). A conflict or push failure leaves the remote branch unchanged and restores (or removes) the local target. The local branch named like the target is created or fast-forwarded to match; a local target ahead of the remote is refused.' -X 470 -Y 114 -Width 556 -Height 90
+    $remoteMergeHint.ForeColor = [System.Drawing.Color]::DimGray
+
+    $script:Ui['lblBranchTabStatus'] = Add-UiLabel -Parent $Page -Text 'Branches not loaded yet — press "Refresh branches".' -X 12 -Y 966 -Width 1044 -Height 34
     $script:Ui['lblBranchTabStatus'].ForeColor = [System.Drawing.Color]::DimGray
 }
 
@@ -3385,6 +3541,9 @@ function New-ManagerForm {
     $script:Ui['cmbMergeTarget'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { Update-BranchSourceChecklists } } })
     $script:Ui['btnCreateLocalBranch'].Add_Click({ Invoke-UiAction -Context 'Create local branch' -Action { Start-BranchCreateAction } })
     $script:Ui['btnMergeBranches'].Add_Click({ Invoke-UiAction -Context 'Merge local branches' -Action { Start-BranchMergeAction } })
+    $script:Ui['btnPushLocalBranch'].Add_Click({ Invoke-UiAction -Context 'Push local branch to remote' -Action { Start-BranchPushAction } })
+    $script:Ui['cmbRemoteMergeTarget'].Add_SelectedIndexChanged({ Invoke-UiAction -Action { if (-not $script:ApplyingSettings) { Update-BranchSourceChecklists } } })
+    $script:Ui['btnMergeRemoteBranches'].Add_Click({ Invoke-UiAction -Context 'Merge remote branches' -Action { Start-BranchRemoteMergeAction } })
     $script:Ui['btnBuild'].Add_Click({ Invoke-UiAction -Context 'Build' -Action { Start-BuildUiRun } })
     $script:Ui['btnDryRun'].Add_Click({ Invoke-UiAction -Context 'Dry run' -Action { Start-BuildUiRun -CheckOnly } })
     $script:Ui['btnStop'].Add_Click({ Invoke-UiAction -Context 'Stop' -Action { Start-StopActiveRun } })
@@ -3666,7 +3825,7 @@ function Invoke-ManagerSelfTest {
     $branchCatalogOk = (($branchCatalogNames -join ',') -eq '2022,Foo')
     $checks += [pscustomobject]@{ Name = 'branch name rules'; Ok = $branchNameOk; Detail = '' }
     $checks += [pscustomobject]@{ Name = 'branch hierarchy + catalog'; Ok = ($hierarchyOk -and $branchCatalogOk); Detail = ($branchCatalogNames -join ',') }
-    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 6 -and $script:Ui.ContainsKey('btnCreateLocalBranch') -and $script:Ui.ContainsKey('btnMergeBranches') -and $script:Ui.ContainsKey('txtBranchRepoPath')); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
+    $checks += [pscustomobject]@{ Name = 'window constructs'; Ok = ($form.Controls.Count -gt 0 -and $script:Ui['tabs'].TabPages.Count -eq 6 -and $script:Ui.ContainsKey('btnCreateLocalBranch') -and $script:Ui.ContainsKey('btnMergeBranches') -and $script:Ui.ContainsKey('txtBranchRepoPath') -and $script:Ui.ContainsKey('chkPushNewBranch') -and $script:Ui.ContainsKey('btnPushLocalBranch') -and $script:Ui.ContainsKey('cmbRemoteMergeTarget') -and $script:Ui.ContainsKey('clbRemoteMergeSources') -and $script:Ui.ContainsKey('btnMergeRemoteBranches')); Detail = ('tabs=' + $script:Ui['tabs'].TabPages.Count) }
     $configItems = @()
     if ($script:Ui['cmbConfig']) { $configItems = @($script:Ui['cmbConfig'].Items | ForEach-Object { [string]$_ }) }
     $checks += [pscustomobject]@{ Name = 'five build configurations'; Ok = (($configItems -join ',') -eq 'Fast,Debug,Release,Bench,Retail'); Detail = ($configItems -join ',') }

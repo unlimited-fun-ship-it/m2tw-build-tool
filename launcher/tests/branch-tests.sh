@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# branch-tests.sh - tests for the v0.0027 local-branch create + auto-merge feature.
+# branch-tests.sh - tests for the local-branch create + auto-merge feature
+# (v0.0027/v0.0028) and the v0.0029 remote branch operations (push-branch,
+# merge-remote, create --push).
 #
 # Covers, without any real build, VM start, network access or real install:
 #   * --branch-list: plain text + JSON (empty state, local+remote lists, sorted,
@@ -31,6 +33,27 @@
 #     lock 75 with no branch, missing identity (even when all merges would be
 #     up to date; plain create needs none), --merge usage errors, and
 #     --help/env-template wording;
+#   * v0.0029 remote operations against a local BARE remote fixture (no network):
+#     --push-branch (create remote, fast-forward update, already up to date,
+#     local behind / diverged refusal with nothing pushed, rejected push and
+#     unreachable remote failures, missing local branch, invalid name, lock 75,
+#     no-force refspec + GIT_TERMINAL_PROMPT=0 + only the named branch pushed,
+#     no upstream tracking); --create-branch --push (local+remote created at the
+#     same tip, create output then push lines, create+merge+push, no --push
+#     byte-identical and remote untouched, remote-name collision still applies,
+#     rejected push keeps the local branch at its (merged) tip and leaves the
+#     remote unchanged); --merge-remote (clean multi-source remote merge with
+#     local target created and kept, FF, all-up-to-date, identical-source
+#     dedupe, origin/ prefixes stripped, plain name means remote even when a
+#     same-named local branch exists, Linux case-sensitive names, remote target
+#     missing / source missing / self-source / no sources, local target absent /
+#     behind -> FF / ahead-or-diverged -> exit 2 / user-worktree guard,
+#     conflict atomic (created local deleted, existing local restored, remote
+#     unchanged), rejected target push atomic (created local deleted, existing
+#     local restored, retry succeeds), missing identity, lock 75, non-target
+#     remote refs unchanged, only the target pushed, no-force refspec, clean
+#     worktrees/no temp dirs, and --merge/--push/remote option validation plus
+#     v0.0029 --help/env-template wording;
 #   * build integration with a fake pipeline: local branch build passes
 #     --source <mirror> --branch <local> --ref <local>, mirror comes from
 #     M2TW_BRANCH_REPO with HEAD == local tip, works when origin has no such
@@ -204,6 +227,20 @@ upstream_tip() { # BRANCH -> commit in $UP (empty when absent)
     git -C "$UP" rev-parse --verify --quiet "refs/heads/$1^{commit}" 2>/dev/null || true
 }
 
+# --- bare remote fixture helpers (v0.0029 pushes to M2TW_REPO_URL) -----------
+remote_refs() { # all refs in the bare remote, sorted
+    git -C "$REMOTE_BARE" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null | LC_ALL=C sort
+}
+
+remote_refs_except() { # NAME — remote refs other than refs/heads/NAME, sorted
+    git -C "$REMOTE_BARE" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null \
+        | awk -v r="refs/heads/$1" '$1 != r' | LC_ALL=C sort
+}
+
+remote_tip() { # BRANCH -> commit on the bare remote (empty when absent)
+    git -C "$REMOTE_BARE" rev-parse --verify --quiet "refs/heads/$1^{commit}" 2>/dev/null || true
+}
+
 branch_tree() { # BRANCH -> tree object id
     git -C "$BR" rev-parse --verify --quiet "refs/heads/$1^{tree}" 2>/dev/null || true
 }
@@ -260,6 +297,105 @@ add_upstream_branch() {
     if ! upstream_add_branch "$@"; then
         fail "fixture: could not add remote branch '$1'"
     fi
+}
+
+# remote_commit BRANCH FILE CONTENT [MESSAGE] - advance an existing remote
+# branch on the bare remote fixture from outside the tool (simulates a push by
+# someone else).
+remote_commit() { # BRANCH FILE CONTENT [MESSAGE]
+    local branch=$1 file=$2 content=$3 work rc
+    local msg=${4:-"remote work on $branch"}
+    work=$(mktemp -d "$TMP/rwork.XXXXXX") || return 1
+    {
+        git clone -q -b "$branch" "$REMOTE_BARE" "$work" &&
+            git -C "$work" config user.email tests@example.invalid &&
+            git -C "$work" config user.name tests &&
+            printf '%s\n' "$content" >"$work/$file" &&
+            git -C "$work" add -A &&
+            git -C "$work" commit -qm "$msg" &&
+            git -C "$work" push -q origin "$branch"
+    } >"$OUT" 2>&1
+    rc=$?
+    rm -rf -- "$work"
+    return "$rc"
+}
+
+add_remote_commit() {
+    if ! remote_commit "$@"; then
+        fail "fixture: could not add a commit to remote branch '$1'"
+    fi
+}
+
+# remote_add_branch NAME BASE FILE CONTENT [MESSAGE] - create a new remote
+# branch on the bare remote fixture from BASE with one commit.
+remote_add_branch() { # NAME BASE FILE CONTENT [MESSAGE]
+    local name=$1 base=$2 file=$3 content=$4 work rc
+    local msg=${5:-"remote work on $name"}
+    work=$(mktemp -d "$TMP/radd.XXXXXX") || return 1
+    {
+        git clone -q "$REMOTE_BARE" "$work" &&
+            git -C "$work" config user.email tests@example.invalid &&
+            git -C "$work" config user.name tests &&
+            git -C "$work" checkout -q -b "$name" "origin/$base" &&
+            printf '%s\n' "$content" >"$work/$file" &&
+            git -C "$work" add -A &&
+            git -C "$work" commit -qm "$msg" &&
+            git -C "$work" push -q origin "$name"
+    } >"$OUT" 2>&1
+    rc=$?
+    rm -rf -- "$work"
+    return "$rc"
+}
+
+add_remote_branch() {
+    if ! remote_add_branch "$@"; then
+        fail "fixture: could not add remote branch '$1'"
+    fi
+}
+
+# reject_all_pushes / reject_push_ref REF / clear_push_hook - a bare-remote
+# `update` hook that makes git reject a push (simulates a rejected remote write
+# or a remote that moved, without any network).
+reject_all_pushes() {
+    printf '#!/bin/sh\nexit 1\n' >"$REMOTE_BARE/hooks/update" || return 1
+    chmod +x "$REMOTE_BARE/hooks/update"
+}
+
+reject_push_ref() { # REF (short branch name -> refs/heads/REF)
+    cat >"$REMOTE_BARE/hooks/update" <<EOF
+#!/bin/sh
+if [ "\$1" = "refs/heads/$1" ]; then
+    exit 1
+fi
+exit 0
+EOF
+    chmod +x "$REMOTE_BARE/hooks/update"
+}
+
+clear_push_hook() { rm -f "$REMOTE_BARE/hooks/update"; }
+
+# make_push_logger LOGFILE -> prints a directory containing a fake `git` that
+# records every push invocation (exact argv) into LOGFILE (and its
+# GIT_TERMINAL_PROMPT value into LOGFILE.env) and then runs the real git.  Used
+# to prove pushes carry a no-force refspec, only the intended branch, and no
+# interactive prompt.
+make_push_logger() { # LOGFILE
+    local log=$1 dir real
+    dir="$CASE/gitbin"
+    mkdir -p "$dir" || return 1
+    real=$(command -v git) || return 1
+    cat >"$dir/git" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+    *" push "*)
+        printf '%s\n' "\$*" >>"$log"
+        printf '%s\n' "\${GIT_TERMINAL_PROMPT:-unset}" >>"${log}.env"
+        ;;
+esac
+exec "$real" "\$@"
+EOF
+    chmod +x "$dir/git"
+    printf '%s' "$dir"
 }
 
 # expect_ancestor DESC TIP BRANCH - TIP must be reachable from BRANCH.
@@ -522,6 +658,18 @@ new_case() { # NAME [clone-upstream]
     : >"$OUT"
 }
 
+# new_remote_case NAME - new_case plus a fresh bare remote cloned from the base
+# upstream fixture; M2TW_REPO_URL points at that bare repo (git push works on a
+# local path, so push/merge-remote tests never touch the network).
+new_remote_case() { # NAME
+    new_case "$1"
+    REMOTE_BARE="$CASE/remote.git"
+    if ! git clone -q --bare "$BASE_UP" "$REMOTE_BARE" >"$OUT" 2>&1; then
+        fail "fixture: could not create the bare remote for case $1"
+    fi
+    REPO_URL="$REMOTE_BARE"
+}
+
 run_l() { # launcher with the isolated test environment; extra env in EXTRA_ENV
     local -a e=(
         HOME="$FAKE_HOME"
@@ -606,10 +754,28 @@ expect_grep_fixed '--help documents create+merge in one step' '--create-branch N
 expect_grep_fixed '--help says the sources are merged in one step' 'one step' "$OUT"
 expect_grep_fixed '--help says a failed merge deletes the new branch' 'new branch is deleted' "$OUT"
 expect_grep_fixed '--help says a missing source means the branch is not created' 'not created' "$OUT"
-expect_grep_fixed '--help says origin/NAME is not a self-merge' 'not a self-merge' "$OUT"
+expect_grep_fixed '--help says origin/NAME is not a self-merge' 'origin/NAME names the remote branch and is not a' "$OUT"
+expect_grep_fixed '--help mentions self-merge' 'self-merge' "$OUT"
 expect_grep_fixed '--help mentions origin/NAME sources' 'origin/NAME' "$OUT"
 expect_grep_fixed 'env template documents create+merge' '--create-branch NAME [--from BASE] [--merge SOURCE ...]' "$LAUNCHER_DIR/m2tw-latest-build.env"
-expect_grep_fixed 'env template says a merge conflict deletes the new branch' 'deletes the new branch' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template says a merge conflict deletes the new branch' 'a merge conflict deletes the new' "$LAUNCHER_DIR/m2tw-latest-build.env"
+# v0.0029 remote writes
+expect_grep_fixed '--help documents create --push' '--create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]' "$OUT"
+expect_grep_fixed '--help documents --push-branch' '--push-branch NAME' "$OUT"
+expect_grep_fixed '--help documents --merge-remote' '--merge-remote TARGET --merge SOURCE [--merge SOURCE ...]' "$OUT"
+expect_grep_fixed '--help says --push then uploads the new branch' '--push then uploads the new branch to create' "$OUT"
+expect_grep_fixed '--help says push-branch/merge-remote are fast-forward only and never forced' 'fast-forward only and never forced' "$OUT"
+expect_grep_fixed '--help says no force-push ever' 'no force-push ever' "$OUT"
+expect_grep_fixed '--help says GIT_TERMINAL_PROMPT=0' 'GIT_TERMINAL_PROMPT=0' "$OUT"
+expect_grep_fixed '--help says only the named branches are pushed' 'Only the named' "$OUT"
+expect_grep_fixed '--help says nothing else on the remote is changed' 'nothing else on the remote is changed' "$OUT"
+expect_grep_fixed '--help says a failed --push keeps the local branch' 'if the push fails the local' "$OUT"
+expect_grep_fixed '--help says --push is only valid with --create-branch' '--from and --push are only' "$OUT"
+expect_grep_fixed 'env template documents --push-branch' '--push-branch NAME' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents --merge-remote' '--merge-remote TARGET --merge SOURCE ...' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template documents --create-branch ... --push' '--create-branch ... --push' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template says remote writes are fast-forward only' 'fast-forward' "$LAUNCHER_DIR/m2tw-latest-build.env"
+expect_grep_fixed 'env template says remote writes never force' 'never force' "$LAUNCHER_DIR/m2tw-latest-build.env"
 
 # ===========================================================================
 # 2. --branch-list
@@ -1883,11 +2049,11 @@ expect_grep_fixed 'create+merge invalid source refusal names the source' 'invali
 expect_no_file 'create+merge invalid source refusal creates no branch repository' "$BR"
 expect_no_file 'create+merge invalid source refusal creates no lock' "${BR}.lock"
 
-# --merge usage errors (changed message) and unchanged combinations
+# --merge usage errors (v0.0029 message) and unchanged combinations
 expect_rc '--merge without --create-branch/--merge-into is still refused' 2 run_l --merge 2022
-expect_grep_fixed '--merge misuse names both valid commands' '--merge is only valid with --create-branch or --merge-into' "$OUT"
+expect_grep_fixed '--merge misuse names the valid commands' '--merge is only valid with --create-branch, --merge-into or --merge-remote' "$OUT"
 expect_rc '--branch-list --merge is refused' 2 run_l --branch-list --merge 2022
-expect_grep_fixed '--branch-list --merge misuse names both valid commands' '--merge is only valid with --create-branch or --merge-into' "$OUT"
+expect_grep_fixed '--branch-list --merge misuse names the valid commands' '--merge is only valid with --create-branch, --merge-into or --merge-remote' "$OUT"
 expect_rc '--from with --merge-into is still refused' 2 run_l --merge-into t --from 2022 --merge 2022
 expect_grep_fixed '--from with --merge-into error is unchanged' '--from is only valid with --create-branch' "$OUT"
 expect_rc '--branch with --create-branch is still refused' 2 run_l --branch 2022 --create-branch x --from 2022
@@ -2024,6 +2190,769 @@ expect_eq 'plain --create-branch still exits 0' 0 "$rc"
 expected_plain="[m2tw] created local branch 'plain' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})
 [m2tw] local only: nothing was pushed. Build it with: m2tw-latest-build --branch 'plain'"
 expect_eq 'plain --create-branch output is exactly the two v0.0027 lines' "$expected_plain" "$(cat "$CASE/plain.log")"
+
+# ===========================================================================
+# 4d. v0.0029 remote operations: --push-branch / --merge-remote / --create --push
+# ===========================================================================
+printf '\n--- remote operations: --push-branch ---\n'
+
+# --- push-branch: create remote, up-to-date, fast-forward, no-force refspec --
+new_remote_case push-branch-basic
+expect_ok 'fixture: push-branch local loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+loc_tip=$(branch_tip loc)
+refs_before=$(branch_refs)
+remote_before=$(remote_refs)
+PUSH_LOG="$CASE/pushes.log"
+: >"$PUSH_LOG"
+GITDIR=$(make_push_logger "$PUSH_LOG")
+if [ -n "$GITDIR" ]; then
+    pass 'fixture: push logger installed'
+else
+    fail 'fixture: push logger installed'
+fi
+EXTRA_ENV=(PATH="$GITDIR:$PATH")
+run_l --push-branch loc >"$CASE/push-create.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/push-create.log"
+expect_eq '--push-branch creates a missing remote branch (exit 0)' 0 "$rc"
+expect_grep_fixed 'push-branch create prints the created-remote line' "created remote branch 'loc' at ${loc_tip:0:12} (pushed local branch 'loc')" "$CASE/push-create.log"
+expect_eq 'push-branch create sets the remote branch to the local tip' "$loc_tip" "$(remote_tip loc)"
+expect_eq 'push-branch create leaves other remote refs unchanged' "$remote_before" "$(remote_refs_except loc)"
+expect_eq 'push-branch create leaves the local branch tip unchanged' "$loc_tip" "$(branch_tip loc)"
+expect_eq 'push-branch create changes no local branch-repo refs' "$refs_before" "$(branch_refs)"
+expect_eq 'push-branch create makes exactly one push invocation' 1 "$(wc -l <"$PUSH_LOG" 2>/dev/null || echo 0)"
+expect_grep_fixed 'push-branch push targets refs/heads/loc:refs/heads/loc' 'refs/heads/loc:refs/heads/loc' "$PUSH_LOG"
+expect_grep_fixed 'push-branch pushes to M2TW_REPO_URL' "push $REMOTE_BARE " "$PUSH_LOG"
+expect_no_grep 'push-branch push has no --force/--force-with-lease' 'force' "$PUSH_LOG"
+expect_no_grep 'push-branch push refspec has no + (no forced update)' '\+refs/heads' "$PUSH_LOG"
+expect_eq 'push-branch sets GIT_TERMINAL_PROMPT=0 for the push' 1 "$(grep -cx '0' "${PUSH_LOG}.env" 2>/dev/null || true)"
+remote_after_create=$(remote_refs)
+
+# remote == local: success, no push
+: >"$PUSH_LOG"
+EXTRA_ENV=(PATH="$GITDIR:$PATH")
+run_l --push-branch loc >"$CASE/push-uptodate.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/push-uptodate.log"
+expect_eq '--push-branch when remote == local exits 0' 0 "$rc"
+expect_grep_fixed 'push-branch up-to-date prints the already-up-to-date line' "remote branch 'loc' is already up to date at ${loc_tip:0:12}" "$CASE/push-uptodate.log"
+expect_eq 'push-branch up-to-date performs no push' 0 "$(wc -l <"$PUSH_LOG" 2>/dev/null || echo 0)"
+expect_eq 'push-branch up-to-date leaves the remote unchanged' "$remote_after_create" "$(remote_refs)"
+
+# local ahead (remote tip is an ancestor): fast-forward push
+add_local_commit loc loc2.txt 'loc content 2' 'loc commit 2'
+loc_tip2=$(branch_tip loc)
+: >"$PUSH_LOG"
+EXTRA_ENV=(PATH="$GITDIR:$PATH")
+run_l --push-branch loc >"$CASE/push-update.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/push-update.log"
+expect_eq '--push-branch fast-forward update exits 0' 0 "$rc"
+expect_grep_fixed 'push-branch update prints old -> new' "pushed local branch 'loc' to remote: ${loc_tip:0:12} -> ${loc_tip2:0:12}" "$CASE/push-update.log"
+expect_eq 'push-branch update moves the remote branch to the new local tip' "$loc_tip2" "$(remote_tip loc)"
+expect_eq 'push-branch update leaves other remote refs unchanged' "$remote_before" "$(remote_refs_except loc)"
+expect_eq 'push-branch update leaves the local tip unchanged' "$loc_tip2" "$(branch_tip loc)"
+expect_eq 'push-branch update makes exactly one push invocation' 1 "$(wc -l <"$PUSH_LOG" 2>/dev/null || echo 0)"
+expect_grep_fixed 'push-branch update push targets refs/heads/loc:refs/heads/loc' 'refs/heads/loc:refs/heads/loc' "$PUSH_LOG"
+expect_no_grep 'push-branch update push has no force' 'force' "$PUSH_LOG"
+expect_no_grep 'push-branch update push refspec has no +' '\+refs/heads' "$PUSH_LOG"
+expect_eq 'push-branch leaves the local branch without upstream tracking' '' "$(git -C "$BR" config --get branch.loc.remote 2>/dev/null || true)"
+expect_merge_clean 'push-branch operations'
+
+# --- push-branch: local behind / diverged refusal, nothing pushed -----------
+new_remote_case push-branch-diverged
+expect_ok 'fixture: push-branch-diverged loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+expect_ok 'fixture: push-branch-diverged initial push' run_l --push-branch loc
+add_remote_commit loc remote-only.txt 'remote only' 'remote only commit'
+remote_after_remote_commit=$(remote_refs)
+local_behind=$(branch_tip loc)
+run_l --push-branch loc >"$CASE/behind.log" 2>&1
+rc=$?
+OUT="$CASE/behind.log"
+expect_eq '--push-branch refuses when the local branch is behind the remote (exit 4)' 4 "$rc"
+expect_grep_fixed 'push-branch behind refusal says the remote has commits not in the local branch' "remote branch 'loc' has commits that are not in the local branch (or has diverged); nothing was pushed" "$CASE/behind.log"
+expect_grep_fixed 'push-branch behind refusal hints to merge the remote first' 'Merge the remote branch into the local branch first' "$CASE/behind.log"
+expect_grep_fixed 'push-branch behind refusal says no force-push' 'No force-push is ever performed.' "$CASE/behind.log"
+expect_eq 'push-branch behind refusal leaves the remote unchanged' "$remote_after_remote_commit" "$(remote_refs)"
+expect_eq 'push-branch behind refusal leaves the local tip unchanged' "$local_behind" "$(branch_tip loc)"
+
+add_local_commit loc local-only.txt 'local only' 'local only commit'
+local_diverged=$(branch_tip loc)
+run_l --push-branch loc >"$CASE/diverged.log" 2>&1
+rc=$?
+OUT="$CASE/diverged.log"
+expect_eq '--push-branch refuses a diverged local branch (exit 4)' 4 "$rc"
+expect_grep_fixed 'push-branch diverged refusal says nothing was pushed' "remote branch 'loc' has commits that are not in the local branch (or has diverged); nothing was pushed" "$CASE/diverged.log"
+expect_eq 'push-branch diverged refusal leaves the remote unchanged' "$remote_after_remote_commit" "$(remote_refs)"
+expect_eq 'push-branch diverged refusal leaves the local tip unchanged' "$local_diverged" "$(branch_tip loc)"
+expect_merge_clean 'push-branch refusals'
+
+# --- push-branch: rejected push and unreachable remote ----------------------
+new_remote_case push-branch-reject
+expect_ok 'fixture: push-branch-reject loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+loc_tip=$(branch_tip loc)
+remote_before=$(remote_refs)
+if reject_all_pushes; then
+    pass 'fixture: remote update hook installed to reject the push'
+else
+    fail 'fixture: remote update hook installed to reject the push'
+fi
+run_l --push-branch loc >"$CASE/push-reject.log" 2>&1
+rc=$?
+OUT="$CASE/push-reject.log"
+expect_eq '--push-branch with a rejected push exits 4' 4 "$rc"
+expect_grep_fixed 'push rejection says the remote branch was not changed' "pushing local branch 'loc' failed; the remote branch was not changed" "$CASE/push-reject.log"
+expect_grep 'push rejection shows git output hints' 'git said:' "$CASE/push-reject.log"
+expect_grep 'push rejection shows the remote/hook rejection' 'hook declined|remote rejected|failed to push' "$CASE/push-reject.log"
+expect_eq 'push rejection leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'push rejection creates no remote loc branch' '' "$(remote_tip loc)"
+expect_eq 'push rejection leaves the local tip unchanged' "$loc_tip" "$(branch_tip loc)"
+clear_push_hook
+expect_merge_clean 'push-branch rejection'
+
+REPO_URL="$CASE/no-such-remote"
+run_l --push-branch loc >"$CASE/push-network.log" 2>&1
+rc=$?
+OUT="$CASE/push-network.log"
+expect_eq '--push-branch with an unreachable remote exits 4' 4 "$rc"
+expect_grep_fixed 'push-branch unreachable remote reports the query failure' "cannot query the remote repository for branch 'loc'" "$CASE/push-network.log"
+expect_grep_fixed 'push-branch unreachable remote says nothing was pushed' 'Nothing was pushed; the remote branch was not changed.' "$CASE/push-network.log"
+expect_grep_fixed 'push-branch unreachable remote hints at the network/login' 'Check the network connection and the GitHub login' "$CASE/push-network.log"
+expect_eq 'push-branch unreachable remote leaves the local tip unchanged' "$loc_tip" "$(branch_tip loc)"
+
+# --- push-branch: missing local branch and invalid name ---------------------
+new_remote_case push-branch-missing-local
+remote_before=$(remote_refs)
+run_l --push-branch nope >"$CASE/push-missing.log" 2>&1
+rc=$?
+OUT="$CASE/push-missing.log"
+expect_eq '--push-branch with a missing local branch exits 2' 2 "$rc"
+expect_grep_fixed 'push-branch missing local says the branch does not exist' "local branch 'nope' does not exist in $BR" "$CASE/push-missing.log"
+expect_grep_fixed 'push-branch missing local hints at --create-branch' "Create it first: m2tw-latest-build --create-branch 'nope' --from BASE" "$CASE/push-missing.log"
+expect_grep_fixed 'push-branch missing local hints at --branch-list' 'List local branches with: m2tw-latest-build --branch-list' "$CASE/push-missing.log"
+expect_eq 'push-branch missing local leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'push-branch missing local creates no local branch' '' "$(branch_tip nope)"
+
+run_l --push-branch 'bad..x' >"$CASE/push-invalid.log" 2>&1
+rc=$?
+OUT="$CASE/push-invalid.log"
+expect_eq '--push-branch with an invalid name exits 2' 2 "$rc"
+expect_grep_fixed 'push-branch invalid name is refused as an invalid branch name' 'invalid branch name: bad..x' "$CASE/push-invalid.log"
+expect_eq 'push-branch invalid name leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'push-branch missing local / invalid name'
+
+# --- lock busy: push-branch, create --push and merge-remote all exit 75 -----
+new_remote_case remote-operations-lock
+expect_ok 'fixture: remote-lock local loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content'
+loc_tip=$(branch_tip loc)
+remote_before=$(remote_refs)
+exec 8>"${BR}.lock"
+if flock -n 8; then
+    run_l --push-branch loc >"$CASE/push-lock.log" 2>&1
+    rc=$?
+    OUT="$CASE/push-lock.log"
+    expect_eq '--push-branch exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'push-branch busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/push-lock.log"
+    expect_eq 'push-branch busy-lock leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+    expect_eq 'push-branch busy-lock leaves the local tip unchanged' "$loc_tip" "$(branch_tip loc)"
+
+    run_l --create-branch lockpush --from 2022 --push >"$CASE/create-lock.log" 2>&1
+    rc=$?
+    OUT="$CASE/create-lock.log"
+    expect_eq '--create-branch --push exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'create --push busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/create-lock.log"
+    expect_eq 'create --push busy-lock creates no local branch' '' "$(branch_tip lockpush)"
+    expect_eq 'create --push busy-lock leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+
+    run_l --merge-remote 2022 --merge beta >"$CASE/merge-remote-lock.log" 2>&1
+    rc=$?
+    OUT="$CASE/merge-remote-lock.log"
+    expect_eq '--merge-remote exits 75 while the branch-repository lock is held' 75 "$rc"
+    expect_grep_i 'merge-remote busy-lock output explains the lock' 'lock|another local branch operation' "$CASE/merge-remote-lock.log"
+    expect_eq 'merge-remote busy-lock creates no local target branch' '' "$(branch_tip 2022)"
+    expect_eq 'merge-remote busy-lock leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+    expect_merge_clean 'remote-operation busy-lock refusals'
+else
+    fail 'fixture: could not hold the branch-repository lock for remote operations'
+fi
+exec 8>&-
+
+printf '\n--- remote operations: --create-branch --push ---\n'
+
+# --- create --push: remote branch created; push lines after the create output -
+new_remote_case create-push
+base_tip=$(remote_tip 2022)
+remote_before=$(remote_refs)
+run_l --create-branch newb --from 2022 --push >"$CASE/create-push.log" 2>&1
+rc=$?
+OUT="$CASE/create-push.log"
+expect_eq '--create-branch --push exits 0' 0 "$rc"
+tip=$(branch_tip newb)
+expect_eq 'create --push creates the local branch at the base tip' "$base_tip" "$tip"
+expect_eq 'create --push creates the remote branch at the same tip' "$tip" "$(remote_tip newb)"
+expect_grep_fixed 'create --push prints the created local line' "created local branch 'newb' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})" "$CASE/create-push.log"
+expect_grep_fixed 'create --push prints the created remote line' "created remote branch 'newb' at ${tip:0:12} (pushed local branch 'newb')" "$CASE/create-push.log"
+expect_eq 'create --push leaves other remote refs unchanged' "$remote_before" "$(remote_refs_except newb)"
+expect_eq 'create --push new local branch has no upstream tracking' '' "$(git -C "$BR" config --get branch.newb.remote 2>/dev/null || true)"
+local_line=$(grep -nF "created local branch 'newb'" "$CASE/create-push.log" | head -n 1 | cut -d: -f1)
+remote_line=$(grep -nF "created remote branch 'newb'" "$CASE/create-push.log" | head -n 1 | cut -d: -f1)
+if [ -n "$local_line" ] && [ -n "$remote_line" ] && [ "$local_line" -lt "$remote_line" ]; then
+    pass 'create --push prints the create output before the push line'
+else
+    fail 'create --push prints the create output before the push line'
+fi
+expect_merge_clean 'create --push clean'
+
+# create + merge + push: local merge first, then the remote branch is created
+expect_ok 'fixture: create-push local loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content' 'loc commit'
+loc_tip=$(branch_tip loc)
+remote_after_newb=$(remote_refs)
+run_l --create-branch newb2 --from 2022 --merge loc --push >"$CASE/create-merge-push.log" 2>&1
+rc=$?
+OUT="$CASE/create-merge-push.log"
+expect_eq 'create+merge+push exits 0' 0 "$rc"
+tip2=$(branch_tip newb2)
+expect_eq 'create+merge+push local branch is at the merged tip' "$loc_tip" "$tip2"
+expect_eq 'create+merge+push remote branch is at the merged tip' "$tip2" "$(remote_tip newb2)"
+expect_grep_fixed 'create+merge+push prints the merged source line' "source 'loc': merged" "$CASE/create-merge-push.log"
+expect_grep_fixed 'create+merge+push prints the created remote line' "created remote branch 'newb2' at ${tip2:0:12} (pushed local branch 'newb2')" "$CASE/create-merge-push.log"
+expect_eq 'create+merge+push leaves other remote refs unchanged' "$remote_after_newb" "$(remote_refs_except newb2)"
+local_line=$(grep -nF "created local branch 'newb2'" "$CASE/create-merge-push.log" | head -n 1 | cut -d: -f1)
+source_line=$(grep -nF "source 'loc': merged" "$CASE/create-merge-push.log" | head -n 1 | cut -d: -f1)
+remote_line=$(grep -nF "created remote branch 'newb2'" "$CASE/create-merge-push.log" | head -n 1 | cut -d: -f1)
+if [ -n "$local_line" ] && [ -n "$source_line" ] && [ -n "$remote_line" ] \
+        && [ "$local_line" -lt "$source_line" ] && [ "$source_line" -lt "$remote_line" ]; then
+    pass 'create+merge+push prints create, merge and push output in order'
+else
+    fail 'create+merge+push prints create, merge and push output in order'
+fi
+expect_merge_clean 'create+merge+push clean'
+
+# no --push: unchanged v0.0028 behaviour, no remote branch / remote write
+remote_before_nopush=$(remote_refs)
+run_l --create-branch localonly --from 2022 >"$CASE/create-nopush.log" 2>&1
+rc=$?
+OUT="$CASE/create-nopush.log"
+expect_eq '--create-branch without --push still exits 0' 0 "$rc"
+expect_eq '--create-branch without --push creates the local branch' "$base_tip" "$(branch_tip localonly)"
+expect_eq '--create-branch without --push creates no remote branch' '' "$(remote_tip localonly)"
+expect_eq '--create-branch without --push leaves the remote unchanged' "$remote_before_nopush" "$(remote_refs)"
+expected_nopush="[m2tw] created local branch 'localonly' at ${base_tip:0:12} (base: remote 2022 @ ${base_tip:0:8})
+[m2tw] local only: nothing was pushed. Build it with: m2tw-latest-build --branch 'localonly'"
+expect_eq '--create-branch without --push output is still exactly the two v0.0028 lines' "$expected_nopush" "$(cat "$CASE/create-nopush.log")"
+
+# the v0.0027 remote-name collision rule still applies with --push
+remote_before_collision=$(remote_refs)
+run_l --create-branch beta --from 2022 --push >"$CASE/create-push-collision.log" 2>&1
+rc=$?
+OUT="$CASE/create-push-collision.log"
+expect_eq 'create --push with an existing remote name still fails with the collision (exit 2)' 2 "$rc"
+expect_grep_fixed 'create --push collision reports the existing remote branch' "a remote branch named 'beta' already exists" "$CASE/create-push-collision.log"
+expect_eq 'create --push collision creates no local branch' '' "$(branch_tip beta)"
+expect_eq 'create --push collision leaves the remote unchanged' "$remote_before_collision" "$(remote_refs)"
+
+# --- create --push with a rejected push: the local branch is kept ------------
+new_remote_case create-push-failure
+base_tip=$(remote_tip 2022)
+remote_before=$(remote_refs)
+if reject_all_pushes; then
+    pass 'fixture: remote update hook installed to reject create --push'
+else
+    fail 'fixture: remote update hook installed to reject create --push'
+fi
+run_l --create-branch newfail --from 2022 --push >"$CASE/create-push-fail.log" 2>&1
+rc=$?
+OUT="$CASE/create-push-fail.log"
+expect_eq 'create --push with a rejected push exits 4' 4 "$rc"
+expect_grep_fixed 'create --push failure prints the created local line first' "created local branch 'newfail' at ${base_tip:0:12}" "$CASE/create-push-fail.log"
+expect_grep_fixed 'create --push failure says the local branch was created but the push failed' "local branch 'newfail' was created locally, but the push failed; the remote branch was not changed" "$CASE/create-push-fail.log"
+expect_grep_fixed 'create --push failure says the local branch was kept' "The local branch 'newfail' was kept; upload it with: m2tw-latest-build --push-branch 'newfail'" "$CASE/create-push-fail.log"
+expect_grep 'create --push failure shows git output hints' 'git said:' "$CASE/create-push-fail.log"
+expect_eq 'create --push failure keeps the local branch' "$base_tip" "$(branch_tip newfail)"
+expect_eq 'create --push failure creates no remote branch' '' "$(remote_tip newfail)"
+expect_eq 'create --push failure leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'create --push failure keeps no upstream tracking on the kept branch' '' "$(git -C "$BR" config --get branch.newfail.remote 2>/dev/null || true)"
+expect_merge_clean 'create --push failure'
+
+# create + merge + push failure: the merged local branch is kept, remote unchanged
+expect_ok 'fixture: create-push-failure loc' run_l --create-branch loc --from 2022
+add_local_commit loc loc.txt 'loc content'
+loc_tip=$(branch_tip loc)
+remote_before2=$(remote_refs)
+run_l --create-branch failm --from 2022 --merge loc --push >"$CASE/create-merge-push-fail.log" 2>&1
+rc=$?
+OUT="$CASE/create-merge-push-fail.log"
+expect_eq 'create+merge+push with a rejected push exits 4' 4 "$rc"
+expect_grep_fixed 'create+merge+push failure prints the merged source line' "source 'loc': merged" "$CASE/create-merge-push-fail.log"
+expect_grep_fixed 'create+merge+push failure prints the new merged tip' "new tip: ${loc_tip:0:12}" "$CASE/create-merge-push-fail.log"
+expect_grep_fixed 'create+merge+push failure says the push failed and the remote was not changed' "local branch 'failm' was created locally, but the push failed; the remote branch was not changed" "$CASE/create-merge-push-fail.log"
+expect_grep_fixed 'create+merge+push failure says the local branch was kept' "The local branch 'failm' was kept; upload it with: m2tw-latest-build --push-branch 'failm'" "$CASE/create-merge-push-fail.log"
+expect_eq 'create+merge+push failure keeps the local branch at the merged tip' "$loc_tip" "$(branch_tip failm)"
+expect_eq 'create+merge+push failure creates no remote branch' '' "$(remote_tip failm)"
+expect_eq 'create+merge+push failure leaves the remote unchanged' "$remote_before2" "$(remote_refs)"
+expect_merge_clean 'create+merge+push failure'
+clear_push_hook
+
+printf '\n--- remote operations: --merge-remote ---\n'
+
+# Semantics pinned by the cases below: a plain --merge name always means the
+# REMOTE branch even when a local branch of the same name exists; origin/TARGET
+# is stripped to TARGET for local-target handling and for the self-source
+# refusal (origin/T == T); and the local target is only created / fast-forwarded
+# after the target+sources are fetched and the git-identity check has passed, so
+# a missing identity leaves an absent local target absent and an existing one
+# untouched.  Push rejection is simulated with the bare remote's update hook.
+
+# --- clean multi-source remote merge: local target created, only target pushed
+new_remote_case merge-remote-clean
+# a local branch with the source name exists (ahead of the remote); a plain
+# --merge name must still mean the REMOTE branch
+expect_ok 'fixture: merge-remote-clean local s1' run_l --create-branch s1 --from 2022
+add_local_commit s1 local-s1.txt 'local s1 content' 'local s1 commit'
+local_s1_tip=$(branch_tip s1)
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+add_remote_branch s2 2022 s2.txt 's2 content' 's2 commit'
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+tgt_tip=$(remote_tip tgt)
+s1_tip=$(remote_tip s1)
+s2_tip=$(remote_tip s2)
+others_before=$(remote_refs_except tgt)
+PUSH_LOG="$CASE/pushes.log"
+: >"$PUSH_LOG"
+GITDIR=$(make_push_logger "$PUSH_LOG")
+EXTRA_ENV=(PATH="$GITDIR:$PATH")
+run_l --merge-remote origin/tgt --merge origin/s1 --merge s2 >"$CASE/merge-clean.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/merge-clean.log"
+expect_eq '--merge-remote clean multi-source merge exits 0' 0 "$rc"
+new_tip=$(remote_tip tgt)
+expect_eq 'merge-remote local target is at the merged remote tip' "$new_tip" "$(branch_tip tgt)"
+if [ -n "$new_tip" ] && [ "$new_tip" != "$tgt_tip" ]; then
+    pass 'merge-remote updated the remote target'
+else
+    fail 'merge-remote updated the remote target'
+fi
+expect_eq 'merge-remote remote target has the remote s1 content' 's1 content' "$(git -C "$REMOTE_BARE" show tgt:s1.txt 2>/dev/null)"
+expect_eq 'merge-remote remote target has the s2 content' 's2 content' "$(git -C "$REMOTE_BARE" show tgt:s2.txt 2>/dev/null)"
+expect_eq 'merge-remote remote target keeps its own content' 'tgt content' "$(git -C "$REMOTE_BARE" show tgt:tgt.txt 2>/dev/null)"
+if git -C "$REMOTE_BARE" cat-file -e tgt:local-s1.txt 2>/dev/null; then
+    fail 'merge-remote plain source name uses the REMOTE branch, not the same-named local one'
+else
+    pass 'merge-remote plain source name uses the REMOTE branch, not the same-named local one'
+fi
+expect_eq 'merge-remote leaves the same-named local source branch unchanged' "$local_s1_tip" "$(branch_tip s1)"
+expect_ancestor 'merge-remote local target contains the remote s1 tip' "$s1_tip" tgt
+expect_ancestor 'merge-remote local target contains the remote s2 tip' "$s2_tip" tgt
+git -C "$REMOTE_BARE" log --format='%s' tgt >"$CASE/remote-log.txt" 2>/dev/null
+expect_grep 'merge-remote commit message names s1 and the target' "Merge branch 's1' into tgt" "$CASE/remote-log.txt"
+expect_grep 'merge-remote commit message names s2 and the target' "Merge branch 's2' into tgt" "$CASE/remote-log.txt"
+expect_grep_fixed 'merge-remote clean prints source s1 line' "source 's1': merged" "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean prints source s2 line' "source 's2': merged" "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean summary' "merged 2 source(s) into remote branch 'tgt' (0 already up to date)" "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean merged detail in CLI order' '  merged: s1 s2' "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean updated line' "remote branch 'tgt' updated: ${tgt_tip:0:12} -> ${new_tip:0:12}" "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean local target line' "local branch 'tgt' now at ${new_tip:0:12}" "$CASE/merge-clean.log"
+expect_grep_fixed 'merge-remote clean final line says only the target was pushed' "only remote branch 'tgt' was pushed (nothing else was changed)." "$CASE/merge-clean.log"
+expect_eq 'merge-remote clean leaves non-target remote refs unchanged' "$others_before" "$(remote_refs_except tgt)"
+expect_eq 'merge-remote clean makes exactly one push call' 1 "$(wc -l <"$PUSH_LOG" 2>/dev/null || echo 0)"
+expect_grep_fixed 'merge-remote push targets only refs/heads/tgt' 'refs/heads/tgt:refs/heads/tgt' "$PUSH_LOG"
+expect_grep_fixed 'merge-remote pushes to M2TW_REPO_URL' "push $REMOTE_BARE " "$PUSH_LOG"
+expect_no_grep 'merge-remote push has no --force/--force-with-lease' 'force' "$PUSH_LOG"
+expect_no_grep 'merge-remote push refspec has no + (no forced update)' '\+refs/heads' "$PUSH_LOG"
+expect_eq 'merge-remote sets GIT_TERMINAL_PROMPT=0 for the push' 1 "$(grep -cx '0' "${PUSH_LOG}.env" 2>/dev/null || true)"
+expect_no_grep 'merge-remote push does not include the source s1' 'refs/heads/s1' "$PUSH_LOG"
+expect_no_grep 'merge-remote push does not include the source s2' 'refs/heads/s2' "$PUSH_LOG"
+expect_no_grep 'merge-remote push does not include the local base branch' 'refs/heads/2022' "$PUSH_LOG"
+expect_eq 'merge-remote-created local target has no upstream tracking' '' "$(git -C "$BR" config --get branch.tgt.remote 2>/dev/null || true)"
+expect_merge_clean 'merge-remote clean'
+
+# --- remote fast-forward merge: source descends from the target -------------
+new_remote_case merge-remote-ff
+old_2022=$(remote_tip 2022)
+beta_tip=$(remote_tip beta)
+others_before=$(remote_refs_except 2022)
+run_l --merge-remote 2022 --merge origin/beta >"$CASE/merge-ff.log" 2>&1
+rc=$?
+OUT="$CASE/merge-ff.log"
+expect_eq 'merge-remote fast-forward exits 0' 0 "$rc"
+expect_eq 'merge-remote fast-forward moves the remote target to the source tip' "$beta_tip" "$(remote_tip 2022)"
+expect_eq 'merge-remote fast-forward leaves the local target at the same tip' "$beta_tip" "$(branch_tip 2022)"
+expect_eq 'merge-remote fast-forward remote target has the source content' 'beta content' "$(git -C "$REMOTE_BARE" show 2022:beta.txt 2>/dev/null)"
+expect_eq 'merge-remote fast-forward records no merge commit' 0 "$(git -C "$REMOTE_BARE" rev-list --merges --count 2022 2>/dev/null || echo 0)"
+expect_grep_fixed 'merge-remote fast-forward prints the source line' "source 'beta': merged" "$CASE/merge-ff.log"
+expect_grep_fixed 'merge-remote fast-forward summary' "merged 1 source(s) into remote branch '2022' (0 already up to date)" "$CASE/merge-ff.log"
+expect_grep_fixed 'merge-remote fast-forward updated line' "remote branch '2022' updated: ${old_2022:0:12} -> ${beta_tip:0:12}" "$CASE/merge-ff.log"
+expect_grep_fixed 'merge-remote fast-forward local target line' "local branch '2022' now at ${beta_tip:0:12}" "$CASE/merge-ff.log"
+expect_grep_fixed 'merge-remote fast-forward final only-target line' "only remote branch '2022' was pushed (nothing else was changed)." "$CASE/merge-ff.log"
+expect_eq 'merge-remote fast-forward leaves non-target remote refs unchanged' "$others_before" "$(remote_refs_except 2022)"
+expect_eq 'merge-remote-created local 2022 has no upstream tracking' '' "$(git -C "$BR" config --get branch.2022.remote 2>/dev/null || true)"
+expect_merge_clean 'merge-remote fast-forward'
+
+# --- all sources already up to date: remote unchanged, local target created --
+new_remote_case merge-remote-uptodate
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+tgt_tip=$(remote_tip tgt)
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge 2022 --merge 2022 >"$CASE/merge-uptodate.log" 2>&1
+rc=$?
+OUT="$CASE/merge-uptodate.log"
+expect_eq 'merge-remote with only up-to-date sources exits 0' 0 "$rc"
+expect_eq 'merge-remote up-to-date leaves the remote target tip unchanged' "$tgt_tip" "$(remote_tip tgt)"
+expect_eq 'merge-remote up-to-date keeps the local target at the remote tip' "$tgt_tip" "$(branch_tip tgt)"
+expect_grep_fixed 'merge-remote up-to-date prints the source line' "source '2022': already up to date" "$CASE/merge-uptodate.log"
+expect_eq 'merge-remote identical remote source names are deduplicated to one source line' 1 "$(grep -cF "source '2022':" "$CASE/merge-uptodate.log" 2>/dev/null || true)"
+expect_grep_fixed 'merge-remote up-to-date summary' "merged 0 source(s) into remote branch 'tgt' (1 already up to date)" "$CASE/merge-uptodate.log"
+expect_grep_fixed 'merge-remote up-to-date detail line' '  already up to date: 2022' "$CASE/merge-uptodate.log"
+expect_no_grep 'merge-remote up-to-date omits the empty merged detail line' 'merged: ' "$CASE/merge-uptodate.log"
+expect_grep_fixed 'merge-remote up-to-date line' "remote branch 'tgt' is already up to date at ${tgt_tip:0:12}" "$CASE/merge-uptodate.log"
+expect_grep_fixed 'merge-remote up-to-date local target line' "local branch 'tgt' now at ${tgt_tip:0:12}" "$CASE/merge-uptodate.log"
+expect_grep_fixed 'merge-remote up-to-date final only-target line' "only remote branch 'tgt' was pushed (nothing else was changed)." "$CASE/merge-uptodate.log"
+expect_eq 'merge-remote up-to-date leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote up-to-date'
+
+# --- local target behind the remote is fast-forwarded to the remote first ----
+new_remote_case merge-remote-local-behind
+expect_ok 'fixture: create local tgt before the remote tgt exists' run_l --create-branch tgt --from 2022
+local_tgt_old=$(branch_tip tgt)
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+tgt_remote=$(remote_tip tgt)
+others_before=$(remote_refs_except tgt)
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-behind.log" 2>&1
+rc=$?
+OUT="$CASE/merge-behind.log"
+expect_eq 'merge-remote with a local target behind the remote exits 0' 0 "$rc"
+new_tip=$(remote_tip tgt)
+expect_eq 'merge-remote local target ends at the merged remote tip' "$new_tip" "$(branch_tip tgt)"
+expect_eq 'merge-remote local target contains the remote target content' 'tgt content' "$(git -C "$BR" show tgt:tgt.txt 2>/dev/null)"
+expect_eq 'merge-remote local target contains the merged source content' 's1 content' "$(git -C "$BR" show tgt:s1.txt 2>/dev/null)"
+expect_grep_fixed 'merge-remote local-behind prints the source line' "source 's1': merged" "$CASE/merge-behind.log"
+expect_grep_fixed 'merge-remote local-behind updated line' "remote branch 'tgt' updated: ${tgt_remote:0:12} -> ${new_tip:0:12}" "$CASE/merge-behind.log"
+expect_grep_fixed 'merge-remote local-behind local target line' "local branch 'tgt' now at ${new_tip:0:12}" "$CASE/merge-behind.log"
+expect_eq 'merge-remote local-behind leaves non-target remote refs unchanged' "$others_before" "$(remote_refs_except tgt)"
+if [ "$local_tgt_old" != "$new_tip" ]; then
+    pass 'merge-remote local-behind advanced the local target from its old tip'
+else
+    fail 'merge-remote local-behind advanced the local target from its old tip'
+fi
+expect_merge_clean 'merge-remote local behind'
+
+# --- local target ahead/diverged: refused (exit 2), nothing changed ----------
+new_remote_case merge-remote-local-ahead
+expect_ok 'fixture: merge-remote-local-ahead local tgt' run_l --create-branch tgt --from 2022
+add_local_commit tgt local-only.txt 'local only content' 'local only commit'
+local_tgt_tip=$(branch_tip tgt)
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-ahead.log" 2>&1
+rc=$?
+OUT="$CASE/merge-ahead.log"
+expect_eq 'merge-remote with a diverged local target is refused (exit 2)' 2 "$rc"
+expect_grep_fixed 'merge-remote local-ahead says the local branch has commits not on the remote' "local branch 'tgt' has commits that are not on the remote branch 'tgt' (or has diverged); nothing was changed" "$CASE/merge-ahead.log"
+expect_grep_fixed 'merge-remote local-ahead hints at --push-branch' "Upload it first: m2tw-latest-build --push-branch 'tgt'" "$CASE/merge-ahead.log"
+expect_grep_fixed 'merge-remote local-ahead hints at moving/deleting the local branch' 'Or move/delete the local branch, then merge the remote branches again.' "$CASE/merge-ahead.log"
+expect_grep_fixed 'merge-remote local-ahead says it never force-pushes' 'The remote merge uses the remote branch as its base; it never force-pushes.' "$CASE/merge-ahead.log"
+expect_no_grep 'merge-remote local-ahead does not merge any source' "source 's1'" "$CASE/merge-ahead.log"
+expect_eq 'merge-remote local-ahead leaves the local target tip unchanged' "$local_tgt_tip" "$(branch_tip tgt)"
+expect_eq 'merge-remote local-ahead leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote local ahead refusal'
+
+# --- local target checked out in a user worktree: refused; succeeds after ----
+new_remote_case merge-remote-worktree
+expect_ok 'fixture: create local tgt for the worktree guard' run_l --create-branch tgt --from 2022
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+USER_WT="$CASE/user-worktree"
+if git -C "$BR" worktree add --quiet "$USER_WT" tgt >"$OUT" 2>&1 \
+        && [ "$(git -C "$USER_WT" rev-parse --abbrev-ref HEAD 2>/dev/null)" = tgt ]; then
+    pass 'fixture: user worktree on local tgt for merge-remote'
+else
+    fail 'fixture: user worktree on local tgt for merge-remote'
+fi
+remote_before=$(remote_refs)
+local_tgt_tip=$(branch_tip tgt)
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-worktree.log" 2>&1
+rc=$?
+OUT="$CASE/merge-worktree.log"
+expect_eq 'merge-remote with the local target in a user worktree is refused (exit 2)' 2 "$rc"
+expect_grep_fixed 'merge-remote worktree guard names the user worktree' "local branch 'tgt' is checked out in another worktree: $USER_WT" "$CASE/merge-worktree.log"
+expect_eq 'merge-remote worktree guard leaves the local target tip unchanged' "$local_tgt_tip" "$(branch_tip tgt)"
+expect_eq 'merge-remote worktree guard leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_eq 'merge-remote worktree guard leaves the user worktree at its commit' "$local_tgt_tip" "$(git -C "$USER_WT" rev-parse HEAD 2>/dev/null)"
+git -C "$BR" worktree list --porcelain >"$CASE/worktrees.txt" 2>/dev/null
+expect_grep_fixed 'merge-remote worktree guard keeps the user worktree listed' "worktree $USER_WT" "$CASE/worktrees.txt"
+expect_no_merge_temp 'merge-remote worktree guard leaves no .m2tw-merge.* temp dir'
+expect_no_file 'merge-remote worktree guard leaves no legacy .merge-worktree' "${BR}.merge-worktree"
+
+git -C "$BR" worktree remove "$USER_WT" >"$OUT" 2>&1
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-worktree-ok.log" 2>&1
+rc=$?
+OUT="$CASE/merge-worktree-ok.log"
+expect_eq 'merge-remote succeeds after the user worktree is removed' 0 "$rc"
+new_tip=$(remote_tip tgt)
+expect_eq 'merge-remote after worktree removal leaves the local target at the merged tip' "$new_tip" "$(branch_tip tgt)"
+expect_eq 'merge-remote after worktree removal local target has the remote target content' 'tgt content' "$(git -C "$BR" show tgt:tgt.txt 2>/dev/null)"
+expect_eq 'merge-remote after worktree removal local target has the source content' 's1 content' "$(git -C "$BR" show tgt:s1.txt 2>/dev/null)"
+expect_merge_clean 'merge-remote after worktree removal'
+
+# --- missing remote target: exit 4, nothing changed -------------------------
+new_remote_case merge-remote-target-missing
+remote_before=$(remote_refs)
+run_l --merge-remote no-such-target --merge beta >"$CASE/merge-target-missing.log" 2>&1
+rc=$?
+OUT="$CASE/merge-target-missing.log"
+expect_eq 'merge-remote with a missing remote target exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote missing target reports the branch' "branch 'no-such-target' was not found in $REMOTE_BARE" "$CASE/merge-target-missing.log"
+expect_grep_fixed 'merge-remote missing target hints at --branch-list' 'List remote branches with: m2tw-latest-build --branch-list' "$CASE/merge-target-missing.log"
+expect_grep_fixed 'merge-remote missing target says the target must exist and nothing changed' 'The remote target branch must already exist; nothing was changed.' "$CASE/merge-target-missing.log"
+expect_no_grep 'merge-remote missing target does not resolve/merge a source' "source 'beta'" "$CASE/merge-target-missing.log"
+expect_eq 'merge-remote missing target creates no local target' '' "$(branch_tip no-such-target)"
+expect_eq 'merge-remote missing target leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote missing target'
+
+# --- missing remote source: exit 4, local target not created, nothing pushed --
+new_remote_case merge-remote-source-missing
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge s1 --merge no-such-source >"$CASE/merge-source-missing.log" 2>&1
+rc=$?
+OUT="$CASE/merge-source-missing.log"
+expect_eq 'merge-remote with a missing remote source exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote missing source reports the branch' "branch 'no-such-source' was not found in $REMOTE_BARE" "$CASE/merge-source-missing.log"
+expect_grep_fixed 'merge-remote missing source hints at --branch-list' 'List remote branches with: m2tw-latest-build --branch-list' "$CASE/merge-source-missing.log"
+expect_grep_fixed 'merge-remote missing source says nothing was changed or pushed' 'Nothing was changed; nothing was pushed.' "$CASE/merge-source-missing.log"
+expect_no_grep 'merge-remote missing source does not merge the resolvable source' "source 's1'" "$CASE/merge-source-missing.log"
+expect_eq 'merge-remote missing source does not create the local target' '' "$(branch_tip tgt)"
+expect_eq 'merge-remote missing source leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote missing source'
+
+# --- self-source / no sources: exit 2, no repo or remote change --------------
+new_remote_case merge-remote-self
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge tgt >"$CASE/merge-self.log" 2>&1
+rc=$?
+OUT="$CASE/merge-self.log"
+expect_eq 'merge-remote with source == target is refused (exit 2)' 2 "$rc"
+expect_grep_fixed 'merge-remote self-source refusal names the remote branch' "cannot merge remote branch 'tgt' into itself" "$CASE/merge-self.log"
+expect_no_file 'merge-remote self-source refusal creates no branch repository' "$BR"
+expect_no_file 'merge-remote self-source refusal creates no lock' "${BR}.lock"
+expect_eq 'merge-remote self-source refusal leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+
+run_l --merge-remote origin/tgt --merge tgt >"$CASE/merge-self-origin.log" 2>&1
+rc=$?
+OUT="$CASE/merge-self-origin.log"
+expect_eq 'merge-remote origin/TARGET with source TARGET is still a self-source (exit 2)' 2 "$rc"
+expect_grep_fixed 'merge-remote origin/ self-source refusal names the remote branch' "cannot merge remote branch 'tgt' into itself" "$CASE/merge-self-origin.log"
+expect_no_file 'merge-remote origin/ self-source refusal creates no branch repository' "$BR"
+
+expect_rc '--merge-remote without any --merge is refused' 2 run_l --merge-remote tgt
+expect_grep_fixed 'merge-remote without --merge says it needs at least one source' '--merge-remote needs at least one --merge SOURCE' "$OUT"
+expect_rc '--merge-remote without a value is refused' 2 run_l --merge-remote
+expect_grep_fixed 'merge-remote without a value says it needs a remote target branch' '--merge-remote needs a remote target branch' "$OUT"
+expect_no_file 'merge-remote usage refusals create no branch repository' "$BR"
+expect_eq 'merge-remote usage refusals leave the remote unchanged' "$remote_before" "$(remote_refs)"
+
+# --- conflict with no local target: created local target deleted again -------
+new_remote_case merge-remote-conflict-deleted
+add_remote_branch tgt 2022 base.txt 'tgt base change' 'tgt base commit'
+add_remote_branch s_clean 2022 clean.txt 'clean content' 's_clean commit'
+add_remote_branch s_conf 2022 base.txt 'conflicting change' 's_conf commit'
+tgt_tip=$(remote_tip tgt)
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge s_clean --merge s_conf >"$CASE/merge-conflict.log" 2>&1
+rc=$?
+OUT="$CASE/merge-conflict.log"
+expect_eq 'merge-remote conflict with no local target exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote conflict prints the earlier clean source merged' "source 's_clean': merged" "$CASE/merge-conflict.log"
+expect_grep_fixed 'merge-remote conflict title says nothing was pushed' "auto-merge failed for source 's_conf' into remote branch 'tgt' (conflict or merge error); NOTHING was pushed" "$CASE/merge-conflict.log"
+expect_grep_fixed 'merge-remote conflict says the created local target was removed again' "Local branch 'tgt' was removed again; the remote branch was not changed." "$CASE/merge-conflict.log"
+expect_grep_fixed 'merge-remote conflict hint says only clean merges are performed' 'Only clean/auto-merge-able merges are performed' "$CASE/merge-conflict.log"
+expect_grep_fixed 'merge-remote conflict hint points at --branch-list' 'Inspect the source branch: m2tw-latest-build --branch-list' "$CASE/merge-conflict.log"
+expect_grep 'merge-remote conflict output includes the git merge output' 'CONFLICT|Merge conflict' "$CASE/merge-conflict.log"
+expect_eq 'merge-remote conflict removes the local target created by this run' '' "$(branch_tip tgt)"
+expect_eq 'merge-remote conflict leaves the remote target tip unchanged' "$tgt_tip" "$(remote_tip tgt)"
+expect_eq 'merge-remote conflict leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote conflict (created local deleted)'
+
+# --- conflict with an existing local target: restored to its old tip ---------
+new_remote_case merge-remote-conflict-restored
+expect_ok 'fixture: merge-remote conflict local tgt first' run_l --create-branch tgt --from 2022
+local_before=$(branch_tip tgt)
+add_remote_branch tgt 2022 base.txt 'tgt base change' 'tgt base commit'
+add_remote_branch s_clean 2022 clean.txt 'clean content' 's_clean commit'
+add_remote_branch s_conf 2022 base.txt 'conflicting change' 's_conf commit'
+tgt_tip=$(remote_tip tgt)
+remote_before=$(remote_refs)
+run_l --merge-remote tgt --merge s_clean --merge s_conf >"$CASE/merge-conflict-restore.log" 2>&1
+rc=$?
+OUT="$CASE/merge-conflict-restore.log"
+expect_eq 'merge-remote conflict with an existing local target exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote conflict prints the earlier clean source merged' "source 's_clean': merged" "$CASE/merge-conflict-restore.log"
+expect_grep_fixed 'merge-remote conflict title says nothing was pushed' "auto-merge failed for source 's_conf' into remote branch 'tgt' (conflict or merge error); NOTHING was pushed" "$CASE/merge-conflict-restore.log"
+expect_grep_fixed 'merge-remote conflict says the local target was restored to its pre-operation tip' "Local branch 'tgt' was restored to ${local_before:0:12}; the remote branch was not changed." "$CASE/merge-conflict-restore.log"
+expect_eq 'merge-remote conflict restores the local target tip' "$local_before" "$(branch_tip tgt)"
+expect_eq 'merge-remote conflict restored local target has no clean content' '' "$(git -C "$BR" show tgt:clean.txt 2>/dev/null || true)"
+expect_eq 'merge-remote conflict leaves the remote target tip unchanged' "$tgt_tip" "$(remote_tip tgt)"
+expect_eq 'merge-remote conflict leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote conflict (existing local restored)'
+
+# --- push rejected (no local target): created local target deleted again -----
+new_remote_case merge-remote-push-reject-deleted
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+tgt_tip=$(remote_tip tgt)
+remote_before=$(remote_refs)
+if reject_push_ref tgt; then
+    pass 'fixture: update hook rejects only refs/heads/tgt'
+else
+    fail 'fixture: update hook rejects only refs/heads/tgt'
+fi
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-push-reject.log" 2>&1
+rc=$?
+OUT="$CASE/merge-push-reject.log"
+expect_eq 'merge-remote with a rejected target push exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote push failure prints the source line before failing' "source 's1': merged" "$CASE/merge-push-reject.log"
+expect_grep_fixed 'merge-remote push failure says the remote branch was not changed' "pushing remote branch 'tgt' failed; the remote branch was not changed" "$CASE/merge-push-reject.log"
+expect_grep 'merge-remote push failure shows git output hints' 'git said:' "$CASE/merge-push-reject.log"
+expect_grep_fixed 'merge-remote push failure says the created local target was removed again' "Local branch 'tgt' was removed again; the remote branch was not changed." "$CASE/merge-push-reject.log"
+expect_grep_fixed 'merge-remote push failure tells the user to rerun after checking the remote' 'Run the merge again after checking the remote branch' "$CASE/merge-push-reject.log"
+expect_eq 'merge-remote push failure removes the local target created by this run' '' "$(branch_tip tgt)"
+expect_eq 'merge-remote push failure leaves the remote target tip unchanged' "$tgt_tip" "$(remote_tip tgt)"
+expect_eq 'merge-remote push failure leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote push rejection (created local deleted)'
+clear_push_hook
+
+# --- push rejected (existing local target): restored to its old tip ----------
+new_remote_case merge-remote-push-reject-restored
+expect_ok 'fixture: push-reject-restored local tgt' run_l --create-branch tgt --from 2022
+local_before=$(branch_tip tgt)
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+tgt_tip=$(remote_tip tgt)
+remote_before=$(remote_refs)
+if reject_push_ref tgt; then
+    pass 'fixture: update hook rejects only refs/heads/tgt (existing local target)'
+else
+    fail 'fixture: update hook rejects only refs/heads/tgt (existing local target)'
+fi
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-push-reject-restore.log" 2>&1
+rc=$?
+OUT="$CASE/merge-push-reject-restore.log"
+expect_eq 'merge-remote push rejection with an existing local target exits 4' 4 "$rc"
+expect_grep_fixed 'merge-remote push rejection says the remote branch was not changed' "pushing remote branch 'tgt' failed; the remote branch was not changed" "$CASE/merge-push-reject-restore.log"
+expect_grep_fixed 'merge-remote push rejection says the local target was restored' "Local branch 'tgt' was restored to ${local_before:0:12}; the remote branch was not changed." "$CASE/merge-push-reject-restore.log"
+expect_eq 'merge-remote push rejection restores the local target tip' "$local_before" "$(branch_tip tgt)"
+expect_eq 'merge-remote push rejection leaves the remote target tip unchanged' "$tgt_tip" "$(remote_tip tgt)"
+expect_eq 'merge-remote push rejection leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote push rejection (existing local restored)'
+clear_push_hook
+
+# a retry after the rejection is cleared succeeds
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-push-reject-retry.log" 2>&1
+rc=$?
+OUT="$CASE/merge-push-reject-retry.log"
+expect_eq 'merge-remote succeeds again after the push rejection is cleared' 0 "$rc"
+new_tip=$(remote_tip tgt)
+expect_eq 'merge-remote retry leaves the local target at the merged remote tip' "$new_tip" "$(branch_tip tgt)"
+expect_eq 'merge-remote retry local target has the source content' 's1 content' "$(git -C "$BR" show tgt:s1.txt 2>/dev/null)"
+expect_grep_fixed 'merge-remote retry final line says only the target was pushed' "only remote branch 'tgt' was pushed (nothing else was changed)." "$CASE/merge-push-reject-retry.log"
+expect_merge_clean 'merge-remote retry after push rejection'
+
+# --- missing git identity: exit 4, local target unchanged, remote unchanged ---
+new_remote_case merge-remote-identity
+expect_ok 'fixture: merge-remote-identity local tgt' run_l --create-branch tgt --from 2022
+local_before=$(branch_tip tgt)
+add_remote_branch tgt 2022 tgt.txt 'tgt content' 'tgt commit'
+add_remote_branch s1 2022 s1.txt 's1 content' 's1 commit'
+remote_before=$(remote_refs)
+EXTRA_ENV=(
+    GIT_AUTHOR_NAME=
+    GIT_AUTHOR_EMAIL=
+    GIT_COMMITTER_NAME=
+    GIT_COMMITTER_EMAIL=
+    GIT_CONFIG_NOSYSTEM=1
+    GIT_CONFIG_GLOBAL=/dev/null
+)
+run_l --merge-remote tgt --merge s1 >"$CASE/merge-identity.log" 2>&1
+rc=$?
+EXTRA_ENV=()
+OUT="$CASE/merge-identity.log"
+expect_eq 'merge-remote without a git identity exits 4' 4 "$rc"
+expect_grep_i 'merge-remote missing-identity failure explains the identity' 'identity|user\.name|user\.email' "$CASE/merge-identity.log"
+expect_eq 'merge-remote missing-identity failure leaves the local target at its pre-operation tip' "$local_before" "$(branch_tip tgt)"
+expect_eq 'merge-remote missing-identity failure leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_merge_clean 'merge-remote missing identity'
+
+printf '\n--- remote operations: argument validation ---\n'
+
+# --- --push misuse and option combinations ----------------------------------
+new_remote_case remote-operations-misuse
+remote_before=$(remote_refs)
+expect_rc 'bare --push is refused' 2 run_l --push
+expect_grep_fixed 'bare --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_rc '--merge-into with --push is refused' 2 run_l --merge-into t --push --merge 2022
+expect_grep_fixed '--merge-into --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_rc '--push-branch with --push is refused' 2 run_l --push-branch loc --push
+expect_grep_fixed '--push-branch --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_rc '--merge-remote with --push is refused' 2 run_l --merge-remote tgt --merge 2022 --push
+expect_grep_fixed '--merge-remote --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_rc '--branch-list with --push is refused' 2 run_l --branch-list --push
+expect_grep_fixed '--branch-list --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_rc 'build mode with --push is refused' 2 run_l --branch 2022 --push
+expect_grep_fixed 'build-mode --push misuse says it is only valid with --create-branch' '--push is only valid with --create-branch' "$OUT"
+expect_no_file '--push misuse creates no branch repository' "$BR"
+expect_no_file '--push misuse creates no lock' "${BR}.lock"
+
+# --merge misuse now names the remote-merge command too
+expect_rc '--merge with --push-branch is refused' 2 run_l --push-branch loc --merge 2022
+expect_grep_fixed '--merge with --push-branch names the valid merge commands' '--merge is only valid with --create-branch, --merge-into or --merge-remote' "$OUT"
+
+# invalid remote names are refused before any repo/lock is created
+expect_rc '--push-branch with an invalid name is refused' 2 run_l --push-branch 'bad..x'
+expect_grep_fixed 'push-branch invalid name message' 'invalid branch name: bad..x' "$OUT"
+expect_rc '--merge-remote with an invalid target name is refused' 2 run_l --merge-remote 'bad..t' --merge 2022
+expect_grep_fixed 'merge-remote invalid target name message' 'invalid target remote branch name: bad..t' "$OUT"
+expect_rc '--merge-remote with an invalid source name is refused' 2 run_l --merge-remote tgt --merge 'bad..s'
+expect_grep_fixed 'merge-remote invalid source name message' 'invalid source remote branch name: bad..s' "$OUT"
+expect_no_file 'invalid remote names create no branch repository' "$BR"
+expect_no_file 'invalid remote names create no lock' "${BR}.lock"
+expect_eq 'remote option misuse leaves the remote unchanged' "$remote_before" "$(remote_refs)"
+expect_no_file 'remote option misuse leaves no branch repository' "$BR"
+expect_no_merge_temp 'remote option misuse leaves no .m2tw-merge.* temp dir'
+expect_no_file 'remote option misuse leaves no legacy .merge-worktree' "${BR}.merge-worktree"
+
+# --- Linux branch names are case-sensitive (Beta != beta; plain = remote) -----
+new_remote_case remote-case-sensitive
+base_tip=$(remote_tip 2022)
+beta_tip=$(remote_tip beta)
+expect_ok 'fixture: remote-case-sensitive local Beta' run_l --create-branch Beta --from 2022
+expect_eq 'case-sensitive local Beta is created at the base tip' "$base_tip" "$(branch_tip Beta)"
+expect_eq 'local Beta creation leaves remote beta unchanged' "$beta_tip" "$(remote_tip beta)"
+expect_ok 'fixture: remote-case-sensitive push Beta' run_l --push-branch Beta
+expect_eq 'push Beta creates remote Beta at its own tip' "$base_tip" "$(remote_tip Beta)"
+expect_eq 'push Beta leaves remote beta unchanged' "$beta_tip" "$(remote_tip beta)"
+others_before=$(remote_refs_except beta)
+run_l --merge-remote beta --merge Beta >"$CASE/merge-case-sensitive.log" 2>&1
+rc=$?
+OUT="$CASE/merge-case-sensitive.log"
+expect_eq 'merge-remote treats beta and Beta as distinct remote branches (exit 0)' 0 "$rc"
+expect_grep_fixed 'merge-remote case-sensitive source line uses Beta' "source 'Beta': already up to date" "$CASE/merge-case-sensitive.log"
+expect_grep_fixed 'merge-remote case-sensitive target line uses beta' "remote branch 'beta' is already up to date at ${beta_tip:0:12}" "$CASE/merge-case-sensitive.log"
+expect_eq 'merge-remote case-sensitive leaves remote beta unchanged' "$beta_tip" "$(remote_tip beta)"
+expect_eq 'merge-remote case-sensitive leaves remote Beta unchanged' "$base_tip" "$(remote_tip Beta)"
+expect_eq 'merge-remote case-sensitive leaves other remote refs unchanged' "$others_before" "$(remote_refs_except beta)"
+expect_merge_clean 'merge-remote case-sensitive'
 
 # ===========================================================================
 # 5. Build integration (fake pipeline, no network / VM / real build)

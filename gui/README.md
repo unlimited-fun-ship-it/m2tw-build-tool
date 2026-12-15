@@ -14,14 +14,14 @@ builds, installs or deletes anything by itself.
   unknown keys and user lines are preserved byte-for-byte.
 - Versions: the **tool version** comes from the repository's `VERSION` file.
   The **GUI program version** is the separate `__version__` in
-  `gui/m2tw_build_manager/__init__.py` (currently `1.5`); both are shown
+  `gui/m2tw_build_manager/__init__.py` (currently `1.6`); both are shown
   distinctly.
 
 ## Version display (v0.0015)
 
 | Surface | What it shows |
 | --- | --- |
-| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.5)` |
+| Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.6)` |
 | Initial status bar | the same tool version + GUI version + settings file |
 | About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, and the `git describe --tags` refresh as a fallback |
 | GitHub tab | header with the tool version plus a `Tool version` row |
@@ -48,7 +48,7 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 | Tab | What it does |
 | --- | --- |
 | Build | **source repository URL** (`M2TW_REPO_URL`, editable; Default resets it to the upstream default), branch checkboxes (`M2TW_BRANCHES`, "Refresh from remote" via `launcher/m2tw-latest-build --branch-list --json` with a `git ls-remote --heads` fallback — local branches are included and marked via tooltip), config Fast/Debug/Release/Bench/Retail, target REX-only/M2EX-only/Both, force, Build / Dry run / Stop, streaming log; a one-line note explains that **Fast/Bench** use the tool's native zip packager (`<GAME>-<Config>.zip`) because upstream `build.py` cannot select them; **space budget panel** from `launcher/m2tw-latest-build --space-plan --json` (host need vs free, guest estimate, auto-refresh) and a blocking "Build anyway" confirmation when the plan says the build may not fit |
-| Branches | **v0.0027/v0.0028** local branch repository: read-only info (source repository URL, branch repo path, "Local only — nothing is pushed."), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE [--merge SOURCE ...]` — optional merge-source checklist for one-step create+merge, v0.0028) and **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`, auto-merge only, atomic) with a streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
+| Branches | **v0.0027–v0.0029** local branch repository + explicit remote writes: info (source repository URL, branch repo path, local-only note), editable `M2TW_BRANCH_REPO` (empty = launcher default), "Refresh branches" via `launcher/m2tw-latest-build --branch-list --json` (local table Name \| Commit \| Subject + remote list), **Create local branch** (`--create-branch NAME --from BASE [--merge SOURCE ...]` — one-step create+merge; optional **"Also push the new branch to the remote (create remote branch)"** checkbox → `--push`, v0.0029), **Push selected local branch to remote** (`--push-branch NAME`), **Merge into local branch** (`--merge-into TARGET --merge SOURCE [...]`) and **Merge remote branches** (`--merge-remote TARGET --merge SOURCE [...]`) — all remote writes confirmed (remote URL + branch(es)), fast-forward only, no force; streaming log — see [Branches tab](#branches-tab-v0027--local-branch-create--auto-merge) |
 | Storage | copies per branch (`M2TW_RETENTION_PER_BRANCH`) and newest runs overall (`M2TW_RETENTION_RUNS`), published-build table from `${ARTIFACTS_ROOT}/index.tsv`, cleanup via `pipeline/rex-cleanup.sh --dry-run --json` -> confirm -> run |
 | Games | "Detect game folders" via `pipeline/rex-install-build.sh detect --json`, per-game target + base-copy-source choosers, install-after-build toggle, "Install latest now" with dry-run preview + confirm. **v0.0017: "Per-branch install folders (auto-install)" table** (Branch \| REX folder \| M2EX folder, each a line edit + "Browse...") mapping to `M2TW_BRANCH_REX_DIRS` / `M2TW_BRANCH_M2EX_DIRS` — see [Per-branch install folders](#per-branch-install-folders-v0017). The dry-run `required_bytes`/`target_free_bytes`/`space_ok` fields are checked against the target filesystem before the real install (explicit "Install anyway" when it may not fit). Steam entries are shown read-only and refused as install targets |
 | Headless Tests | **v0.0022** opt-in headless REX/M2EX game-load tests after a successful build + install: master switch, games (REX/M2EX), tests (main menu/campaign/battle) and the optional campaign/battle/mod/timeout/output-root/display settings (`M2TW_HEADLESS_TESTS` + eight `M2TW_HEADLESS_TEST_*` keys) — see [Headless Tests tab](#headless-tests-tab-v0022). The tab only holds read-only information and settings; it never launches a test itself |
@@ -82,14 +82,22 @@ create+merge, atomic — see [Create local branch](#create-local-branch)); the
 separate **Merge into local branch** form below still merges into an existing
 local branch.
 
-**Local only — nothing is pushed.**  Creating or merging a branch never writes
-to the remote: no push, no PR, no release.  The remote source repository is
-read only (listed, and fetched as a base/source).  Local branches are built
-like any other branch: a local branch that has the same name as a remote branch
-**wins** (the launcher builds the local tip), and the Build tab's "Refresh from
-remote" lists local branches too (exact branch name as the item text, local
-ones marked by tooltip).  Use the checked local branch with Build / Dry run as
-usual.
+**Local operations stay local; remote writes are explicit and confirmed.**
+Local create, create+merge and merge-into never write to the remote: no push,
+no PR, no release.  Since **v0.0029** the tab can also perform explicit remote
+writes — **push a selected local branch**, **create a new branch and push it**
+(create remote branch), and **merge remote branches into a remote branch** —
+but every remote write shows a confirmation dialog with the remote URL and the
+branch(es) first, is **fast-forward only (never force)**, and never creates
+tags, PRs or releases.  There is one remote URL: the source repository from
+the Build tab (`M2TW_REPO_URL`); change it there (or with `--repo-url` in the
+terminal) to push somewhere else, e.g. a fork.  The remote branches list is
+read for listing/fetching and written only by those confirmed actions.  Local
+branches are built like any other branch: a local branch that has the same
+name as a remote branch **wins** (the launcher builds the local tip), and the
+Build tab's "Refresh from remote" lists local branches too (exact branch name
+as the item text, local ones marked by tooltip).  Use the checked local branch
+with Build / Dry run as usual.
 
 ### Info and `M2TW_BRANCH_REPO`
 
@@ -100,7 +108,8 @@ The top box shows, read-only:
 - **Branch repository** — the path of the local branch repo: the field value
   when set, otherwise the launcher default as reported by `--branch-list
   --json` (`$M2TW_CLONES_DIR/branch-repo` before the first refresh);
-- the note **"Local only — nothing is pushed."**
+- the note **"Local only — nothing is pushed by local create/merge; remote
+  writes are separate, explicit and confirmed."**
 
 The **`M2TW_BRANCH_REPO`** field edits the branch repository location.  Leave it
 empty to use the launcher default.  The value is stored in the managed block of
@@ -123,9 +132,16 @@ to the Build tab's **Refresh from remote** when it uses the launcher.  The JSON
 payload fills:
 
 - the **Local branches** table (`Name | Commit | Subject`; the Commit column
-  shows the 8-character short SHA with the full SHA as tooltip; sorted by name);
-- the **Remote branches** list (`name  (short-sha)`; read-only, sorted by name);
-- the **Create** base combo and the **Merge** target/source lists (see below).
+  shows the 8-character short SHA with the full SHA as tooltip; sorted by
+  name; selectable — the selected local branch is kept across refreshes, and
+  the first row is selected by default);
+- the **Remote branches** list (`name  (short-sha)`; sorted by name; remote
+  branches are written only by the confirmed remote actions below);
+- the **Create** base combo and merge-source checklist, the **Merge into local
+  branch** target/source lists, and the **remote-merge** target/source lists
+  (v0.0029; remote names plain, the target excluded from the sources — see
+  below).  The selected remote-merge target and the ticked remote-merge
+  sources are kept across refreshes.
 
 If the remote cannot be read the launcher still exits 0 and sets
 `remote_error`: the local branches stay listed, the remote list is empty and the
@@ -211,6 +227,51 @@ remotely (exit 2), a plain self-merge source (exit 2) and missing/invalid
 bases (exit 2/4); it creates the branch with `git branch --no-track` so it has
 no upstream tracking.
 
+#### Create + push (create a remote branch, v0.0029)
+
+The create form has a checkbox **"Also push the new branch to the remote (create
+remote branch)"** (default **off**).  When ticked, pressing **Create local
+branch** first shows a confirmation dialog (title *"Create remote branch?"*)
+with the remote URL, the new branch name, the base/merge sources and the
+fast-forward-only / no-force note; cancelling leaves everything untouched and
+starts no process.  The launcher command becomes:
+
+```
+launcher/m2tw-latest-build --create-branch NAME --from BASE [--merge SRC ...] --push
+```
+
+The push happens only after the local create(+merge) succeeds and creates the
+remote branch `NAME` (the remote branch must not already exist; the launcher's
+remote-name collision refusal still applies, exit 2).  On success the log shows
+the create output followed by the push line (`created remote branch '<name>' at
+<12> (pushed local branch '<name>')`), the status says the local and remote
+branch were created, the new branch is selected on the Build tab, and the
+refresh lists it locally and remotely.  The checkbox is reset after the
+operation (a retry must be deliberate); name and ticked create sources are
+cleared as for a normal create.
+
+On failure the status/log make the two cases clear (the GUI detects the
+documented launcher line `local branch '<name>' was created locally, but the
+push failed; the remote branch was not changed`):
+
+- **earlier failure** (local branch was not created — e.g. invalid/duplicate
+  name, missing source, failed create+merge, lock busy): no local branch exists
+  and nothing was pushed.  Status e.g. `Create failed (exit N) — no local
+  branch was created and nothing was pushed; nothing was changed. See the
+  log.` (create+merge: `... no local branch was created and nothing was pushed
+  (a failed create+merge removes the new branch again); nothing was
+  changed. ...`); the typed name and ticks stay for a retry, and no refresh is
+  done.
+- **push failed after the local create succeeded** (exit 4): the **local branch
+  is kept**, the **remote branch was not created** and the remote is unchanged.
+  The GUI adds the new local branch to the Build tab branch list (so it can be
+  built or pushed later with **Push selected local branch to remote**), clears
+  the name and create ticks, refreshes the lists, and shows the error status
+  `Create push failed (exit 4) — local branch <name> was created locally, but
+  the push failed; remote branch <name> was not created (the remote branch was
+  not changed). The new local branch is in the Build tab branch list. See the
+  log.`  The refresh keeps that error status visible.
+
 ### Merge into local branch (auto-merge only)
 
 - **Target local branch** — combo of local branches only (a merge target must
@@ -244,20 +305,94 @@ shows the launcher output and the status names the failed target as
 were.  Fast-forward merges and "Already up to date" count as success in the
 launcher.  Nothing is ever pushed.
 
+### Push selected local branch to the remote (v0.0029)
+
+Select a row in the **Local branches** table (the first row is selected by
+default; the selection is kept across refreshes) and press **Push selected
+local branch to remote**.  A confirmation dialog (title *"Push local branch to
+remote?"*) shows the remote URL, the branch name and the fast-forward-only /
+no-force note; cancelling starts no process and says nothing was pushed.  The
+button is disabled while there is no selection or another command runs.  The
+launcher command is:
+
+```
+launcher/m2tw-latest-build --push-branch NAME
+```
+
+It uploads local branch `NAME` to remote branch `NAME` on the remote source
+repository: a missing remote branch is **created**; an existing remote branch
+is **fast-forwarded** only when the local branch is ahead; if the remote branch
+is already at the local tip the launcher reports "already up to date"; if the
+remote branch has commits not in the local branch (diverged / local behind) the
+push is **refused** (exit 4) and nothing is pushed.  No force is ever used; the
+local branch is unchanged.  On success the output is logged, the status says
+`Pushed local branch <name> to the remote.`, and the branch list is refreshed
+(the remote list shows the pushed tip).  On failure the log shows the launcher
+message (e.g. the diverged/nothing-was-pushed explanation) and the status says
+`Push failed (exit N): <reason>. The remote branch <name> was not changed and
+local branch <name> is unchanged. See the log.`; no refresh is done.
+
+### Merge remote branches into a remote branch (v0.0029)
+
+The **"Merge remote branches into a remote branch"** group merges remote
+branches into a remote target (no local merge target is chosen):
+
+- **Target remote branch** — combo of remote branches from the catalog (plain
+  remote names; the target must exist on the remote);
+- **Sources** — checkable list of remote branches with the target excluded;
+  at least one source must be ticked, otherwise the GUI refuses without
+  starting the launcher;
+- **Merge remote branches** → confirmation dialog (title *"Merge remote
+  branches?"*) showing the remote URL, the target remote branch, the source
+  remote branches, and the auto-merge-only / conflict-cancels / no-force notes.
+  Cancelling starts no process and leaves the remote unchanged.  The launcher
+  command is:
+
+```
+launcher/m2tw-latest-build --merge-remote TARGET --merge SRC [--merge SRC ...]
+```
+
+Sources are remote names in checklist order (remote branches only; the target
+is excluded).  The launcher fetches the target and sources first, merges them
+in the branch repository's temporary worktree (auto-merge only: fast-forward
+allowed, "already up to date" is success, a conflict cancels the whole merge)
+and pushes **only** the target remote branch, and **only on success** — no
+force and nothing else on the remote is changed.  A local branch named like the
+target is created at the remote tip, or fast-forwarded if it is behind; if it
+has unpushed commits (ahead/diverged) or is checked out in a worktree the
+launcher refuses (exit 2) without changing anything.  On exit 0 the output is
+logged (per-source `source '<s>': merged` / `already up to date`, the
+`merged N source(s) into remote branch '<T>' (...)` summary, `remote branch
+'<T>' updated: ...` or `... is already up to date at ...`, `local branch '<T>'
+now at ...` and the only-remote-branch-pushed line), the status says
+`Merged remote <sources> into remote branch <target>.` and the branch list is
+refreshed (the remote list shows the updated target tip; the target and ticks
+are kept).  On failure the log shows the launcher output (e.g. `auto-merge
+failed for source ...; NOTHING was pushed` or `pushing remote branch ... failed;
+the remote branch was not changed`) and the status says `Remote merge failed
+(exit N): <reason>. The remote branch <target> is unchanged (nothing was
+pushed); local branch <target> was restored to its previous tip (or left
+absent). See the log.`; no refresh is done.  The explanatory text in the group
+states the same rules before you confirm.
+
 ### Log and busy state
 
 The right-hand **Branches log** is a read-only monospace pane that receives the
-launcher output of create / create+merge / merge (streamed through
-`MainWindow.start_stream()`)
+launcher output of create / create+merge / create+push / push selected /
+merge-into / merge-remote (streamed through `MainWindow.start_stream()`)
 and the commands/status lines written by the tab (the `--branch-list` refresh
 uses `MainWindow.start_capture()` because its JSON is parsed).  Every launcher
-argv is shown as a shell-quoted line; no shell is used to run it.  While a
-command runs (refresh, create or merge) the **Refresh branches**, **Create
-local branch** and **Merge into target** buttons are disabled; a failure to
-start the launcher (or no launcher at all) is reported in the status and log
-instead of crashing.  Run the launcher with `--branch-list`, `--create-branch`
-or `--merge-into` in a terminal for the same operations; the GUI writes the
-same env values the launcher reads.
+argv is shown as a shell-quoted line; no shell is used to run it, and the GUI
+never runs a git push itself — everything goes through the launcher.  While a
+command runs (refresh, create / create+push, push selected, merge into local
+branch or merge remote branches) all of **Refresh branches**, **Create local
+branch**, **Push selected local branch to remote**, **Merge into target** and
+**Merge remote branches** are disabled (as are the local merge button without
+a target and the push button without a selection); a failure to start the
+launcher (or no launcher at all) is reported in the status and log instead of
+crashing.  Run the launcher with `--branch-list`, `--create-branch`, `--push`,
+`--push-branch`, `--merge-into` or `--merge-remote` in a terminal for the same
+operations; the GUI writes the same env values the launcher reads.
 
 ## Per-branch install folders (v0.0017)
 
@@ -490,7 +625,7 @@ python3 -m py_compile gui/m2tw_build_manager/*.py
 bash -n gui/m2tw-build-manager
 ```
 
-The smoke test (41 checks) covers the launcher-env round-trip, JSON fixtures,
+The smoke test (43 checks) covers the launcher-env round-trip, JSON fixtures,
 the **installed-symlink and desktop-`Exec=`** launch paths, the space-budget
 fixtures and both insufficient-space guards (with fake CLI scripts), the
 **version surfaces** (window title, status bar, About, GitHub header,
@@ -505,7 +640,7 @@ needed; gh-missing state), the sign-in dialog token + browser state machines,
 the `--github`/`--github-signin` flags and a source scan proving **no
 terminal-emulator launch path remains**.  The v0.0027 **Branches tab** is
 covered with fake launchers only (no git branch command, no network): 8-tab
-placement, read-only info and the "Local only — nothing is pushed." note, the
+placement, read-only info and the local-only note, the
 `M2TW_BRANCH_REPO` managed-block round-trip and `launch_env()` pass-through,
 `--branch-list --json` parsing (local table with full-SHA tooltip, remote list,
 base/target/source combos including the target exclusion, remote-error and
@@ -525,7 +660,30 @@ output/log/status (per-source lines, summary, new tip) + name/source clearing
 ("no local branch was created ... nothing was changed", "new branch was
 removed again" output in the log, new branch not added anywhere, no refresh,
 typed name + ticks kept for a retry), and an unresolvable source (exit 4, "New
-local branch ... was not created", no branch row/Build item).  The Build
+local branch ... was not created", no branch row/Build item).  The v0.0029
+**remote writes** are covered too, with fake launchers only (no real git push,
+no network): the new controls start empty/disabled and construction starts no
+process; the remote-merge target list is populated from the remote catalog
+(plain remote names), sources exclude the target, and the target + ticks are
+kept across refresh; the create+push checkbox defaults off and shows a
+confirmation dialog (remote URL, new branch, fast-forward-only / no-force) —
+cancelling starts nothing; a cancelled/accepted create+push argv
+(`--create-branch NAME --from BASE --merge SRC --push`), success log/status
+(remote branch created) + Build selection + remote catalog refresh, push
+failure after the local create (exit 4: local branch kept and added to Build,
+remote branch not created, error status + refresh), and an earlier local
+failure with the push ticked (exit 4: no local branch created and nothing
+pushed, no refresh); the local branches table selection (default/propagated,
+no-selection guard, selection kept across refresh) and **Push selected local
+branch to remote** — confirmation dialog (remote URL, branch, fast-forward /
+no-force), cancel, `--push-branch NAME` argv, success log/status + remote-list
+refresh, and a diverged failure (exit 4, remote branch not changed / local
+branch unchanged, no refresh); and **Merge remote branches** — confirmation
+dialog (remote URL, target, sources, conflict/no-force), cancel, no-source
+guard, `--merge-remote TARGET --merge SRC ...` argv order, success
+log/status + refresh + kept target/ticks + updated remote tip, and a conflict
+failure (exit 4: remote branch unchanged, nothing was pushed, local target
+restored, no refresh).  The Build
 tab refresh is checked both for `--branch-list --json` (local branches with
 exact names + local tooltips, `M2TW_BRANCH_REPO` pass-through) and for the
 `git ls-remote --heads` fallback (older launcher rejects the option, or the
@@ -552,18 +710,50 @@ network is the 127.0.0.1 mock server.
 
 ## Known limitations
 
-- The Branches tab (v0.0027, extended in v0.0028) is a front-end for
-  `launcher/m2tw-latest-build`: local branches only exist in the local branch
-  repository, and nothing is pushed.  **Merge is auto-merge only** (no manual
-  conflict resolution in the GUI): a conflict or any other merge failure
-  cancels the entire merge and the launcher restores the target to its
-  original tip; for a one-step create+merge a failure deletes the new branch
-  again (or never creates it when a source cannot be resolved), so nothing is
-  changed.  The GUI shows the log and the status (target unchanged / no local
-  branch was created) and does not refresh after a failure.  The GUI itself
-  never runs git for branch operations; the only git command it may run is the
-  read-only `git ls-remote --heads` fallback of the Build tab refresh when the
-  launcher is missing or does not support `--branch-list`.
+- The Branches tab (v0.0027, extended in v0.0028 and v0.0029) is a front-end
+  for `launcher/m2tw-latest-build`: local branches exist in the local branch
+  repository; local create / create+merge / merge-into never push.  **Remote
+  writes (v0.0029) are explicit, confirmed and fast-forward only**: a
+  confirmation dialog showing the remote URL and branch(es) is required before
+  **Push selected local branch to remote**, **Create + push** (create remote
+  branch) or **Merge remote branches**; no force push is ever used and no
+  tags/PRs/releases are created.  The remote is the source repository URL from
+  the Build tab (`M2TW_REPO_URL`); there is no separate push URL.  **Merge is
+  auto-merge only** (no manual conflict resolution in the GUI): a conflict or
+  any other merge failure cancels the entire merge and the launcher restores
+  the target to its original tip; for a one-step create+merge a failure
+  deletes the new branch again (or never creates it when a source cannot be
+  resolved), so nothing is changed; for a remote merge or a push the remote
+  branch is left unchanged on any failure (the local target is restored /
+  deleted if it was created by the remote merge).  The GUI shows the log and
+  the status (target unchanged / no local branch was created / remote branch
+  was not created or not changed) and does not refresh after a failure (except
+  a create+push whose local branch was created but whose push failed: that
+  local branch is kept, added to the Build selection and the lists are
+  refreshed with the error status kept).  The GUI itself never runs git for
+  branch operations and never runs `git push`; the only git command it may run
+  is the read-only `git ls-remote --heads` fallback of the Build tab refresh
+  when the launcher is missing or does not support `--branch-list`.
+- Create+push failure detection uses the launcher's documented output line
+  `local branch '<name>' was created locally, but the push failed; the remote
+  branch was not changed` (plus the exit code): with that line the GUI treats
+  the local branch as created (kept, added to Build, lists refreshed) and the
+  remote as not created; without it a non-zero exit is treated as an earlier
+  failure (no local branch created and nothing pushed).  If the launcher
+  wording changes, that detection in `window.py` (`_create_push_failed`) must
+  be updated.  A push that fails after the local create (exit 4) still exits
+  non-zero, and the local branch is kept by the launcher.
+- The **Push selected local branch to remote** button needs a selected row in
+  the local branches table (the first row is selected by default after a
+  refresh; clearing the selection disables the button and a click reports
+  "Select a local branch in the table first").  **Merge remote branches**
+  needs at least one ticked remote source and a remote target; the target is
+  excluded from the sources.  With no remote branches (remote unreachable or
+  not listed yet) the remote-merge controls are empty/disabled — press
+  **Refresh branches** first.  The remote-merge confirmations and the
+  remote-write actions are recorded in testing mode like other dialogs
+  (`testing_dialogs`, `testing_confirm_answer`), so the smoke test can assert
+  the confirmation content and cancel paths without a modal window.
 - The create form's optional merge-source checklist offers every local +
   remote entry (nothing hidden); a plain source equal to the typed new branch
   name is refused in the GUI before launching, and the launcher also refuses

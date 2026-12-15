@@ -120,9 +120,23 @@ same local-branch model in a new **Branches** tab — a tool-managed bare branch
 repository (`BranchRepoPath`, default `F:\m2tw-branches`), local branches usable as
 bases/sources, one-step create + optional merges, merge into an existing local
 branch, and local branches buildable from the Build tab (remote branches remain the
-default source). Everything stays local: nothing is pushed. See
+default source). At v0.0028 everything stayed local: nothing was pushed (v0.0029 adds
+explicit, confirmed remote writes, below). See
 [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027)
 and [windows/README.md](windows/README.md#branches-tab-local-create--auto-merge).
+**v0.0029** answers "can people create remote branches, merge remote branches into other
+remote branches, and upload local branches to a repo?": yes — the tool gains **explicit,
+confirmed, fast-forward-only remote writes** on the configured remote repository
+(`M2TW_REPO_URL` / Windows `SourceRepoUrl`; change it on the Build tab or with
+`--repo-url` to push elsewhere). The Linux launcher/GUI (1.6) and the Windows manager
+(1.2.0) gain `--push-branch NAME` (upload a local branch; creates the remote branch if
+missing), `--merge-remote TARGET --merge SOURCE ...` (merge remote branches into a remote
+target and push only that branch), and `--create-branch ... --push` (create the remote
+branch); the Windows manager's Branches tab and `BranchOps.ps1` have the same operations.
+Nothing is force-pushed, no tags/releases/PRs are created, and a conflict or failed push
+leaves the remote unchanged and restores/removes the local target. See
+[Remote branch operations (v0.0029)](#remote-branch-operations-v0029) and
+[windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote).
 See [PLAN.md](PLAN.md) for the full plan, [state/stage4.json](state/stage4.json),
 [state/stage5.json](state/stage5.json), and [state/vm-backups.json](state/vm-backups.json).
 
@@ -583,7 +597,9 @@ adds **one-step create + merge** (`--create-branch NAME [--from BASE] [--merge S
 and the same local-branch model to the **Windows Build Manager** (version 1.1.0, **Branches**
 tab — see [windows/README.md](windows/README.md#branches-tab-local-create--auto-merge)).
 Merging remote branches into a **new** branch is now one step; before v0.0028 you had to
-create the branch first and then merge into it.
+create the branch first and then merge into it. v0.0029 adds **remote writes** — upload a
+local branch, create a remote branch, and merge remote branches into a remote branch —
+explicitly and only after confirmation (see [Remote branch operations (v0.0029)](#remote-branch-operations-v0029)).
 
 ### Local branch repository
 
@@ -593,8 +609,10 @@ create the branch first and then merge into it.
   branches are `refs/heads/<name>` there. (The Windows manager has its own branch
   repository at `BranchRepoPath`, default `F:\m2tw-branches`; the same model applies.)
 - Remote branches are fetched on demand into `refs/remotes/origin/<name>` from
-  `M2TW_REPO_URL`. Creating and merging are local only: **nothing is pushed**, no pull
-  request or release is created, and the tool never writes to `origin`.
+  `M2TW_REPO_URL`. Local create/merge are local only: **nothing is pushed**, no pull
+  request or release is created, and they never write to `origin`. v0.0029 adds explicit,
+  confirmed, fast-forward-only remote writes — see
+  [Remote branch operations (v0.0029)](#remote-branch-operations-v0029).
 - A local branch **wins** over a same-named remote branch when building: `--branch
   NAME` builds the local tip.
 - Like the other launcher settings, `M2TW_BRANCH_REPO` is read from
@@ -638,6 +656,11 @@ $L --merge-into my-fix --merge feature-a --merge feature-b
 # Build the local branch like any other branch (and dry-run it first)
 $L --branch my-fix --dry-run
 $L --branch my-fix --config Release --target all
+
+# v0.0029 remote writes (explicit; fast-forward only; never force)
+$L --push-branch my-fix                         # upload local my-fix -> remote my-fix
+$L --create-branch integration --from 2022 --merge feature-a --push  # create local + remote
+$L --merge-remote integration --merge feature-a --merge origin/feature-b  # merge on the remote
 ```
 
 - `--branch-list [--json]` is read-only and takes no lock. It lists local branches
@@ -647,7 +670,7 @@ $L --branch my-fix --config Release --target all
   `commit`) and `remote_error`; `local` is `[]` when the branch repository does not
   exist yet. If the remote cannot be read, a plain warning is printed, the remote list
   is empty and the exit code is still `0`.
-- `--create-branch NAME [--from BASE] [--merge SOURCE ...]` creates a local branch.
+- `--create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]` creates a local branch.
   `BASE` defaults to `M2TW_BRANCH` (normally `2022`). Base resolution: `origin/<name>`
   forces the remote branch `<name>`; otherwise the local branch is used if it exists,
   else the remote branch (fetched on demand from `M2TW_REPO_URL`). The branch is created
@@ -672,7 +695,12 @@ $L --branch my-fix --config Release --target all
   `--merge`, create behaves exactly as before. Success prints the
   `created local branch …` line, a `source '…': merged` / `already up to date` line per
   source, `merged N source(s) into new branch '<name>'`, the `new tip:` and
-  `local only: nothing was pushed`.
+  `local only: nothing was pushed` (that last line is omitted when `--push` is given).
+  `--push` (only valid with `--create-branch`) then uploads the new local branch to
+  create the remote branch of the same name: the local create(+merge) happens first, and
+  if the push fails the **local branch is kept** while the remote branch is not
+  created/changed (exit `4`); on success the create output is followed by the push lines.
+  Without `--push`, create never writes to the remote.
 - `--merge-into TARGET --merge SOURCE [--merge SOURCE ...]` merges one or more
   branches into the existing **local** branch `TARGET` (create it first with
   `--create-branch`; a missing or remote-only target exits `2` with that hint). Each
@@ -685,7 +713,8 @@ $L --branch my-fix --config Release --target all
   `TARGET` that is currently checked out in another worktree is also refused (exit
   `2`, `TARGET` unchanged) — switch that worktree away or remove it first; the tool
   never moves a checked-out branch. Fast-forward merges are allowed, and "Already up to
-  date" counts as success.
+  date" counts as success. `--merge` is also valid with `--create-branch` and
+  `--merge-remote`; with none of those modes it is a usage error.
 - **Auto-merge only, atomic on conflict.** The merge runs in a temporary worktree next
   to the branch repository (a uniquely named `.m2tw-merge.*` directory) with
   `git merge --no-edit`. If **any** merge fails (a conflict, missing git identity, …),
@@ -698,8 +727,9 @@ $L --branch my-fix --config Release --target all
 - A mutation lock (`flock` on `${M2TW_BRANCH_REPO}.lock`) serialises create/merge;
   when it is busy the command exits `75`. Bad usage exits `2`; a missing base or a
   failed merge exits `4`.
-- A created or merged branch is local only: you can **build** it, but nothing is
-  pushed anywhere.
+- A created or merged branch is local only: you can **build** it, but nothing is pushed
+  until you explicitly ask — `--push-branch`, `--create-branch ... --push` or
+  `--merge-remote` (see [Remote branch operations (v0.0029)](#remote-branch-operations-v0029)).
 
 ### Building a local branch
 
@@ -750,14 +780,15 @@ switch it to another branch, or merge into a different local branch.
 
 ### GUI: Branches tab
 
-The Linux M2TW Build Manager (GUI 1.5 in v0.0028) has **8 tabs**: Build, **Branches**,
+The Linux M2TW Build Manager (GUI 1.6 in v0.0029) has **8 tabs**: Build, **Branches**,
 Storage, Games, Headless Tests, Dependencies, About, GitHub. The **Branches** tab sits
 right after Build and is a thin front-end over the launcher:
 
 - It shows the source repository URL, the local branch repository path
   (`M2TW_BRANCH_REPO`, editable; empty means the launcher default, saved in the
   managed settings block and passed to child launchers) and the note **"Local only —
-  nothing is pushed."**
+  nothing is pushed by local create/merge; remote writes are separate, explicit and
+  confirmed."**
 - **Refresh branches** runs `--branch-list --json` and lists local branches
   (Name | Commit | Subject) and remote branches.
 - **Create local branch** takes a name, a base (chosen from local + remote branches;
@@ -767,6 +798,20 @@ right after Build and is a thin front-end over the launcher:
   (v0.0028). On success the new branch is added (checked) to the Build tab so it can be
   built immediately; on failure the log/status report that no local branch was created
   (a conflict cancels the whole create+merge operation, so the new branch is removed).
+  The checkbox **Also push the new branch to the remote (create remote branch)**
+  (v0.0029) additionally runs `--push` after confirmation, creating the remote branch;
+  if the push fails the local branch is kept and the status says the remote branch was not
+  created.
+- **Push selected local branch to remote** (v0.0029) uploads the selected local branch
+  with `--push-branch NAME` after a confirmation dialog showing the remote URL and the
+  branch; it is fast-forward only, never force-pushes, creates the remote branch if
+  missing and refuses when the remote has commits the local branch lacks.
+- **Merge remote branches into a remote branch** (v0.0029) picks a remote target and
+  remote sources (target excluded) and runs `--merge-remote TARGET --merge SRC ...` after
+  confirmation; only the target is pushed, a conflict or failed push leaves the remote
+  unchanged and restores/removes the local target, and a local target ahead of/diverged
+  from the remote is refused (exit `2`). See
+  [Remote branch operations (v0.0029)](#remote-branch-operations-v0029).
 - **Merge into target** picks a target (local branches only) and one or more sources
   (local + remote; the target and its `origin/TARGET` counterpart are hidden from the
   list — the launcher still allows `origin/TARGET` from the terminal) and runs
@@ -782,7 +827,7 @@ right after Build and is a thin front-end over the launcher:
 
 ### Windows Build Manager: Branches tab (v0.0028)
 
-The Windows-only manager (version 1.1.0) has the same local-branch model in a new
+The Windows-only manager (version 1.2.0) has the same local-branch model in a new
 **Branches** tab. Its tabs are now **Build, Branches, Dependencies, Storage, Games,
 Settings / About** (six tabs, Branches after Build). It manages a tool-managed bare
 branch repository at `BranchRepoPath` (default `F:\m2tw-branches`), creates local
@@ -792,12 +837,145 @@ only, atomic, target unchanged on conflict; a conflict while creating removes th
 branch), and lists local branches in the Build tab (a local branch wins over a
 same-named remote branch). Building a local branch stages the managed clone from the
 branch repository and points the clone's `origin` at it; remote branches remain the
-default source from `SourceRepoUrl`. Nothing is pushed. The helpers are also usable from
-a terminal: `windows/lib/BranchOps.ps1` (`list`/`create`/`merge`, `-Json`). Details:
-[windows/README.md](windows/README.md#branches-tab-local-create--auto-merge).
+default source from `SourceRepoUrl`. Local create/merge never push; v0.0029 adds the
+same explicit, confirmed, fast-forward-only remote writes as Linux (create a remote
+branch, push a selected local branch, merge remote branches into a remote branch — see
+[Remote branch operations (v0.0029)](#remote-branch-operations-v0029)). The helpers are
+also usable from a terminal: `windows/lib/BranchOps.ps1`
+(`list`/`create`/`merge`/`push`/`merge-remote`, `-Json`). Details:
+[windows/README.md](windows/README.md#branches-tab-local-create--auto-merge) and
+[windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote).
 
 `M2TW_BRANCH_REPO` is documented in [launcher/m2tw-latest-build.env](launcher/m2tw-latest-build.env)
 and the launcher help header.
+
+## Remote branch operations (v0.0029)
+
+**Was uploading or remote merging in the tool before?** No. Until v0.0029 the tool never
+pushed; it only fetched and built. v0.0029 adds three **explicit, confirmed,
+fast-forward-only remote writes** on both platforms: upload a local branch, create a
+remote branch (create + push), and merge remote branches into a remote branch.
+
+### Safety rules (both platforms)
+
+- **The remote is the configured source repository only**: `M2TW_REPO_URL` on Linux /
+  `SourceRepoUrl` on Windows. There is no separate push URL; to upload somewhere else
+  (for example a fork), change the repository URL first (Linux Build tab / `--repo-url`;
+  Windows Build tab *Repository URL* / `BranchOps.ps1 -RepoUrl`).
+- **Fast-forward only; never force.** Pushes use
+  `git push <url> refs/heads/<local>:refs/heads/<remote>` with `GIT_TERMINAL_PROMPT=0`;
+  no `--force` and no `--force-with-lease` is ever used. If the remote has commits the
+  local branch does not, the push is refused and nothing is pushed.
+- **Confirmed before every remote write** in both GUIs: the dialog shows the remote URL
+  and the branch(es) involved. On the CLI the flags are explicit; nothing pushes
+  implicitly.
+- **Only the named branch** is pushed. No tags, releases or PRs are created.
+- **Atomic failure:** for a remote merge, a conflict, merge failure, rejected push or
+  fetch error leaves the remote branch unchanged and restores the local target (or removes
+  it if the operation had just created it). A failed create+push keeps the local branch and
+  leaves the remote branch uncreated/unchanged; a failed push-branch changes neither side.
+  Remote writes use the same branch-repository lock; a busy lock exits `75`. A
+  permission/path problem opening the lock exits `4`.
+- Credentials come from the configured git credential helper / Git Credential Manager /
+  `gh`; `GIT_TERMINAL_PROMPT=0` means a missing login fails with a message instead of
+  prompting or hanging.
+
+### Linux CLI
+
+```bash
+L=launcher/m2tw-latest-build
+
+# Upload local branch NAME to remote branch NAME (same name); remote missing -> created
+$L --push-branch my-fix
+
+# Create the local branch (+ optional merges) and create the matching remote branch
+$L --create-branch integration --from 2022 --merge feature-a --push
+
+# Merge remote branches into remote branch TARGET; pushes only TARGET
+$L --merge-remote integration --merge feature-a --merge origin/feature-b
+```
+
+- **`--push-branch NAME`** uploads the local branch `NAME` to the same-named branch on
+  `M2TW_REPO_URL`. It is a standalone mode (no build, no VM). Remote branch missing →
+  **created**: `[m2tw] created remote branch '<name>' at <12> (pushed local branch
+  '<name>')`; fast-forward → `[m2tw] pushed local branch '<name>' to remote: <old12> ->
+  <new12>`; equal → `[m2tw] remote branch '<name>' is already up to date at <12>`. A
+  missing local branch exits `2`; a remote branch with commits not in the local branch
+  (diverged or local behind) is **refused** (exit `4`) with the "remote branch has
+  commits that are not in the local branch ... nothing was pushed" message; a
+  rejected/network/auth push exits `4` (`pushing local branch '<name>' failed; the remote
+  branch was not changed`); a busy lock exits `75`.
+- **`--merge-remote TARGET --merge SOURCE [--merge SOURCE ...]`** merges **remote**
+  `SOURCE` branches into the **remote** `TARGET`. Plain names mean remote branches (even
+  if a local branch has that name); an `origin/` prefix is accepted and stripped. The
+  target must exist on the remote (missing target exits `4`), at least one source is
+  required (exit `2`), and a source equal to the target is refused (exit `2`). The target
+  and all sources are fetched and validated before anything is changed; the merge runs in
+  the existing unique temporary worktree (auto-merge only, fast-forward allowed, "already
+  up to date" is success, merge message `Merge branch '<source>' into <TARGET>`).
+  The local branch named like the target is handled safely:
+  - **absent** → created at the remote tip and kept after success;
+  - **behind** the remote → fast-forwarded to the remote tip first;
+  - **ahead or diverged** → refused (exit `2`): the local branch has commits not on the
+    remote — push it first with `--push-branch TARGET` or move/delete it; nothing changed;
+  - **checked out in a worktree** → refused (exit `2`) like the existing worktree guard.
+
+  If any merge fails (conflict etc.) the remote is unchanged, the local target is
+  restored (or deleted if just created) and the command exits `4`:
+  `auto-merge failed for source '<s>' into remote branch '<T>' (conflict or merge
+  error); NOTHING was pushed`. A rejected push (remote moved, auth/network) exits `4`
+  with `pushing remote branch '<T>' failed; the remote branch was not changed`, again
+  restoring/deleting the local target. On success the local target, the merged tip and
+  the remote target all match; **only** remote branch `TARGET` is pushed. Output includes
+  per-source `source '<s>': merged` / `already up to date`, `merged N source(s) into
+  remote branch '<T>' (M already up to date)`, `remote branch '<T>' updated: <old12> ->
+  <new12>` (or `remote branch '<T>' is already up to date at <12>`), `local branch '<T>'
+  now at <12>`, and `only remote branch '<T>' was pushed (nothing else was changed).`
+- **`--create-branch NAME [--from BASE] [--merge SOURCE ...] --push`**: `--push` is only
+  valid with `--create-branch` (not with `--merge-into`; a bare `--push` is a usage error,
+  exit `2`). After the local create(+merge) succeeds, the new local branch is pushed to
+  create the remote branch `NAME`; the remote `NAME` cannot already exist (the v0.0027
+  remote-name collision rule still applies). If the push fails, the **local branch is
+  kept** and the remote branch is not created (exit `4`: `local branch '<name>'
+  was created locally, but the push failed; the remote branch was not changed`);
+  on success the create output (without its `local only: nothing was pushed.` line when
+  `--push` is given) is followed by the push lines. Without `--push`, create never writes
+  to the remote.
+- `--merge` remains valid with `--create-branch`, `--merge-into` and `--merge-remote`;
+  with none of them it is a usage error. `--branch-list` and the build modes are
+  unchanged. Exit codes: `0` ok, `2` usage/validation (including a local remote-merge
+  target that is ahead of the remote), `4` fetch/merge/push refusal or failure, `75`
+  another branch operation is running.
+
+### Linux GUI 1.6
+
+- The **Create local branch** form has the checkbox **Also push the new branch to the
+  remote (create remote branch)**; when ticked, after confirmation it runs
+  `--create-branch NAME --from BASE [--merge SRC ...] --push`. A failed push keeps the
+  local branch; the status/log say the local branch exists and the remote branch was not
+  created.
+- Select a row in the **Local branches** table and press **Push selected local branch to
+  remote**; after a confirmation dialog (remote URL + branch, fast-forward only, no
+  force) the GUI runs `--push-branch NAME`, logs the result and refreshes on success.
+- The new **Merge remote branches into a remote branch** group has a remote target combo,
+  a remote source checklist (target excluded) and **Merge remote branches**; after
+  confirmation it runs `--merge-remote TARGET --merge SRC ...`, logs the result and
+  refreshes. On failure the status says the remote branch is unchanged.
+- Every remote write is confirmed first; the GUI still runs no git commands — it only
+  calls the launcher. See [gui/README.md](gui/README.md).
+
+### Windows Build Manager 1.2.0
+
+The Branches tab has the same three remote actions, all confirmed, fast-forward only and
+never force-pushing: the **Also create the remote branch (push the new branch to the
+remote)** checkbox in the Create group, **Push selected local branch to remote...** for a
+selected local branch, and the **Merge remote branches into a remote branch (push;
+confirmed, fast-forward only)** group with a remote target, remote sources (target
+excluded) and **Merge remote branches...**. BranchOps runs them as
+`-Operation push`, `-Operation merge-remote` and `-Operation create -Push`; the branch
+catalogue refresh, completion messages and busy-button handling follow the local
+operations. Details (including the `BranchOps.ps1` terminal form and `-Json` fields) are
+in [windows/README.md](windows/README.md#remote-branch-operations-push-create-remote-merge-remote).
 
 ## Headless game-load tests (v0.0022 — opt-in, disabled by default)
 
@@ -878,10 +1056,14 @@ and [windows/README.md](windows/README.md#headless-game-load-tests-opt-in).
 
 - Source imports are local only: no private-repo access, no account data, no network
   fetch for the game source.
-- Local branches (v0.0027; Windows manager v0.0028) are local only: the branch repository
-  and merge worktree stay on this machine and the tool never pushes, opens a pull request
-  or writes to `origin`. A conflicting auto-merge is rolled back completely, leaving the
-  target branch unchanged; a failed one-step create removes the new branch.
+- Local branches (v0.0027; Windows manager v0.0028) live in the branch repository on this
+  machine, and local create/merge never push, open a pull request or write to `origin`. A
+  conflicting auto-merge is rolled back completely, leaving the target branch unchanged; a
+  failed one-step create removes the new branch. Since v0.0029 the only remote writes are
+  the explicit, confirmed, fast-forward-only `--push-branch`, `--create-branch ... --push`
+  and `--merge-remote` operations (and the same actions in both GUIs): never force-pushed,
+  only the named branch, only the configured remote URL, and a failed merge/push leaves the
+  remote unchanged and restores/removes the local target.
 - Stage 2 fetched one **public** upstream tool package (PowerShell/Win32-OpenSSH) as a bootstrap
   fallback; URL, tag, SHA-256, and size are recorded in
   [bootstrap/OpenSSH-Win64.provenance.txt](bootstrap/OpenSSH-Win64.provenance.txt). The private
@@ -937,9 +1119,10 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   `m2tw-latest-build --vm-check` / `--vm-setup` wrap it.
 - **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - **8 tabs** (Build, Branches,
   Storage, Games, Headless Tests, Dependencies, About, GitHub): local branch create +
-  auto-merge (**Branches** tab, v0.0027; optional merge sources on create, GUI 1.5),
-  branches, build config/target, per-branch retention, **per-branch install folders**,
-  game-dir detection, dependencies, in-window GitHub sign-in.
+  auto-merge (**Branches** tab, v0.0027; optional merge sources on create, GUI 1.5) and
+  confirmed remote writes (push local branch, create remote branch, merge remote
+  branches; GUI 1.6), branches, build config/target, per-branch retention, **per-branch
+  install folders**, game-dir detection, dependencies, in-window GitHub sign-in.
 - [PLAN.md](PLAN.md) - updated implementation plan (dual-game facts, completed Stage 2, stages
   3-5, schemas, risks, acceptance criteria).
 - [state/stage2.json](state/stage2.json) - Stage 2 completion record and guest inventory.
@@ -964,25 +1147,28 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   [state/stage5.json](state/stage5.json).
 - [build-guide/BUILD-GUIDE.md](build-guide/BUILD-GUIDE.md) - manual Windows VM build recipe
   (dual-game aware), with [build-rex-m2ex.cmd](build-guide/build-rex-m2ex.cmd) beside it.
-- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 GUI (1.5) with 8 tabs
-  (including **Branches** for local branch create + auto-merge, with optional merge
-  sources on create) for branches, build config, target, per-branch retention,
+- M2TW Build Manager GUI: [gui/README.md](gui/README.md) - PyQt5 GUI (1.6) with 8 tabs
+  (including **Branches** for local branch create + auto-merge with optional merge sources
+  on create, and confirmed remote writes: push a local branch, create a remote branch,
+  merge remote branches) for branches, build config, target, per-branch retention,
   game-directory detection/managed-copy installation, and missing-dependency install with
   disk-space estimates.
-- Local branches (v0.0027; one-step create+merge and Windows manager in v0.0028):
-  [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027)
-  - Linux CLI and Branches tab; offline suites
-  [launcher/tests/branch-tests.sh](launcher/tests/branch-tests.sh) and
+- Local branches (v0.0027; one-step create+merge and Windows manager in v0.0028) and
+  remote writes (v0.0029): [Local branches: create and auto-merge](#local-branches-create-and-auto-merge-v0027)
+  and [Remote branch operations](#remote-branch-operations-v0029) - Linux CLI and Branches
+  tab; offline suites [launcher/tests/branch-tests.sh](launcher/tests/branch-tests.sh) and
   [windows/tests/branch-tests.ps1](windows/tests/branch-tests.ps1).
 - Windows-only manager (no VM, no SSH): [windows/README.md](windows/README.md) - WinForms GUI
-  (version 1.1.0) that drives [provision-and-build.ps1](pipeline/guest/provision-and-build.ps1);
+  (version 1.2.0) that drives [provision-and-build.ps1](pipeline/guest/provision-and-build.ps1);
   defaults to fetching the newest `2022` branch commit before every build (managed clone; local
   clones are never auto-updated), asks for a Visual Studio 2026 profile (minimal build-only
   recommended vs repository-README parity) and offers the optional GitHub Desktop install.
   v0.0028 adds the **Branches** tab: local branch create (with optional auto-merge sources),
   merge into an existing local branch and local branches buildable from a tool-managed branch
-  repository (`BranchRepoPath`, default `F:\m2tw-branches`); terminal helper
-  [windows/lib/BranchOps.ps1](windows/lib/BranchOps.ps1).
+  repository (`BranchRepoPath`, default `F:\m2tw-branches`); v0.0029 adds confirmed
+  fast-forward-only remote writes (create remote branch, push selected local branch, merge
+  remote branches into a remote branch) through the same tab and terminal helper
+  [windows/lib/BranchOps.ps1](windows/lib/BranchOps.ps1) (`push`/`merge-remote`/`create -Push`).
 - Dependency manager: [launcher/m2tw-deps.sh](launcher/m2tw-deps.sh) - missing tools plus
   download/installed size estimates; used by the launcher and the GUI.
 - Game install engine: [pipeline/rex-install-build.sh](pipeline/rex-install-build.sh) - read-only

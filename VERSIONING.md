@@ -727,6 +727,101 @@ drift without changing anything.
     `windows/lib/Settings.ps1`, `windows/tests/validate.ps1`, new
     `windows/tests/branch-tests.ps1`, `windows/README.md`, `VERSION` (`v0.0028`), and the
     root docs `README.md`, `START-HERE.md`, `TLDR.md`, `VERSIONING.md`.
+- `v0.0029` (2026-12-15): remote branch operations — create/push remote branches, merge
+  remote branches into a remote branch, upload local branches.
+  - User request answered: "allow people to create remote branches and merge remote
+    branches into other remote branches and upload their local branches to a repo?" The
+    tool had **never pushed** before v0.0029; it only fetched and built. v0.0029 adds
+    **explicit, confirmed, fast-forward-only remote writes** in the Linux launcher/GUI and
+    the Windows manager/library. The remote is the already-configured source repository
+    only (`M2TW_REPO_URL` / Windows `SourceRepoUrl`; change it on the Build tab or with
+    `--repo-url` / `BranchOps.ps1 -RepoUrl` to push elsewhere, e.g. a fork). Nothing
+    creates tags, releases or PRs, and nothing force-pushes.
+  - **Safety rules (both platforms):** pushes use `git push <url>
+    refs/heads/<local>:refs/heads/<remote>` with `GIT_TERMINAL_PROMPT=0`; no `--force` /
+    `--force-with-lease` ever. Only the named branch is pushed. Every remote write in a
+    GUI is preceded by a **confirmation dialog** showing the remote URL and branch(es); on
+    the CLI the flags are explicit. Remote writes take the branch-repository lock (busy
+    -> exit `75`; a lock permission/path problem exits `4`). For a remote merge, a
+    conflict, merge failure, rejected push or fetch error leaves the remote branch
+    unchanged and restores the local target (or removes it if the operation had just
+    created it). A failed create+push keeps the local branch and leaves the remote branch
+    uncreated/unchanged; a failed push-branch changes neither side.
+  - **Linux CLI** (`launcher/m2tw-latest-build`):
+    - `--push-branch NAME` — upload local `NAME` to remote `NAME` (standalone; no
+      build/VM). Remote missing -> created (`created remote branch '<name>' at <12>
+      (pushed local branch '<name>')`); fast-forward (`pushed local branch '<name>' to
+      remote: <old12> -> <new12>`); equal (`remote branch '<name>' is already up to date
+      at <12>`). Missing local branch exits `2`; remote has commits not in the local
+      branch (diverged / local behind) is refused (exit `4`, "remote branch has commits
+      that are not in the local branch ... nothing was pushed"); push failure exits `4`
+      (`pushing local branch '<name>' failed; the remote branch was not changed`); lock
+      busy `75`.
+    - `--merge-remote TARGET --merge SOURCE [--merge SOURCE ...]` — merge **remote**
+      sources into a **remote** target (plain names are remote; optional `origin/`
+      accepted and stripped). The target must exist remotely; sources are fetched and
+      validated before anything is changed; the merge runs in the existing unique temp
+      worktree (auto-merge only, fast-forward allowed, "already up to date" is success,
+      merge message `Merge branch '<src>' into <TARGET>`). The local branch named like the
+      target is handled safely: absent -> created at the remote tip and kept; behind ->
+      fast-forwarded to the remote tip; ahead/diverged -> refused (exit `2`; push it first
+      with `--push-branch TARGET` or move/delete it); checked out in a worktree ->
+      refused (exit `2`). On conflict/merge failure: local target restored (or deleted if
+      just created), exit `4`, `auto-merge failed for source '<s>' into remote branch
+      '<T>' (conflict or merge error); NOTHING was pushed`. On push failure/remote moved:
+      exit `4`, local target restored/deleted, `pushing remote branch '<T>' failed; the
+      remote branch was not changed`. On success local target == merged tip == remote
+      target and only remote `TARGET` is pushed: per-source lines, `merged N source(s)
+      into remote branch '<T>' (M already up to date)`, `remote branch '<T>' updated:
+      <old12> -> <new12>` (or `... is already up to date at <12>`), `local branch '<T>'
+      now at <12>`, `only remote branch '<T>' was pushed (nothing else was changed).`
+    - `--create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]` — `--push` (only
+      valid with `--create-branch`) pushes the new local branch to create the remote
+      branch of the same name; the remote name must not already exist. If the push fails
+      the **local branch is kept**, the remote branch is not created, and the command
+      exits `4` (`local branch '<name>' was created locally, but the push failed; the
+      remote branch was not changed`); success prints the create output
+      (without its `local only: nothing was pushed.` line when `--push` is given) then the
+      push lines. No `--push` = unchanged v0.0028 behaviour.
+    - `--merge` remains valid with `--create-branch`, `--merge-into` and `--merge-remote`;
+      `--help`, the env template and the exit-code docs updated. Exit codes: `0` ok, `2`
+      usage/validation, `4` fetch/merge/push, `75` busy.
+  - **Linux GUI** (version `1.6`): Create form checkbox **"Also push the new branch to the
+    remote (create remote branch)"** (`--create-branch ... --push`, confirmed); local
+    branches table selection + **"Push selected local branch to remote"**
+    (`--push-branch NAME`, confirmed); new **"Merge remote branches into a remote branch"**
+    group (remote target combo, remote sources checklist with the target excluded,
+    **"Merge remote branches"** -> `--merge-remote TARGET --merge SRC ...`, confirmed).
+    Statuses make clear when the remote was unchanged and when a local branch was kept but
+    not pushed; the GUI only calls the launcher. `gui/README.md` documents it.
+  - **Windows Build Manager** (version `1.2.0`): Branches tab gains the checkbox
+    **"Also create the remote branch (push the new branch to the remote)"**
+    (`chkPushNewBranch`), selectable local branches + **"Push selected local branch to
+    remote..."** (`btnPushLocalBranch`), and the group **"Merge remote branches into a
+    remote branch (push; confirmed, fast-forward only)"** with remote target/sources and
+    **"Merge remote branches..."** (`btnMergeRemoteBranches`). Every write is confirmed
+    (remote URL + branches); new buttons disable while a run is active; completion
+    messages cover push, merge-remote and create+push (remote unchanged / local kept not
+    pushed); lists refresh on success. `windows/lib/Branches.ps1` gains
+    `Push-LocalBranch` / `Merge-RemoteBranches`; `windows/lib/BranchOps.ps1` gains
+    `-Operation push`, `-Operation merge-remote`, `create -Push` and `-Json` fields, and
+    the same no-force/atomic/local-target rules.
+  - **Tests**: Linux `launcher/tests/run-tests.sh` **406 pass**; `branch-tests.sh`
+    **1420 pass**; GUI smoke **43 pass** (was 41; GUI 1.6); `pipeline/tests/linux-only.sh`
+    **126 pass**; Windows `windows/tests/branch-tests.ps1` **1123 pass**;
+    `windows/tests/validate.ps1` **404/404 checks**; Windows self-test **17 checks**.
+    Remote-write tests use local
+    bare git repos as the remote (no network) and verify origin non-target refs are
+    unchanged, no force push, and atomic restore/delete of the local target. The Windows
+    branch helpers/BranchOps wrapper were exercised cross-platform on PowerShell 7 on
+    Linux; the WinForms remote controls are validated statically/self-test, so a
+    real-Windows manager run remains the end-to-end validation step.
+  - **Files**: `launcher/m2tw-latest-build`, `launcher/m2tw-latest-build.env`, `gui/**`
+    (remote controls, smoke tests, `gui/README.md`), `windows/lib/Branches.ps1`,
+    `windows/lib/BranchOps.ps1`, `windows/M2TW-Build-Manager.ps1`,
+    `windows/tests/validate.ps1`, `windows/tests/branch-tests.ps1`, `windows/README.md`,
+    `VERSION` (`v0.0029`), and the root docs `README.md`, `START-HERE.md`, `TLDR.md`,
+    `VERSIONING.md`.
 - v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
   REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
   by the real Release/all build listed above (run `20261111T234813Z-245544`).

@@ -79,7 +79,7 @@
 #                                     list local branches (in the local branch
 #                                     repository) and remote branches (read-only;
 #                                     no fetch/build/VM; JSON for the GUI)
-#   m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...]
+#   m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
 #                                     create a LOCAL branch NAME at BASE (default
 #                                     base: M2TW_BRANCH, normally 2022; BASE can
 #                                     be a local branch or a remote branch, or
@@ -89,18 +89,43 @@
 #                                     branch in one step.  Atomic: a missing
 #                                     source leaves no branch behind, and a merge
 #                                     failure deletes the new branch again.
-#                                     Local only: nothing is pushed.
+#                                     Without --push this is local only: nothing
+#                                     is pushed.  --push (v0.0029) then uploads
+#                                     the new branch to create the remote branch
+#                                     NAME (fast-forward only, never force); if
+#                                     the push fails the local branch is kept and
+#                                     the remote branch was not changed.
 #   m2tw-latest-build --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
 #                                     merge SOURCE branch(es) into the LOCAL
 #                                     branch TARGET.  Auto-merge only: a conflict
 #                                     (or any other merge failure) cancels the
 #                                     whole merge and leaves TARGET unchanged.
 #                                     Local only: nothing is pushed.
-#                                   --merge is also valid with --create-branch
-#                                     (merge into the new branch); with neither
-#                                     --create-branch nor --merge-into it is a
-#                                     usage error.  --from is only valid with
-#                                     --create-branch.
+#   m2tw-latest-build --push-branch NAME
+#                                     upload LOCAL branch NAME to the remote
+#                                     branch of the same name on M2TW_REPO_URL
+#                                     (fast-forward only, never force): create the
+#                                     remote branch when it is missing, otherwise
+#                                     fast-forward it; refused (exit 4, nothing
+#                                     pushed) when the remote branch has commits
+#                                     that are not in the local branch.
+#   m2tw-latest-build --merge-remote TARGET --merge SOURCE [--merge SOURCE ...]
+#                                     merge REMOTE SOURCE branch(es) into the
+#                                     REMOTE branch TARGET on M2TW_REPO_URL (a
+#                                     plain name means the remote branch; an
+#                                     origin/ prefix is accepted), auto-merge
+#                                     only, then push ONLY TARGET (fast-forward
+#                                     only, never force).  A local branch named
+#                                     TARGET is created or fast-forwarded as
+#                                     needed; a local TARGET with commits not on
+#                                     the remote is refused (exit 2).  On a merge
+#                                     conflict or failed push the local target is
+#                                     restored/deleted and the remote branch is
+#                                     unchanged (exit 4).
+#                                   --merge is also valid with --create-branch,
+#                                     --merge-into and --merge-remote; otherwise
+#                                     it is a usage error.  --from and --push are
+#                                     only valid with --create-branch.
 #   m2tw-latest-build --no-wait      do not pause before the window closes
 #   m2tw-latest-build --version      print the tool version
 #   m2tw-latest-build --help         show this help
@@ -108,7 +133,11 @@
 # Settings are environment variables or ~/.config/m2tw-latest-build.env:
 # (a value set in the settings file replaces the same exported environment
 # variable; command-line options override both)
-#   M2TW_REPO_URL      repo to fetch        default https://github.com/<owner>/<game-repo>.git
+#   M2TW_REPO_URL      repo to fetch and push  default https://github.com/<owner>/<game-repo>.git
+#                                            (the one configured remote; --push-branch,
+#                                            --merge-remote and --create-branch --push
+#                                            write to it; pass --repo-url to push
+#                                            somewhere else, e.g. a fork)
 #   M2TW_BRANCH        branch to fetch      default 2022 (single-branch fallback)
 #   M2TW_BRANCHES      branches to build    default $M2TW_BRANCH
 #   M2TW_GH_LOGIN      gui|prompt|yes|no    default prompt: GUI-first sign-in
@@ -130,9 +159,14 @@
 #   M2TW_BRANCH_REPO   local branch repo    default $M2TW_CLONES_DIR/branch-repo;
 #                                            a tool-managed BARE git repo holding
 #                                            local branches (--create-branch /
-#                                            --merge-into).  Local branches win
-#                                            over same-named remote branches;
-#                                            nothing is ever pushed.
+#                                            --merge-into / --push-branch /
+#                                            --merge-remote).  Local branches win
+#                                            over same-named remote branches.
+#                                            The local commands never push; remote
+#                                            writes happen only with the explicit
+#                                            --push-branch, --merge-remote and
+#                                            --create-branch --push options (fast-
+#                                            forward only, never force).
 #   M2TW_PIPELINE_DIR  pipeline root        default the tool folder (parent of launcher/)
 #   M2TW_ARTIFACTS_ROOT published builds    default: pipeline config.env ARTIFACTS_ROOT
 #   M2TW_CONFIG        Fast|Debug|Release|Bench|Retail default Release
@@ -203,6 +237,13 @@
 # For --create-branch/--merge-into, 4 also covers a failed source fetch or
 # auto-merge: --merge-into leaves TARGET unchanged, --create-branch deletes the
 # new branch again (a missing source means the new branch is never created).
+# v0.0029 remote writes: --push-branch exits 2 for a missing/invalid local
+# branch, 4 when the remote branch has commits not in the local branch (nothing
+# pushed) or when the push fails; --merge-remote exits 2 for an invalid/self
+# source or a local target with commits not on the remote (nothing changed), 4
+# for fetch/merge/push failures (local target restored/deleted, remote branch
+# unchanged); --create-branch --push exits 4 with the local branch kept when the
+# push fails.  All three return 75 when another branch operation holds the lock.
 # --space-plan exits 0 when the estimate fits and 1 when it theoretically does
 # not (2 on usage errors); a real build refuses to start with exit 3.
 # --check-github exits 0 only when the repo access test works, otherwise 4.
@@ -448,12 +489,16 @@ BRANCH_ARG=""
 BRANCHES_ARG=""
 # v0.0027 local branch commands (--branch-list / --create-branch / --merge-into)
 # v0.0028: --merge is also accepted with --create-branch (one-step create+merge)
+# v0.0029: --push-branch / --merge-remote / --create-branch --push (remote writes)
 BRANCH_LIST_JSON=0
 CREATE_BRANCH=""
 CREATE_FROM=""
 MERGE_INTO=""
 MERGE_SOURCES=()
-MODE_BRANCH_SET=""      # create-branch | merge-into | branch-list (mutually exclusive)
+MERGE_REMOTE=""         # --merge-remote TARGET (remote branch name)
+PUSH_BRANCH=""          # --push-branch NAME (local branch to upload)
+PUSH_NEW_BRANCH=0       # --push with --create-branch: create the remote branch too
+MODE_BRANCH_SET=""      # create-branch | merge-into | branch-list | push-branch | merge-remote
 BRANCH=""
 MIRROR=""
 CURRENT_BRANCH_INDEX=0
@@ -542,7 +587,11 @@ fatal() {
     done
     if [ "$MODE" = build ]; then
         notify critical "$APP_NAME failed" "$msg"
-    elif [ "$MODE" != create-branch ] && [ "$MODE" != merge-into ] && [ "$MODE" != branch-list ]; then
+    elif [ "$MODE" != create-branch ] && [ "$MODE" != merge-into ] \
+            && [ "$MODE" != branch-list ] && [ "$MODE" != push-branch ] \
+            && [ "$MODE" != merge-remote ]; then
+        # Lightweight local/remote branch commands do not send desktop
+        # notifications; their output is the error report.
         notify low "$APP_NAME $MODE failed" "$msg"
     fi
     finish "$code"
@@ -585,7 +634,7 @@ Usage:
                                    list local branches (tool-managed branch
                                    repository) and remote branches; read-only,
                                    no fetch/build/VM (JSON for the GUI)
-  m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...]
+  m2tw-latest-build --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
                                    create a LOCAL branch NAME at BASE (default
                                    base: M2TW_BRANCH, normally 2022).  BASE is
                                    a local branch, a remote branch, or
@@ -596,17 +645,45 @@ Usage:
                                    one step.  Atomic: if a source cannot be
                                    resolved the branch is not created at all;
                                    if a merge fails the new branch is deleted
-                                   again and nothing is changed.  Local only:
-                                   nothing is pushed.
+                                   again and nothing is changed.  Without
+                                   --push this is local only: nothing is pushed.
+                                   --push then uploads the new branch to create
+                                   the remote branch NAME (fast-forward only,
+                                   never force); if the push fails the local
+                                   branch is kept and the remote branch was not
+                                   changed (exit 4).
   m2tw-latest-build --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
                                    merge SOURCE branch(es) into the LOCAL branch
                                    TARGET.  Auto-merge only: a conflict (or any
                                    other merge failure) cancels the whole merge
                                    and leaves TARGET unchanged.  Local only:
-                                   nothing is pushed.  --merge is also valid
-                                   with --create-branch; with neither
-                                   --create-branch nor --merge-into it is a
-                                   usage error.
+                                   nothing is pushed.
+  m2tw-latest-build --push-branch NAME
+                                   upload LOCAL branch NAME to the remote branch
+                                   of the same name on M2TW_REPO_URL,
+                                   fast-forward only and never forced: the remote
+                                   branch is created when missing, fast-forwarded
+                                   when the local branch is ahead, reported as
+                                   up to date when equal, and refused (exit 4,
+                                   nothing pushed) when the remote branch has
+                                   commits that are not in the local branch.
+  m2tw-latest-build --merge-remote TARGET --merge SOURCE [--merge SOURCE ...]
+                                   merge REMOTE SOURCE branch(es) into the REMOTE
+                                   branch TARGET on M2TW_REPO_URL (a plain name
+                                   means the remote branch; an origin/ prefix is
+                                   accepted), auto-merge only, then push ONLY
+                                   TARGET (fast-forward only, never forced).  A
+                                   local branch named TARGET is created at the
+                                   remote tip or fast-forwarded to it first and
+                                   kept in sync; a local TARGET with commits not
+                                   on the remote is refused (exit 2).  On a merge
+                                   conflict or failed push the local target is
+                                   restored (or deleted if it was created) and
+                                   the remote branch is unchanged (exit 4).
+                                   --merge is also valid with --create-branch,
+                                   --merge-into and --merge-remote; otherwise it
+                                   is a usage error.  --from and --push are only
+                                   valid with --create-branch.
   m2tw-latest-build --test-menu|--test-campaign|--test-battle|--test-all
                                    opt-in headless game-load smoke tests: launch
                                    the installed build on a private Xvfb display
@@ -623,26 +700,59 @@ Branches come from M2TW_BRANCHES (space/comma-separated) in
 already published is skipped unless --force; the run ends with an aggregate
 per-branch summary.
 
-Local branches (v0.0027, extended in v0.0028): --create-branch, --merge-into
-and --branch-list work on a tool-managed BARE git repository at
-M2TW_BRANCH_REPO (default $M2TW_CLONES_DIR/branch-repo).  Local branches are
-local only: the tool never pushes them.  --create-branch can take --merge
-SOURCE (repeatable) to create the branch and merge the sources into it in one
-step, using the same auto-merge rules as --merge-into.  That one-step create is
-atomic: every base and source is resolved before the branch is created (a
-missing/unresolvable source leaves no branch behind, exit 4), and if any merge
-fails the new branch is deleted again (exit 4, nothing changed).  A plain
---merge NAME where NAME is the new branch itself is refused (exit 2);
-origin/NAME names the remote branch and is not a self-merge.  --merge-into is
-auto-merge only and atomic: it uses a temporary
-worktree, allows fast-forward merges, treats "already up to date" as success,
-and on a conflict (or any other merge failure) aborts, restores TARGET to its
-previous tip and leaves no worktree behind (exit 4).  A branch name that
-exists in the local branch repository is built from its local tip and wins
-over a same-named remote branch; --branch/--branches accept local branches and
-no GitHub branch probe is needed for them.  The build passes --ref <branch> to
-the pipeline (also for non-2022 remote branches), so the checked-out branch tip
-is what gets imported.
+Local and remote branches (v0.0027; one-step merges v0.0028; remote writes
+v0.0029): --branch-list, --create-branch, --merge-into, --push-branch and
+--merge-remote work with a tool-managed BARE git repository at M2TW_BRANCH_REPO
+(default $M2TW_CLONES_DIR/branch-repo) and the one configured remote
+M2TW_REPO_URL.  Local commands never push; the remote is written only by the
+explicit --push-branch, --merge-remote and --create-branch --push options, and
+then only fast-forward (no force-push ever) with GIT_TERMINAL_PROMPT=0 so an
+auth/network failure is reported instead of hanging.  Only the named
+branch(es) are pushed; nothing else on the remote is changed.  All branch
+mutations run under the branch-repository lock (busy: exit 75).
+
+--create-branch can take --merge SOURCE (repeatable) to create the branch and
+merge the sources into it in one step, using the same auto-merge rules as
+--merge-into.  That one-step create is atomic: every base and source is
+resolved before the branch is created (a missing/unresolvable source leaves no
+branch behind, exit 4), and if any merge fails the new branch is deleted again
+(exit 4, nothing changed).  A plain --merge NAME where NAME is the new branch
+itself is refused (exit 2); origin/NAME names the remote branch and is not a
+self-merge.  With --push, a successful create(+merge) is followed by uploading
+the new branch to create the remote branch NAME; if the push fails the local
+branch is kept (exit 4, the remote branch was not changed).  The v0.0027
+remote-name collision rule still applies: a local branch cannot be created
+when a remote branch of the same name already exists.
+
+--merge-into is auto-merge only and atomic: it uses a temporary worktree,
+allows fast-forward merges, treats "already up to date" as success, and on a
+conflict (or any other merge failure) aborts, restores TARGET to its previous
+tip and leaves no worktree behind (exit 4).
+
+--push-branch uploads a local branch to the remote branch of the same name:
+creates it when missing, fast-forwards it when the local branch is ahead,
+reports "already up to date" when equal, and refuses (exit 4, nothing pushed)
+when the remote branch has commits that are not in the local branch (local
+behind or diverged), so the remote never loses commits.
+
+--merge-remote merges remote branch(es) into a remote target branch: the
+target and all sources are fetched first (the target must exist on the remote);
+the merge runs in the same temporary worktree (auto-merge only, fast-forward
+allowed) and only the target branch is pushed.  A local branch with the target
+name is kept consistent: missing -> created at the remote tip and kept after
+success, behind the remote -> fast-forwarded to the remote tip first,
+ahead/diverged -> refused (exit 2, nothing changed), checked out in a worktree
+-> refused (exit 2).  On a merge conflict the local target is restored to its
+pre-operation tip (or deleted when this run created it) and nothing is pushed;
+on a failed push it is restored the same way and the remote branch is unchanged
+(exit 4).  A plain source equal to the target is refused (exit 2); an optional
+origin/ prefix is accepted on target and sources and stripped.
+
+A branch name that exists in the local branch repository is built from its
+local tip and wins over a same-named remote branch; --branch/--branches accept
+local branches and no GitHub branch probe is needed for them.  The build passes
+--ref <branch> to the pipeline (also for non-2022 remote branches), so the
+checked-out branch tip is what gets imported.
 
 Before building, the launcher checks the host dependencies with
 launcher/m2tw-deps.sh and, when some are missing, shows the missing list plus
@@ -749,7 +859,14 @@ consent prompt needed without a terminal).  --create-branch exits 2 on an
 invalid/existing name, a self-merge source or missing target, 4 when the base
 or a --merge source cannot be fetched or when a merge fails (for a one-step
 create+merge the new branch is then removed again; a source that cannot be
-resolved means the branch is never created).  --create-branch/--merge-into
+resolved means the branch is never created).  With --push, a failed push exits
+4 and keeps the local branch (the remote branch was not changed).  --push-branch
+exits 2 for a missing/invalid local branch, 4 when the remote branch has
+commits that are not in the local branch (nothing pushed) or when the push
+fails.  --merge-remote exits 2 for an invalid/self source or a local target
+with commits not on the remote (nothing changed), 4 for fetch/merge/push
+failures (the local target is restored or deleted and the remote branch is
+unchanged).  --create-branch, --merge-into, --push-branch and --merge-remote
 return 75 when another branch operation holds the lock.
 EOF
     printf '\nm2tw-latest-build %s\n' "$TOOL_VERSION"
@@ -878,6 +995,37 @@ parse_args() {
             --merge=*)
                 MERGE_SOURCES+=("${1#*=}")
                 ;;
+            --merge-remote)
+                [ "$#" -ge 2 ] || { printf 'error: --merge-remote needs a remote target branch\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = merge-remote ] || {
+                    printf 'error: --merge-remote cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                MERGE_REMOTE=$2
+                MODE_BRANCH_SET=merge-remote
+                shift
+                ;;
+            --merge-remote=*)
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = merge-remote ] || {
+                    printf 'error: --merge-remote cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                MERGE_REMOTE=${1#*=}
+                MODE_BRANCH_SET=merge-remote
+                ;;
+            --push-branch)
+                [ "$#" -ge 2 ] || { printf 'error: --push-branch needs a local branch name\n' >&2; exit 2; }
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = push-branch ] || {
+                    printf 'error: --push-branch cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                PUSH_BRANCH=$2
+                MODE_BRANCH_SET=push-branch
+                shift
+                ;;
+            --push-branch=*)
+                [ -z "$MODE_BRANCH_SET" ] || [ "$MODE_BRANCH_SET" = push-branch ] || {
+                    printf 'error: --push-branch cannot be combined with --%s\n' "$MODE_BRANCH_SET" >&2; exit 2; }
+                PUSH_BRANCH=${1#*=}
+                MODE_BRANCH_SET=push-branch
+                ;;
+            --push)
+                PUSH_NEW_BRANCH=1
+                ;;
             --repo-url)
                 [ "$#" -ge 2 ] || { printf 'error: --repo-url needs a URL
 ' >&2; exit 2; }
@@ -908,8 +1056,15 @@ parse_args() {
             exit 2
         fi
         if [ "${#MERGE_SOURCES[@]}" -gt 0 ] && [ "$MODE_BRANCH_SET" != merge-into ] \
-                && [ "$MODE_BRANCH_SET" != create-branch ]; then
-            printf 'error: --merge is only valid with --create-branch or --merge-into\n' >&2
+                && [ "$MODE_BRANCH_SET" != create-branch ] \
+                && [ "$MODE_BRANCH_SET" != merge-remote ]; then
+            printf 'error: --merge is only valid with --create-branch, --merge-into or --merge-remote\n' >&2
+            exit 2
+        fi
+        # v0.0029: --push only makes sense for one-step "create local branch
+        # then push it", never for the local-only commands or a build.
+        if [ "$PUSH_NEW_BRANCH" -eq 1 ] && [ "$MODE_BRANCH_SET" != create-branch ]; then
+            printf 'error: --push is only valid with --create-branch\n' >&2
             exit 2
         fi
         if [ -n "$BRANCH_ARG" ] || [ -n "$BRANCHES_ARG" ]; then
@@ -924,6 +1079,13 @@ parse_args() {
                 [ -n "$MERGE_INTO" ] || { printf 'error: --merge-into needs a local target branch\n' >&2; exit 2; }
                 [ "${#MERGE_SOURCES[@]}" -gt 0 ] || { printf 'error: --merge-into needs at least one --merge SOURCE\n' >&2; exit 2; }
                 ;;
+            merge-remote)
+                [ -n "$MERGE_REMOTE" ] || { printf 'error: --merge-remote needs a remote target branch\n' >&2; exit 2; }
+                [ "${#MERGE_SOURCES[@]}" -gt 0 ] || { printf 'error: --merge-remote needs at least one --merge SOURCE\n' >&2; exit 2; }
+                ;;
+            push-branch)
+                [ -n "$PUSH_BRANCH" ] || { printf 'error: --push-branch needs a local branch name\n' >&2; exit 2; }
+                ;;
         esac
         MODE=$MODE_BRANCH_SET
     else
@@ -932,7 +1094,11 @@ parse_args() {
             exit 2
         fi
         if [ "${#MERGE_SOURCES[@]}" -gt 0 ]; then
-            printf 'error: --merge is only valid with --create-branch or --merge-into\n' >&2
+            printf 'error: --merge is only valid with --create-branch, --merge-into or --merge-remote\n' >&2
+            exit 2
+        fi
+        if [ "$PUSH_NEW_BRANCH" -eq 1 ]; then
+            printf 'error: --push is only valid with --create-branch\n' >&2
             exit 2
         fi
     fi
@@ -3377,28 +3543,44 @@ install_after_build() { # called only after a successful branch build
     fi
 }
 
-# --- local branches (v0.0027) ----------------------------------------------
+# --- local + remote branches (v0.0027; remote writes v0.0029) ---------------
 # A tool-managed BARE git repo at M2TW_BRANCH_REPO holds local branches under
 # refs/heads/<name>.  Remote branches are fetched on demand into
-# refs/remotes/origin/<name>.  Nothing in this section ever pushes to a remote.
+# refs/remotes/origin/<name>.  The local branch commands never push.  v0.0029
+# adds EXPLICIT, fast-forward-only remote writes to M2TW_REPO_URL (the one
+# configured remote; --repo-url selects another one, e.g. a fork):
+#   --push-branch NAME                 upload local NAME to remote NAME
+#   --merge-remote TARGET --merge ...  merge remote sources into remote TARGET
+#   --create-branch ... --push         create the local branch, then push it
+# No command ever force-pushes (no --force / --force-with-lease) and pushes run
+# with GIT_TERMINAL_PROMPT=0 so auth/network failures are reported, not hung on.
 # The build path treats a local branch as a source branch: its per-branch
 # mirror is cloned/fetched from this repo and the GitHub branch probe is skipped.
 #
 # Commands:
 #   --branch-list [--json]                     read-only list (local + remote)
-#   --create-branch NAME [--from BASE] [--merge SOURCE ...]
+#   --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
 #                                              git branch --no-track (no upstream);
 #                                              --merge sources are auto-merged
-#                                              into the new branch in one step.
-#   --merge-into TARGET --merge SOURCE ...     atomic auto-merge via a temporary
-#                                              worktree; conflicts roll back.
+#                                              into the new branch in one step;
+#                                              --push then creates remote NAME.
+#   --merge-into TARGET --merge SOURCE ...     atomic auto-merge into a local
+#                                              branch; conflicts roll back.
+#   --push-branch NAME                         fast-forward-only upload of a
+#                                              local branch to the remote branch
+#                                              of the same name (created when
+#                                              missing, refused when diverged).
+#   --merge-remote TARGET --merge SOURCE ...   atomic auto-merge of remote
+#                                              branches into remote TARGET, then
+#                                              push only that branch.
 #
-# Both merge paths share the same auto-merge engine (merge_normalize_sources,
-# branch_resolve_source and merge_sources_in_worktree): fast-forward merges are
-# allowed, "already up to date" is a success, and every merge commit is
-# "Merge branch '<source>' into <target>".  The EXIT trap merge_cleanup removes
-# the temporary worktree and then either restores the target to its previous
-# tip (--merge-into) or deletes the branch this run created (one-step create).
+# All merge paths share the same auto-merge engine (merge_normalize_sources /
+# merge_remote_prepare, branch_resolve_source / branch_resolve_remote_name and
+# merge_sources_in_worktree): fast-forward merges are allowed, "already up to
+# date" is a success, and every merge commit is "Merge branch '<source>' into
+# <target>".  The EXIT trap merge_cleanup removes the temporary worktree and
+# then restores the target to its previous tip or deletes a branch this run
+# created (MERGE_DELETE_ON_FAIL=1).
 
 BRANCH_REMOTE_ERR=""
 BRANCH_REMOTE_SHA=""
@@ -3423,7 +3605,15 @@ MERGE_SRC_REFS=()         # resolved source refs, in merge order
 MERGE_SRC_NAMES=()        # source branch names (for messages), same order
 MERGE_MERGED_SOURCES=()   # result: sources that created a merge/fast-forward
 MERGE_UPTODATE_SOURCES=() # result: sources already contained in the target
-MERGE_NORM_SOURCES=()     # validated + deduped --merge sources (merge_normalize_sources)
+MERGE_NORM_SOURCES=()     # validated + deduped --merge sources
+MERGE_MODE=into           # into | create | remote — wording/rollback context
+MERGE_REMOTE_TARGET=""    # stripped target of --merge-remote
+# branch_resolve_remote_name failure hints: empty = the v0.0027/28 wording;
+# merge-remote-target / merge-remote-source = remote-only wording that states
+# nothing was changed.
+BRANCH_RESOLVE_CONTEXT=""
+PUSH_OUT=""               # combined git push output (for push-failure hints)
+BRANCH_GIT_HINTS=()       # "git said: ..." hint lines built from git output
 
 branch_name_valid() { # NAME — same rule as the --branch/--branches names
     local name=$1
@@ -3574,13 +3764,75 @@ branch_fetch_remote() { # NAME -> 0 (BRANCH_FETCHED_SHA) / 1 (BRANCH_FETCH_ERR)
     return 0
 }
 
+# branch_resolve_remote_name NAME — resolve a REMOTE branch NAME (without the
+# "origin/" prefix): probe, then fetch it into refs/remotes/origin/NAME.  Sets
+# BRANCH_RESOLVED_{REF,KIND,NAME,SHA}.  Failures are fatal (exit 4) with the
+# git output as hints.  BRANCH_RESOLVE_CONTEXT picks the hint wording: empty =
+# the v0.0027/28 local-branch hints; merge-remote-target / merge-remote-source =
+# remote-only hints that state nothing was changed.
+branch_resolve_remote_name() { # NAME (no origin/ prefix)
+    local name=$1 probe=0
+    local -a nf_hints=() q_hints=() f_hints=()
+    BRANCH_RESOLVED_REF=""
+    BRANCH_RESOLVED_KIND=""
+    BRANCH_RESOLVED_NAME=""
+    BRANCH_RESOLVED_SHA=""
+    case "${BRANCH_RESOLVE_CONTEXT:-}" in
+        merge-remote-target)
+            nf_hints=('List remote branches with: m2tw-latest-build --branch-list'
+                'The remote target branch must already exist; nothing was changed.')
+            q_hints=('Check the network connection and the GitHub login (gh auth status).'
+                'Nothing was changed; nothing was pushed.')
+            f_hints=('Check the network connection and the GitHub login.'
+                'Nothing was changed; nothing was pushed.')
+            ;;
+        merge-remote-source)
+            nf_hints=('List remote branches with: m2tw-latest-build --branch-list'
+                'Nothing was changed; nothing was pushed.')
+            q_hints=('Check the network connection and the GitHub login (gh auth status).'
+                'Nothing was changed; nothing was pushed.')
+            f_hints=('Check the network connection and the GitHub login.'
+                'Nothing was changed; nothing was pushed.')
+            ;;
+        *)
+            nf_hints=('List branches with: m2tw-latest-build --branch-list'
+                'Create a local branch from an existing base first: --create-branch NAME --from BASE')
+            q_hints=('Check the network connection and the GitHub login (gh auth status),'
+                'or use a local branch (in M2TW_BRANCH_REPO) as the base/source.')
+            f_hints=('Check the network connection and the GitHub login; local branches in the local branch repository keep working.')
+            ;;
+    esac
+    # Probe first for a clear "not found" vs "cannot reach" error.
+    branch_remote_probe "$name" || probe=$?
+    if [ "$probe" -eq 2 ]; then
+        fatal 4 "branch '$name' was not found in $M2TW_REPO_URL" \
+            "${nf_hints[@]}" \
+            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
+    elif [ "$probe" -ne 0 ]; then
+        fatal 4 "cannot query the remote repository for branch '$name': ${BRANCH_REMOTE_ERR:-unknown error}" \
+            "${q_hints[@]}" \
+            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
+    fi
+    if ! branch_fetch_remote "$name"; then
+        fatal 4 "cannot fetch remote branch '$name' from $M2TW_REPO_URL" \
+            "${BRANCH_FETCH_ERR:-git fetch failed}" \
+            "${f_hints[@]}" \
+            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
+    fi
+    BRANCH_RESOLVED_REF="refs/remotes/origin/${name}"
+    BRANCH_RESOLVED_KIND=remote
+    BRANCH_RESOLVED_NAME=$name
+    BRANCH_RESOLVED_SHA=$BRANCH_FETCHED_SHA
+    return 0
+}
+
 # branch_resolve_source SPEC — resolve a base/source for create/merge.
 # "origin/NAME" forces the remote branch NAME; otherwise a local branch wins
 # over a remote branch of the same name.  Remote branches are fetched into
 # refs/remotes/origin/NAME.  Sets BRANCH_RESOLVED_{REF,KIND,NAME,SHA} or calls
 # fatal (exit 4 / 2 for an invalid name).
 branch_resolve_source() { # SPEC
-    local spec=$1 name kind sha probe=0
+    local spec=$1 name sha
     BRANCH_RESOLVED_REF=""
     BRANCH_RESOLVED_KIND=""
     BRANCH_RESOLVED_NAME=""
@@ -3589,7 +3841,7 @@ branch_resolve_source() { # SPEC
         origin/*)
             name=${spec#origin/}
             branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
-            kind=remote
+            branch_resolve_remote_name "$name"
             ;;
         *)
             name=$spec
@@ -3601,39 +3853,19 @@ branch_resolve_source() { # SPEC
                 BRANCH_RESOLVED_SHA=$sha
                 return 0
             fi
-            kind=remote
+            branch_resolve_remote_name "$name"
             ;;
     esac
-    # Remote branch: probe first for a clear "not found" vs "cannot reach" error.
-    branch_remote_probe "$name" || probe=$?
-    if [ "$probe" -eq 2 ]; then
-        fatal 4 "branch '$name' was not found in $M2TW_REPO_URL" \
-            'List branches with: m2tw-latest-build --branch-list' \
-            'Create a local branch from an existing base first: --create-branch NAME --from BASE' \
-            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
-    elif [ "$probe" -ne 0 ]; then
-        fatal 4 "cannot query the remote repository for branch '$name': ${BRANCH_REMOTE_ERR:-unknown error}" \
-            'Check the network connection and the GitHub login (gh auth status),' \
-            'or use a local branch (in M2TW_BRANCH_REPO) as the base/source.' \
-            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
-    fi
-    if ! branch_fetch_remote "$name"; then
-        fatal 4 "cannot fetch remote branch '$name' from $M2TW_REPO_URL" \
-            "${BRANCH_FETCH_ERR:-git fetch failed}" \
-            'Check the network connection and the GitHub login; local branches in the local branch repository keep working.' \
-            "${BRANCH_RESOLVE_EXTRA_HINTS[@]}"
-    fi
-    BRANCH_RESOLVED_REF="refs/remotes/origin/${name}"
-    BRANCH_RESOLVED_KIND=remote
-    BRANCH_RESOLVED_NAME=$name
-    BRANCH_RESOLVED_SHA=$BRANCH_FETCHED_SHA
     return 0
 }
 
-# merge_cleanup — EXIT trap for both branch merge commands: always remove the
-# temporary worktree; unless the merge finished successfully, either restore
-# TARGET to its original tip (--merge-into) or delete the branch this run
-# created (one-step --create-branch --merge, MERGE_DELETE_ON_FAIL=1).
+# merge_cleanup — rollback for a failed merge in every merge command: always
+# remove the temporary worktree; unless the merge finished successfully, either
+# restore TARGET to its original tip (--merge-into, or a local target that
+# already existed for --merge-remote) or delete the branch this run created
+# (one-step --create-branch --merge and a local target created by
+# --merge-remote, MERGE_DELETE_ON_FAIL=1).  Installed as the EXIT trap by the
+# commands and also called directly when a --merge-remote push fails.
 merge_cleanup() {
     if [ -n "${MERGE_WORKTREE:-}" ]; then
         git -C "$M2TW_BRANCH_REPO" worktree remove --force "$MERGE_WORKTREE" >/dev/null 2>&1 || true
@@ -3657,6 +3889,36 @@ merge_cleanup() {
     fi
 }
 
+# branch_git_hints TEXT — fill BRANCH_GIT_HINTS with the first non-empty lines
+# of git output as "git said: ..." hint strings (up to 8), so a push failure
+# shows the git explanation as hints.
+branch_git_hints() { # TEXT
+    local text=$1 line
+    BRANCH_GIT_HINTS=()
+    while IFS= read -r line; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [ -n "$line" ] || continue
+        BRANCH_GIT_HINTS+=("git said: $line")
+        [ "${#BRANCH_GIT_HINTS[@]}" -ge 8 ] && break
+    done <<<"$text"
+}
+
+# push_branch_to_remote LOCAL REMOTE — the ONLY remote write in this tool:
+# git push <M2TW_REPO_URL> refs/heads/LOCAL:refs/heads/REMOTE.  No --force /
+# --force-with-lease, and GIT_TERMINAL_PROMPT=0 so an auth/network failure is
+# reported immediately instead of hanging on a prompt.  Sets PUSH_OUT (combined
+# git output) and returns git's exit code; the caller words its own failure.
+push_branch_to_remote() { # LOCAL REMOTE
+    local local_name=$1 remote_name=$2 out rc=0
+    PUSH_OUT=""
+    out=$(GIT_TERMINAL_PROMPT=0 timeout "$M2TW_GIT_TIMEOUT" \
+        git -C "$M2TW_BRANCH_REPO" push "$M2TW_REPO_URL" \
+        "refs/heads/${local_name}:refs/heads/${remote_name}" 2>&1) || rc=$?
+    PUSH_OUT=$out
+    return "$rc"
+}
+
 # merge_normalize_sources TARGET SOURCE... — validate the --merge source names,
 # refuse a plain self-merge and drop duplicates.  Sets MERGE_NORM_SOURCES.
 # "origin/TARGET" is a different ref (the remote counterpart) and is allowed,
@@ -3675,6 +3937,35 @@ merge_normalize_sources() { # TARGET SOURCE...
         esac
         if [ "$s" = "$target" ]; then
             fatal 2 "cannot merge branch '$target' into itself"
+        fi
+        case "$seen" in
+            *$'\n'"$s"$'\n'*) continue ;;
+        esac
+        seen+=$'\n'"$s"$'\n'
+        unique+=("$s")
+    done
+    MERGE_NORM_SOURCES=("${unique[@]}")
+}
+
+# merge_remote_prepare TARGET_SOURCE... — normalize --merge-remote names.  For
+# a remote→remote merge an optional "origin/" prefix is stripped and a plain
+# name always means the REMOTE branch (even when a local branch of that name
+# exists).  A source equal to the target is refused (exit 2) and duplicate
+# sources are dropped.  Sets MERGE_REMOTE_TARGET and MERGE_NORM_SOURCES (plain
+# remote names).
+merge_remote_prepare() { # TARGET_SOURCE...
+    local target=$1 s seen=""
+    local -a unique=()
+    shift
+    case "$target" in origin/*) target=${target#origin/} ;; esac
+    branch_name_valid "$target" || fatal 2 "invalid target remote branch name: $target"
+    MERGE_REMOTE_TARGET=$target
+    MERGE_NORM_SOURCES=()
+    for s in "$@"; do
+        case "$s" in origin/*) s=${s#origin/} ;; esac
+        branch_name_valid "$s" || fatal 2 "invalid source remote branch name: $s"
+        if [ "$s" = "$target" ]; then
+            fatal 2 "cannot merge remote branch '$target' into itself"
         fi
         case "$seen" in
             *$'\n'"$s"$'\n'*) continue ;;
@@ -3721,34 +4012,78 @@ merge_worktree_guard() { # TARGET
 }
 
 # merge_rollback_note — one hint line describing what merge_cleanup does for a
-# failure that happens before any merge commit is made.
+# failure that happens before any merge commit is made.  The wording follows
+# the command (MERGE_MODE): create+merge, local merge-into or remote merge.
 merge_rollback_note() {
-    if [ "$MERGE_DELETE_ON_FAIL" -eq 1 ]; then
-        printf "New local branch '%s' was removed again; nothing was changed." "$MERGE_TARGET"
-    else
-        printf 'The target branch was not changed.'
-    fi
+    case "$MERGE_MODE" in
+        create)
+            printf "New local branch '%s' was removed again; nothing was changed." "$MERGE_TARGET"
+            ;;
+        remote)
+            if [ "$MERGE_DELETE_ON_FAIL" -eq 1 ]; then
+                printf "Local branch '%s' was removed again; the remote branch was not changed." "$MERGE_TARGET"
+            else
+                printf "Local branch '%s' was restored to %s; the remote branch was not changed." "$MERGE_TARGET" "${MERGE_ORIG_TIP:0:12}"
+            fi
+            ;;
+        *)
+            printf 'The target branch was not changed.'
+            ;;
+    esac
 }
 
-# merge_sources_in_worktree — the shared auto-merge engine for --merge-into and
-# one-step --create-branch --merge.  Checks out MERGE_TARGET in a unique
-# temporary worktree next to the bare branch repository (same filesystem) and
-# merges every already-resolved source (MERGE_SRC_REFS / MERGE_SRC_NAMES) in
-# order: fast-forward merges are allowed, "already up to date" counts as
-# success and merge commits are "Merge branch '<source>' into <target>".
-# Per-source lines are printed as they happen; on success the worktree is
-# removed and MERGE_NEW_TIP holds the merged tip.  On ANY failure the merge is
-# aborted and fatal(4) runs; the EXIT trap (merge_cleanup) removes the
-# worktree and then restores TARGET (MERGE_DELETE_ON_FAIL=0) or deletes the
-# newly created branch (MERGE_DELETE_ON_FAIL=1).  The caller must have set
-# MERGE_TARGET, MERGE_ORIG_TIP, MERGE_DELETE_ON_FAIL, MERGE_ACTIVE=1,
-# MERGE_OK=0 and installed `trap merge_cleanup EXIT` before calling this.
+# merge_conflict_fail SOURCE — fatal(4) for a failed merge (conflict or other
+# merge error) with the wording of the current command (MERGE_MODE).  The EXIT
+# trap merge_cleanup has already rolled back the local target.
+merge_conflict_fail() { # SOURCE
+    local s=$1
+    case "$MERGE_MODE" in
+        create)
+            fatal 4 "auto-merge failed for source '$s' into new branch '$MERGE_TARGET' (conflict or merge error); the new branch was removed and NOTHING was changed" \
+                "New local branch '$MERGE_TARGET' was removed again; nothing was changed." \
+                'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
+                "Inspect the source branch: m2tw-latest-build --branch-list"
+            ;;
+        remote)
+            fatal 4 "auto-merge failed for source '$s' into remote branch '$MERGE_TARGET' (conflict or merge error); NOTHING was pushed" \
+                "$(merge_rollback_note)" \
+                'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
+                "Inspect the source branch: m2tw-latest-build --branch-list"
+            ;;
+        *)
+            fatal 4 "auto-merge failed for source '$s' into '$MERGE_TARGET' (conflict or merge error); NOTHING was changed" \
+                "Target '$MERGE_TARGET' was restored to ${MERGE_ORIG_TIP:0:12}." \
+                'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
+                "Inspect the source branch: m2tw-latest-build --branch-list"
+            ;;
+    esac
+}
+
+# merge_sources_in_worktree — the shared auto-merge engine for --merge-into,
+# one-step --create-branch --merge and --merge-remote.  Checks out MERGE_TARGET
+# in a unique temporary worktree next to the bare branch repository (same
+# filesystem) and merges every already-resolved source (MERGE_SRC_REFS /
+# MERGE_SRC_NAMES) in order: fast-forward merges are allowed, "already up to
+# date" counts as success and merge commits are "Merge branch '<source>' into
+# <target>".  Per-source lines are printed as they happen; on success the
+# worktree is removed and MERGE_NEW_TIP holds the merged tip.  On ANY failure
+# the merge is aborted and fatal(4) runs; the EXIT trap (merge_cleanup) removes
+# the worktree and then restores TARGET (MERGE_DELETE_ON_FAIL=0) or deletes the
+# branch this run created (MERGE_DELETE_ON_FAIL=1).  The caller must have set
+# MERGE_MODE, MERGE_TARGET, MERGE_ORIG_TIP (the pre-operation local tip, when
+# TARGET already existed), MERGE_DELETE_ON_FAIL, MERGE_ACTIVE=1, MERGE_OK=0 and
+# installed `trap merge_cleanup EXIT` before calling this.
 merge_sources_in_worktree() {
     local target=$MERGE_TARGET s out rc i new_tip wt_parent not_clean_msg
-    local -a created_note=()
-    if [ "$MERGE_DELETE_ON_FAIL" -eq 1 ]; then
-        created_note=("New local branch '$target' was removed again; nothing was changed.")
-    fi
+    local -a tip_fail_notes=() not_clean_hints=()
+    case "$MERGE_MODE" in
+        create)
+            tip_fail_notes=("New local branch '$target' was removed again; nothing was changed.")
+            ;;
+        remote)
+            tip_fail_notes=("$(merge_rollback_note)")
+            ;;
+    esac
     MERGE_MERGED_SOURCES=()
     MERGE_UPTODATE_SOURCES=()
     MERGE_NEW_TIP=""
@@ -3775,17 +4110,9 @@ merge_sources_in_worktree() {
         if [ "$rc" -ne 0 ]; then
             printf '%s\n' "$out" | sed -n '1,20p' >&2
             git -C "$MERGE_WORKTREE" merge --abort >/dev/null 2>&1 || true
-            # merge_cleanup (EXIT trap) removes the worktree and rolls back.
-            if [ "$MERGE_DELETE_ON_FAIL" -eq 1 ]; then
-                fatal 4 "auto-merge failed for source '$s' into new branch '$target' (conflict or merge error); the new branch was removed and NOTHING was changed" \
-                    "New local branch '$target' was removed again; nothing was changed." \
-                    'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
-                    "Inspect the source branch: m2tw-latest-build --branch-list"
-            fi
-            fatal 4 "auto-merge failed for source '$s' into '$target' (conflict or merge error); NOTHING was changed" \
-                "Target '$target' was restored to ${MERGE_ORIG_TIP:0:12}." \
-                'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.' \
-                "Inspect the source branch: m2tw-latest-build --branch-list"
+            # merge_cleanup (EXIT trap) removes the worktree and rolls back;
+            # merge_conflict_fail words the error for this command.
+            merge_conflict_fail "$s"
         fi
         case "$out" in
             *"Already up to date"*|*"Already up-to-date"*)
@@ -3800,14 +4127,23 @@ merge_sources_in_worktree() {
     done
 
     new_tip=$(git -C "$MERGE_WORKTREE" rev-parse HEAD 2>/dev/null) \
-        || fatal 4 "cannot read the merged tip of '$target'" "${created_note[@]}"
-    not_clean_msg='the temporary merge worktree is not clean; NOTHING was changed'
-    if [ "$MERGE_DELETE_ON_FAIL" -eq 1 ]; then
-        not_clean_msg='the temporary merge worktree is not clean; the new branch was removed and NOTHING was changed'
-    fi
+        || fatal 4 "cannot read the merged tip of '$target'" "${tip_fail_notes[@]}"
+    case "$MERGE_MODE" in
+        create)
+            not_clean_msg='the temporary merge worktree is not clean; the new branch was removed and NOTHING was changed'
+            not_clean_hints=("Inspect: git -C '$MERGE_WORKTREE' status")
+            ;;
+        remote)
+            not_clean_msg='the temporary merge worktree is not clean; NOTHING was pushed'
+            not_clean_hints=("Inspect: git -C '$MERGE_WORKTREE' status" "$(merge_rollback_note)")
+            ;;
+        *)
+            not_clean_msg='the temporary merge worktree is not clean; NOTHING was changed'
+            not_clean_hints=("Inspect: git -C '$MERGE_WORKTREE' status")
+            ;;
+    esac
     [ -z "$(git -C "$MERGE_WORKTREE" status --porcelain 2>/dev/null || true)" ] \
-        || fatal 4 "$not_clean_msg" \
-            "Inspect: git -C '$MERGE_WORKTREE' status"
+        || fatal 4 "$not_clean_msg" "${not_clean_hints[@]}"
 
     MERGE_OK=1
     MERGE_NEW_TIP=$new_tip
@@ -3930,7 +4266,26 @@ PY
     return 0
 }
 
-run_create_branch_command() { # --create-branch NAME [--from BASE] [--merge SOURCE ...]
+# create_branch_push LOCAL TIP — the --create-branch ... --push upload step:
+# push the new local branch to create the remote branch NAME (same name; the
+# v0.0027 remote-name collision check already refused an existing remote NAME
+# before the local branch was created).  If the push fails the local branch is
+# KEPT and the error says the remote branch was not changed.
+create_branch_push() { # LOCAL TIP
+    local name=$1 tip=$2 rc=0
+    local -a hints=()
+    push_branch_to_remote "$name" "$name" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        branch_git_hints "$PUSH_OUT"
+        hints=("${BRANCH_GIT_HINTS[@]}")
+        hints+=("The local branch '$name' was kept; upload it with: m2tw-latest-build --push-branch '$name'")
+        hints+=('Check write access/credentials (Git Credential Manager or gh auth login) and the network connection.')
+        fatal 4 "local branch '$name' was created locally, but the push failed; the remote branch was not changed" "${hints[@]}"
+    fi
+    say "created remote branch '$name' at ${tip:0:12} (pushed local branch '$name')"
+}
+
+run_create_branch_command() { # --create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]
     local name=$CREATE_BRANCH base_spec=${CREATE_FROM:-$M2TW_BRANCH}
     local probe=0 base_kind base_name base_sha base_ref tip s
     local -a src_refs=() src_names=()
@@ -4024,8 +4379,15 @@ run_create_branch_command() { # --create-branch NAME [--from BASE] [--merge SOUR
         || fatal 4 "local branch '$name' was created but cannot be read back from $M2TW_BRANCH_REPO"
     say "created local branch '$name' at ${tip:0:12} (base: $base_kind $base_name @ ${base_sha:0:8})"
     if [ "${#MERGE_NORM_SOURCES[@]}" -eq 0 ]; then
-        # Create only: the exact v0.0027 output.
-        say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$name'"
+        # Create only: the exact v0.0027 output without --push.
+        # v0.0029: --push also creates the remote branch NAME (the local branch
+        # is kept if the push fails); the local-only line is omitted then
+        # because the branch is about to be pushed.
+        if [ "$PUSH_NEW_BRANCH" -eq 1 ]; then
+            create_branch_push "$name" "$tip"
+        else
+            say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$name'"
+        fi
         return 0
     fi
 
@@ -4035,6 +4397,7 @@ run_create_branch_command() { # --create-branch NAME [--from BASE] [--merge SOUR
     # so a failed create+merge leaves no branch behind.
     MERGE_TARGET=$name
     MERGE_ORIG_TIP=$tip
+    MERGE_MODE=create
     MERGE_DELETE_ON_FAIL=1
     MERGE_SRC_REFS=("${src_refs[@]}")
     MERGE_SRC_NAMES=("${src_names[@]}")
@@ -4064,7 +4427,11 @@ run_create_branch_command() { # --create-branch NAME [--from BASE] [--merge SOUR
         say "  already up to date: $(printf '%s ' "${MERGE_UPTODATE_SOURCES[@]}" | sed 's/ $//')"
     fi
     say "new tip: ${MERGE_NEW_TIP:0:12}"
-    say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$name'"
+    if [ "$PUSH_NEW_BRANCH" -eq 1 ]; then
+        create_branch_push "$name" "$MERGE_NEW_TIP"
+    else
+        say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$name'"
+    fi
     return 0
 }
 
@@ -4104,6 +4471,7 @@ run_merge_command() { # --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
     MERGE_TARGET=$target
     MERGE_ORIG_TIP=$(local_branch_commit "$target") \
         || fatal 4 "cannot read the current tip of local branch '$target'"
+    MERGE_MODE=into
     MERGE_DELETE_ON_FAIL=0
     MERGE_SRC_REFS=("${src_refs[@]}")
     MERGE_SRC_NAMES=("${src_names[@]}")
@@ -4127,6 +4495,211 @@ run_merge_command() { # --merge-into TARGET --merge SOURCE [--merge SOURCE ...]
     fi
     say "new tip: ${MERGE_NEW_TIP:0:12} (was ${MERGE_ORIG_TIP:0:12})"
     say "local only: nothing was pushed. Build it with: m2tw-latest-build --branch '$target'"
+    return 0
+}
+
+# --- remote writes (v0.0029) -------------------------------------------------
+# All remote writes go to the one configured remote M2TW_REPO_URL through
+# push_branch_to_remote() above: fast-forward only, never force, and
+# GIT_TERMINAL_PROMPT=0.  They run under the branch-repository lock and only
+# ever push the branch(es) named on the command line.
+
+# run_push_branch_command — --push-branch NAME: upload local branch NAME to the
+# remote branch of the same name on M2TW_REPO_URL.  Fast-forward only, never
+# force: a missing remote branch is created; an equal tip is up to date; a
+# remote tip that is an ancestor of the local tip is fast-forwarded; a remote
+# branch with commits not in the local branch (local behind or diverged) is
+# refused (exit 4) and nothing is pushed.  Any push failure leaves the remote
+# unchanged (exit 4 with the git output as hints).
+run_push_branch_command() { # --push-branch NAME
+    local name=$PUSH_BRANCH local_tip old_tip rc=0 probe=0
+    local -a hints=()
+    branch_name_valid "$name" || fatal 2 "invalid branch name: $name"
+    require_cmd git
+    require_cmd flock
+    branch_repo_lock
+    branch_repo_ensure
+
+    local_tip=$(local_branch_commit "$name" 2>/dev/null || true)
+    if [ -z "$local_tip" ]; then
+        fatal 2 "local branch '$name' does not exist in $M2TW_BRANCH_REPO" \
+            "Create it first: m2tw-latest-build --create-branch '$name' --from BASE" \
+            'List local branches with: m2tw-latest-build --branch-list'
+    fi
+    # Look at the remote first: only a fast-forward update is allowed.
+    branch_remote_probe "$name" || probe=$?
+    if [ "$probe" -eq 1 ]; then
+        fatal 4 "cannot query the remote repository for branch '$name': ${BRANCH_REMOTE_ERR:-unknown error}" \
+            'Nothing was pushed; the remote branch was not changed.' \
+            'Check the network connection and the GitHub login (gh auth status).'
+    fi
+    old_tip=""
+    if [ "$probe" -eq 0 ]; then
+        old_tip=$BRANCH_REMOTE_SHA
+        if [ "$old_tip" = "$local_tip" ]; then
+            say "remote branch '$name' is already up to date at ${local_tip:0:12}"
+            return 0
+        fi
+        # The remote tip must be an ancestor of the local tip (fast-forward).
+        if ! git -C "$M2TW_BRANCH_REPO" merge-base --is-ancestor "$old_tip" "$local_tip" 2>/dev/null; then
+            fatal 4 "cannot push local branch '$name': remote branch '$name' has commits that are not in the local branch (or has diverged); nothing was pushed" \
+                "Merge the remote branch into the local branch first (for example merge origin/$name into $name and upload again)." \
+                'No force-push is ever performed.'
+        fi
+    fi
+    push_branch_to_remote "$name" "$name" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        branch_git_hints "$PUSH_OUT"
+        hints=("${BRANCH_GIT_HINTS[@]}")
+        hints+=('Check write access/credentials (Git Credential Manager or gh auth login) and the network connection.')
+        fatal 4 "pushing local branch '$name' failed; the remote branch was not changed" "${hints[@]}"
+    fi
+    if [ "$probe" -eq 2 ]; then
+        say "created remote branch '$name' at ${local_tip:0:12} (pushed local branch '$name')"
+    else
+        say "pushed local branch '$name' to remote: ${old_tip:0:12} -> ${local_tip:0:12}"
+    fi
+    return 0
+}
+
+# run_merge_remote_command — --merge-remote TARGET --merge SOURCE ...: merge
+# REMOTE source branches into the REMOTE target branch on M2TW_REPO_URL in the
+# shared unique temporary worktree (auto-merge only, fast-forward allowed),
+# then push ONLY that target branch (no force).  The target and every source
+# are fetched before any local change.  A local branch named TARGET is kept
+# consistent: absent -> created at the remote tip (kept on success), behind the
+# remote -> fast-forwarded to the remote tip first, ahead/diverged -> refused
+# (exit 2), checked out in a worktree -> refused (exit 2).  On a merge conflict
+# the local target is deleted again or restored to its pre-operation tip (exit
+# 4, nothing pushed); on a push failure the local target is restored the same
+# way and the remote branch is unchanged.  MERGE_MODE=remote selects the
+# remote wording of the shared engine.
+run_merge_remote_command() { # --merge-remote TARGET --merge SOURCE [--merge SOURCE ...]
+    local target s rc=0 remote_tip local_tip old_local_tip="" created=0 ffed=0
+    local new_tip final_tip
+    local -a src_refs=() src_names=() hints=()
+    merge_remote_prepare "$MERGE_REMOTE" "${MERGE_SOURCES[@]}"
+    target=$MERGE_REMOTE_TARGET
+
+    require_cmd git
+    require_cmd flock
+    branch_repo_lock
+    branch_repo_ensure
+
+    # 1. Fetch the remote target and ALL sources first: only remote-tracking
+    #    refs change here, so a missing branch or network error touches nothing
+    #    local and pushes nothing.
+    BRANCH_RESOLVE_CONTEXT=merge-remote-target
+    branch_resolve_remote_name "$target"
+    BRANCH_RESOLVE_CONTEXT=""
+    remote_tip=$BRANCH_RESOLVED_SHA
+    for s in "${MERGE_NORM_SOURCES[@]}"; do
+        BRANCH_RESOLVE_CONTEXT=merge-remote-source
+        branch_resolve_remote_name "$s"
+        BRANCH_RESOLVE_CONTEXT=""
+        src_refs+=("$BRANCH_RESOLVED_REF")
+        src_names+=("$BRANCH_RESOLVED_NAME")
+    done
+
+    # 2. Inspect the local branch with the target name (no mutation yet): it
+    #    may be absent, behind the remote (fast-forward it first), equal to the
+    #    remote, or ahead/diverged (refused).  A checked-out target is refused
+    #    like the local merge commands.
+    local_tip=$(local_branch_commit "$target" 2>/dev/null || true)
+    if [ -n "$local_tip" ]; then
+        old_local_tip=$local_tip
+        merge_worktree_guard "$target"
+        if [ "$local_tip" != "$remote_tip" ]; then
+            if ! git -C "$M2TW_BRANCH_REPO" merge-base --is-ancestor "$local_tip" "$remote_tip" 2>/dev/null; then
+                fatal 2 "local branch '$target' has commits that are not on the remote branch '$target' (or has diverged); nothing was changed" \
+                    "Upload it first: m2tw-latest-build --push-branch '$target'" \
+                    'Or move/delete the local branch, then merge the remote branches again.' \
+                    'The remote merge uses the remote branch as its base; it never force-pushes.'
+            fi
+            ffed=1
+        fi
+    fi
+
+    # 3. A merge that creates a commit needs a git identity: check it before
+    #    the local branch is created or moved, so nothing local changes when
+    #    the identity is missing.
+    merge_require_identity
+
+    # 4. Make the local target match the remote tip, then merge the resolved
+    #    sources in the shared temporary-worktree engine.  MERGE_DELETE_ON_FAIL
+    #    is 1 for a local branch created here; otherwise ORIG_TIP is the
+    #    pre-operation local tip, so a failure restores it (a target that
+    #    already matched the remote is simply kept at that tip).
+    if [ -n "$local_tip" ]; then
+        if [ "$ffed" -eq 1 ]; then
+            if ! git -C "$M2TW_BRANCH_REPO" branch -f "$target" "$remote_tip" >/dev/null 2>&1; then
+                fatal 4 "cannot fast-forward local branch '$target' to the remote tip" \
+                    'Nothing was changed; nothing was pushed.'
+            fi
+        fi
+    else
+        if ! git -C "$M2TW_BRANCH_REPO" branch --no-track "$target" "$remote_tip" >/dev/null 2>&1; then
+            fatal 4 "cannot create local branch '$target' for the remote merge" \
+                'Nothing was changed; nothing was pushed.'
+        fi
+        created=1
+    fi
+    MERGE_TARGET=$target
+    MERGE_ORIG_TIP=$old_local_tip
+    MERGE_MODE=remote
+    MERGE_DELETE_ON_FAIL=$created
+    MERGE_SRC_REFS=("${src_refs[@]}")
+    MERGE_SRC_NAMES=("${src_names[@]}")
+    MERGE_WORKTREE=""
+    MERGE_ACTIVE=1
+    MERGE_OK=0
+    trap merge_cleanup EXIT
+    merge_sources_in_worktree
+
+    # The local branch must point at the merged tip before anything is pushed.
+    final_tip=$(local_branch_commit "$target" 2>/dev/null || true)
+    if [ "$final_tip" != "$MERGE_NEW_TIP" ]; then
+        MERGE_OK=0
+        MERGE_ACTIVE=1
+        merge_cleanup
+        fatal 4 "local branch '$target' does not point at the merged commit after cleanup" \
+            "expected ${MERGE_NEW_TIP:0:12}, found ${final_tip:0:12}" \
+            'Nothing was pushed; the remote branch was not changed.'
+    fi
+
+    # 5. Push ONLY the target remote branch, fast-forward only, no force.
+    push_branch_to_remote "$target" "$target" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        branch_git_hints "$PUSH_OUT"
+        hints=("${BRANCH_GIT_HINTS[@]}")
+        hints+=("$(merge_rollback_note)")
+        hints+=('Run the merge again after checking the remote branch (another commit may have landed, or the login/network failed).')
+        # The remote was not changed; undo the local merge (delete a local
+        # branch created here, otherwise restore its pre-operation tip).
+        MERGE_OK=0
+        MERGE_ACTIVE=1
+        merge_cleanup
+        fatal 4 "pushing remote branch '$target' failed; the remote branch was not changed" "${hints[@]}"
+    fi
+    new_tip=$MERGE_NEW_TIP
+
+    # 6. Success: the engine already printed the per-source lines; report the
+    #    merged summary, the new remote tip, the local target and that only
+    #    this remote branch was pushed.
+    say "merged ${#MERGE_MERGED_SOURCES[@]} source(s) into remote branch '$target' (${#MERGE_UPTODATE_SOURCES[@]} already up to date)"
+    if [ "${#MERGE_MERGED_SOURCES[@]}" -gt 0 ]; then
+        say "  merged: $(printf '%s ' "${MERGE_MERGED_SOURCES[@]}" | sed 's/ $//')"
+    fi
+    if [ "${#MERGE_UPTODATE_SOURCES[@]}" -gt 0 ]; then
+        say "  already up to date: $(printf '%s ' "${MERGE_UPTODATE_SOURCES[@]}" | sed 's/ $//')"
+    fi
+    if [ "$remote_tip" != "$new_tip" ]; then
+        say "remote branch '$target' updated: ${remote_tip:0:12} -> ${new_tip:0:12}"
+    else
+        say "remote branch '$target' is already up to date at ${new_tip:0:12}"
+    fi
+    say "local branch '$target' now at ${new_tip:0:12}"
+    say "only remote branch '$target' was pushed (nothing else was changed)."
     return 0
 }
 
@@ -4318,8 +4891,10 @@ forward_game_load_tests() {
 main() {
     forward_game_load_tests "$@"
     parse_args "$@"
-    # v0.0027 local branch commands: lightweight, no build preflight, no VM,
-    # no state directory, no lock file other than the branch-repository lock.
+    # v0.0027 local branch commands + v0.0029 remote writes: lightweight, no
+    # build preflight, no VM, no state directory, no lock file other than the
+    # branch-repository lock.  Remote writes happen only in push-branch,
+    # merge-remote and create-branch --push.
     case "$MODE" in
         branch-list)
             run_branch_list_command
@@ -4331,6 +4906,14 @@ main() {
             ;;
         merge-into)
             run_merge_command
+            exit 0
+            ;;
+        push-branch)
+            run_push_branch_command
+            exit 0
+            ;;
+        merge-remote)
+            run_merge_remote_command
             exit 0
             ;;
     esac

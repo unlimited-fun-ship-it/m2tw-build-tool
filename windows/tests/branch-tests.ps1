@@ -1,15 +1,19 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Offline tests for the Windows build manager's local-branch feature (v0.0028):
-  windows/lib/Branches.ps1 and windows/lib/BranchOps.ps1.
+  Offline tests for the Windows build manager's branch features: local branch
+  create/merge (v0.0028) and remote writes - push/upload, merge remote into
+  remote, create+push (v0.0029).  Covers windows/lib/Branches.ps1 and
+  windows/lib/BranchOps.ps1.
 
 .DESCRIPTION
   Self-contained, temporary-directory tests for the tool-managed bare branch
   repository, local branch creation with optional auto-merge, merging into an
-  existing local branch, and the BranchOps.ps1 command-line wrapper.
+  existing local branch, the BranchOps.ps1 command-line wrapper, and the
+  v0.0029 remote writes (Push-LocalBranch, Merge-RemoteBranches, BranchOps
+  push / merge-remote / create -Push).
 
-  Coverage (SPEC.md section D):
+  Coverage (SPEC.md sections D and E):
     * pure helpers: branch-name validity (valid slash/dotted names, invalid
       -bad/.bad/bad//bad.lock/bad..x/HEAD/a b/empty/>100/non-charset, case),
       hierarchy conflicts (case-insensitive, exact-name is not a hierarchy
@@ -60,6 +64,80 @@
       ERROR + hint lines;
     * identity is tests@example.invalid (env GIT_AUTHOR_*/GIT_COMMITTER_*,
       empty global/system git config); no host paths or personal data.
+
+  v0.0029 remote-write coverage (SPEC.md sections B/E; every remote-write
+  case gets its OWN local bare remote, so the shared read-only fixture remote
+  and the 736 v0.0028 checks above are untouched):
+    * Push-LocalBranch: missing remote branch -> created (fast-forward, no
+      force), fast-forward update (old remote tip is an ancestor), already
+      up-to-date, local behind / diverged -> ExitCode 4 with the
+      "remote branch has commits that are not in the local branch" message,
+      "nothing was pushed" and merge-first/no-force hints (remote refs
+      unchanged), missing local -> 2, invalid name -> 2, empty RepoUrl -> 4,
+      case-insensitive local/remote names (local SIMPLE -> remote simple, ff
+      then up-to-date, no extra ref), push rejected by the remote
+      (receive.maxInputSize=1) -> 4 with git-said hints, remote unchanged,
+      local kept, then succeeds once accepted, no remote-tracking refs
+      created, no upstream tracking, only the target remote ref changes;
+    * Merge-RemoteBranches: clean multi-source (merge commits, content from
+      target/base/sources, remote target moved, local target created, only
+      that remote ref changed, sources fetched, no leftovers), up-to-date,
+      fast-forward (no merge commit), origin/ prefixes stripped on target and
+      sources, case-insensitive remote target/source names resolved to
+      canonical names (result/messages/refspec), duplicate/case-variant
+      sources deduped, local target absent -> created / behind -> ff first /
+      ahead and diverged -> ExitCode 2 "nothing was changed" with upload-first
+      + never-force-push hints, local target with different case kept,
+      worktree guard -> ExitCode 2 with user worktree/remote unchanged and
+      merge after removal, missing target (incl. target only local) / missing
+      source / wrong-case no-match -> ExitCode 4 not-found, unreachable remote
+      -> cannot-list, empty RepoUrl -> 4, invalid target/source -> 2, self
+      source (plain, origin/, case) -> ExitCode 2, no sources -> 2, missing
+      git identity -> 4 with local target removed again and remote unchanged;
+      conflict (local created / existing / behind) -> ExitCode 4
+      "auto-merge failed for source '<s>' into remote branch '<T> ...;
+      NOTHING was pushed", hints say the remote was NOT changed and the local
+      branch was removed again / restored to the old tip, remote refs
+      unchanged, target usable after; push rejection
+      (receive.maxInputSize=1) with local created / behind / equal ->
+      ExitCode 4 "pushing remote branch '<T>' failed; the remote branch was
+      not changed", local removed/restored, remote unchanged, then works
+      again; no .m2tw-merge-* leftovers, worktree list only bare, no conflict
+      markers, non-target remote refs checked after every case;
+    * BranchOps.ps1 push: single-line human output for created / updated
+      (old12 -> new12) / already up to date, -Json (operation 'push', name,
+      remote_name, remote_url, created, up_to_date, old_remote_tip, new_tip),
+      exit codes 0/2/4 (missing local, missing -Name, divergent, rejected),
+      unknown and missing -Operation -> exit 2 with ERROR + hint;
+    * BranchOps.ps1 merge-remote: per-source lines, summary, merged /
+      already-up-to-date lists, "remote branch '<T>' updated: old -> new" or
+      already-up-to-date line, "local branch '<L>' now at <12>", only-pushed
+      line; -Json (operation 'merge_remote', target, remote_url,
+      old_remote_tip, new_remote_tip, old_local_tip, local_tip, local_name,
+      created_local, merged, up_to_date); origin/ prefixes; self / missing
+      target / missing source / no sources / missing -Target / local ahead /
+      conflict / missing identity / worktree guard / push rejection with exit
+      codes 0/2/4 and ERROR + hint lines;
+    * BranchOps.ps1 create -Push: create output then push output (the
+      v0.0028 "local only: nothing was pushed." line is SUPPRESSED for -Push,
+      and still printed by create without -Push); remote
+      branch created at the local tip with merged content; -Push without
+      merges; -Json create payload + combined push object; remote-name
+      collision still ExitCode 2 before any local/remote change; push failure
+      -> create output printed, then
+      "ERROR: local branch '<n>' was created locally, but the push failed;
+      the remote branch was not created/changed" + push-failed hint + git
+      hints, ExitCode 4, local branch KEPT with its merges, remote refs
+      unchanged (also with -Json: ERROR, no JSON); create without -Push stays
+      local-only and writes nothing to the remote;
+    * lock busy: Push-LocalBranch, Merge-RemoteBranches, BranchOps push,
+      merge-remote and create -Push all throw/exit 75 with the lock message +
+      wait hint and change nothing; after release the operations succeed;
+    * remote-write fixtures: each write case builds its own local bare remote
+      (2022 + beta/gamma/delta/feature/x/simple/ctarget/mtarget/jtarget/
+      itarget/atarget/dtarget/wt-rm-target/rc_a/rc_b/ffs/fft) and never writes
+      to the shared fixture remote; push rejection is simulated portably with
+      the remote's `receive.maxInputSize=1` config (no hooks, no network).
 
   No network, no VM, no WinForms and no real build: every "remote" is a local
   bare git repository created under one temporary directory, which is deleted
@@ -617,6 +695,14 @@ function Add-LocalBranchAt {
     }
 }
 
+function Add-LocalBranchFromRemote {
+    param([string]$BranchRepo, [string]$Branch, [string]$RemoteBranch = '')
+    if (-not $RemoteBranch) { $RemoteBranch = $Branch }
+    $fetch = Invoke-Git -RepoPath $BranchRepo -GitArgs @('fetch', '-q', 'origin', ('refs/heads/' + $RemoteBranch))
+    if ($fetch.ExitCode -ne 0) { throw ('fixture: cannot fetch remote branch ' + $RemoteBranch + ': ' + (Get-ShortText $fetch.Output)) }
+    Add-LocalBranchAt -BranchRepo $BranchRepo -Branch $Branch -Ref 'FETCH_HEAD'
+}
+
 function Add-LocalCommit {
     param([string]$BranchRepo, [string]$Branch, [string]$FilePath, [string]$Content, [string]$Message = '')
     if (-not $Message) { $Message = 'work on ' + $Branch }
@@ -653,6 +739,109 @@ function New-RemoteBranch {
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# --- v0.0029 remote-write fixtures -----------------------------------------
+# Every remote-write case gets its OWN local bare remote so pushes never touch
+# the shared read-only fixture remote used by the local-only checks above.
+function Add-RemoteCommit {
+    param([string]$RemotePath, [string]$Branch, [string]$Base = '', [string]$FilePath = '', [string]$Content = '', [string]$Message = '')
+    $work = Join-Path $script:FixtureRoot ('rwork-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $clone = Invoke-Git -GitArgs @('clone', '-q', $RemotePath, $work)
+        if ($clone.ExitCode -ne 0) { throw ('fixture: cannot clone the remote: ' + (Get-ShortText $clone.Output)) }
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('config', 'user.name', 'tests'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('config', 'user.email', 'tests@example.invalid'))
+        if ($Base) { [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('checkout', '-q', '-b', $Branch, ('origin/' + $Base))) }
+        else { [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('checkout', '-q', '-b', $Branch, ('origin/' + $Branch))) }
+        if ($FilePath) {
+            Set-FixtureFile -Directory $work -RelativePath $FilePath -Content $Content
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('add', '-A'))
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('commit', '-q', '-m', $Message))
+        }
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('push', '-q', 'origin', $Branch))
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Initialize-WriteRemote {
+    param([string]$RemotePath)
+    $root = $script:FixtureRoot
+    [void](Invoke-FixtureGit -GitArgs @('init', '--bare', '--quiet', $RemotePath))
+    $work = Join-Path $root ('wremote-work-' + [guid]::NewGuid().ToString('N'))
+    try {
+        [void](Invoke-FixtureGit -GitArgs @('init', '--quiet', $work))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('config', 'user.name', 'tests'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('config', 'user.email', 'tests@example.invalid'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('remote', 'add', 'origin', $RemotePath))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('checkout', '-q', '-b', '2022'))
+        Set-FixtureFile -Directory $work -RelativePath 'base.txt' -Content 'base content'
+        Set-FixtureFile -Directory $work -RelativePath 'shared.txt' -Content 'base'
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('add', '-A'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('commit', '-q', '-m', 'base commit'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('push', '-q', 'origin', '2022'))
+        $branches = @(
+            @{ Name = 'beta'; File = 'beta.txt'; Content = 'beta content'; Message = 'beta commit' },
+            @{ Name = 'gamma'; File = 'gamma.txt'; Content = 'gamma content'; Message = 'gamma commit' },
+            @{ Name = 'delta'; File = 'delta.txt'; Content = 'delta content'; Message = 'delta commit' },
+            @{ Name = 'feature/x'; File = 'feature-x.txt'; Content = 'feature x content'; Message = 'feature x commit' },
+            @{ Name = 'simple'; File = 'simple.txt'; Content = 'simple content'; Message = 'simple commit' },
+            @{ Name = 'ctarget'; File = 'ctarget.txt'; Content = 'ctarget content'; Message = 'ctarget commit' },
+            @{ Name = 'mtarget'; File = 'mtarget.txt'; Content = 'mtarget content'; Message = 'mtarget commit' },
+            @{ Name = 'jtarget'; File = 'jtarget.txt'; Content = 'jtarget content'; Message = 'jtarget commit' },
+            @{ Name = 'itarget'; File = 'itarget.txt'; Content = 'itarget content'; Message = 'itarget commit' },
+            @{ Name = 'atarget'; File = 'atarget-remote.txt'; Content = 'atarget remote content'; Message = 'atarget remote commit' },
+            @{ Name = 'dtarget'; File = 'dtarget-remote.txt'; Content = 'dtarget remote content'; Message = 'dtarget remote commit' },
+            @{ Name = 'wt-rm-target'; File = 'wt-rm-target.txt'; Content = 'wt remote target content'; Message = 'wt remote target commit' },
+            @{ Name = 'rc_a'; File = 'shared.txt'; Content = 'A'; Message = 'remote A commit' },
+            @{ Name = 'rc_b'; File = 'shared.txt'; Content = 'B'; Message = 'remote B commit' },
+            @{ Name = 'ffs'; File = 'ffs.txt'; Content = 'ffs content'; Message = 'ffs commit' }
+        )
+        foreach ($branch in $branches) {
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('checkout', '-q', '-b', $branch.Name, '2022'))
+            Set-FixtureFile -Directory $work -RelativePath $branch.File -Content $branch.Content
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('add', '-A'))
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('commit', '-q', '-m', $branch.Message))
+            [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('push', '-q', 'origin', $branch.Name))
+        }
+        # 'fft' is a remote target with no commit of its own (fast-forward test).
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('branch', 'fft', '2022'))
+        [void](Invoke-FixtureGit -RepoPath $work -GitArgs @('push', '-q', 'origin', 'fft'))
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    [void](Invoke-FixtureGit -RepoPath $RemotePath -GitArgs @('symbolic-ref', 'HEAD', 'refs/heads/2022'))
+}
+
+function New-WriteCase {
+    param([string]$Name)
+    $script:CaseCounter++
+    $safe = [regex]::Replace($Name, '[^A-Za-z0-9._-]', '-')
+    $dir = Join-Path $script:FixtureRoot ('write{0:d2}-{1}' -f $script:CaseCounter, $safe)
+    [void](New-Item -ItemType Directory -Path $dir -Force)
+    $remote = Join-Path $dir 'remote.git'
+    Initialize-WriteRemote -RemotePath $remote
+    $branchRepo = Join-Path $dir 'branches'
+    return [pscustomobject]@{
+        Dir        = $dir
+        Remote     = $remote
+        RemoteUrl  = $remote
+        BranchRepo = $branchRepo
+        OfflineUrl = (Join-Path $dir 'no-such-remote')
+    }
+}
+
+function Get-RefsTextExcept {
+    param([string]$RepoPath, [string]$Pattern = 'refs/heads', [string[]]$Exclude = @())
+    $kept = @()
+    foreach ($line in @(Get-Refs -RepoPath $RepoPath -Pattern $Pattern)) {
+        $refName = (($line -split ' ')[0]) -replace '^refs/heads/', ''
+        $skip = $false
+        foreach ($excluded in @($Exclude)) { if ($refName -ieq $excluded) { $skip = $true } }
+        if (-not $skip) { $kept += $line }
+    }
+    return ($kept -join "`n")
 }
 
 function Assert-MergeCleanup {
@@ -2019,6 +2208,721 @@ try {
         Test-Check 'unreadable repo: readable again, the empty directory is still empty (no init happened)' ((Get-BranchRepositoryState -GitExe $script:GitExe -BranchRepoPath $unreadableEmptyRepo) -eq 'empty' -and @(Get-ChildItem -LiteralPath $unreadableEmptyRepo -Force).Count -eq 0)
         Test-OriginUnchanged -Label 'unreadable repo'
     }
+
+    # =======================================================================
+    Test-Section 'v0.0029 Push-LocalBranch: create remote branch, fast-forward, up-to-date'
+    # =======================================================================
+    $pushCase = New-WriteCase 'push'
+    $pushBaseTip = Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/2022'
+    [void](Invoke-LibCreate -Case $pushCase -Name 'seed' -From '2022')
+    Add-LocalBranchAt -BranchRepo $pushCase.BranchRepo -Branch 'push-me' -Ref $pushBaseTip
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'push-me' -FilePath 'push-me.txt' -Content 'push me content' -Message 'push me commit'
+    $pushMeTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'push-me'
+    $pushRefsBefore = Get-RefsText -RepoPath $pushCase.Remote
+    $pushRefCountBefore = @(Get-Refs -RepoPath $pushCase.Remote).Count
+
+    $pushCreate = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'push-me'
+    Test-Check 'push create: result fields (name/remote-name/url/created/up-to-date/old/new tip)' ([string]$pushCreate.Name -eq 'push-me' -and [string]$pushCreate.RemoteName -eq 'push-me' -and [string]$pushCreate.RemoteUrl -eq $pushCase.RemoteUrl -and [bool]$pushCreate.Created -eq $true -and [bool]$pushCreate.UpToDate -eq $false -and [string]$pushCreate.OldRemoteTip -eq '' -and [string]$pushCreate.NewTip -eq $pushMeTip) ('created=' + [string]$pushCreate.Created + ' uptodate=' + [string]$pushCreate.UpToDate + ' old=' + [string]$pushCreate.OldRemoteTip + ' new=' + [string]$pushCreate.NewTip + ' local=' + $pushMeTip)
+    Test-Check 'push create: the remote branch now points at the local tip' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/push-me') -eq $pushMeTip)
+    Test-Check 'push create: remote content matches the local branch' ((Get-RefFile -RepoPath $pushCase.Remote -Ref 'refs/heads/push-me' -FilePath 'push-me.txt') -eq 'push me content' -and (Get-RefFile -RepoPath $pushCase.Remote -Ref 'refs/heads/push-me' -FilePath 'base.txt') -eq 'base content')
+    Test-Check 'push create: only the target remote ref was added' ((Get-RefsTextExcept -RepoPath $pushCase.Remote -Exclude @('push-me')) -eq $pushRefsBefore -and @(Get-Refs -RepoPath $pushCase.Remote).Count -eq ($pushRefCountBefore + 1))
+    $pushRefsAfterCreate = Get-RefsText -RepoPath $pushCase.Remote
+    $expectedPushRefs = @((@($pushRefsBefore -split "`n")) + @("refs/heads/push-me $pushMeTip") | Sort-Object) -join "`n"
+    Test-Check 'push create: all other remote refs are unchanged (before + one new ref)' ($pushRefsAfterCreate -eq $expectedPushRefs) (Get-ShortText $pushRefsAfterCreate)
+    Test-Check 'push create: local branch tip unchanged' ((Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'push-me') -eq $pushMeTip)
+    Test-NoUpstream -Label 'push create push-me' -RepoPath $pushCase.BranchRepo -Branch 'push-me'
+    Test-Check 'push create: no remote-tracking ref or fetch is created locally' ((Get-RefCommit -RepoPath $pushCase.BranchRepo -Ref 'refs/remotes/origin/push-me') -eq '')
+    Assert-MergeCleanup -Label 'push create' -Case $pushCase
+
+    $pushUpToDate = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'push-me'
+    Test-Check 'push up-to-date: Created false, UpToDate true, old == new == local tip' ([bool]$pushUpToDate.Created -eq $false -and [bool]$pushUpToDate.UpToDate -eq $true -and [string]$pushUpToDate.OldRemoteTip -eq $pushMeTip -and [string]$pushUpToDate.NewTip -eq $pushMeTip -and [string]$pushUpToDate.RemoteName -eq 'push-me') ('created=' + [string]$pushUpToDate.Created + ' uptodate=' + [string]$pushUpToDate.UpToDate + ' old=' + [string]$pushUpToDate.OldRemoteTip + ' new=' + [string]$pushUpToDate.NewTip)
+    Test-Check 'push up-to-date: remote and local refs are unchanged' ((Get-RefsText -RepoPath $pushCase.Remote) -eq $pushRefsAfterCreate -and (Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'push-me') -eq $pushMeTip)
+    Assert-MergeCleanup -Label 'push up-to-date' -Case $pushCase
+
+    # fast-forward: remote exists at an ancestor of the local tip -> no force, plain ff push
+    Add-LocalBranchAt -BranchRepo $pushCase.BranchRepo -Branch 'ff-branch' -Ref $pushBaseTip
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'ff-branch' -FilePath 'ff-one.txt' -Content 'ff one content' -Message 'ff one commit'
+    $ffFirstTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'ff-branch'
+    $ffOtherBefore = Get-RefsTextExcept -RepoPath $pushCase.Remote -Exclude @('ff-branch')
+    $ffCreate = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'ff-branch'
+    Test-Check 'push ff setup: first upload creates ff-branch on the remote' ([bool]$ffCreate.Created -eq $true -and [string]$ffCreate.OldRemoteTip -eq '' -and [string]$ffCreate.NewTip -eq $ffFirstTip -and (Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/ff-branch') -eq $ffFirstTip) ('created=' + [string]$ffCreate.Created + ' tip=' + [string]$ffCreate.NewTip)
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'ff-branch' -FilePath 'ff-two.txt' -Content 'ff two content' -Message 'ff two commit'
+    $ffSecondTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'ff-branch'
+    $ffRemoteBefore = Get-RefsText -RepoPath $pushCase.Remote
+    $ffPush = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'ff-branch'
+    Test-Check 'push fast-forward: Created false, UpToDate false, old tip = previous remote tip, new tip = local tip' ([bool]$ffPush.Created -eq $false -and [bool]$ffPush.UpToDate -eq $false -and [string]$ffPush.OldRemoteTip -eq $ffFirstTip -and [string]$ffPush.NewTip -eq $ffSecondTip) ('created=' + [string]$ffPush.Created + ' old=' + [string]$ffPush.OldRemoteTip + ' new=' + [string]$ffPush.NewTip + ' first=' + $ffFirstTip + ' second=' + $ffSecondTip)
+    Test-Check 'push fast-forward: remote branch moved to the local tip' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/ff-branch') -eq $ffSecondTip)
+    Test-Check 'push fast-forward: both old and new remote content is present' ((Get-RefFile -RepoPath $pushCase.Remote -Ref 'refs/heads/ff-branch' -FilePath 'ff-one.txt') -eq 'ff one content' -and (Get-RefFile -RepoPath $pushCase.Remote -Ref 'refs/heads/ff-branch' -FilePath 'ff-two.txt') -eq 'ff two content')
+    Test-Check 'push fast-forward: other remote refs are unchanged' ((Get-RefsTextExcept -RepoPath $pushCase.Remote -Exclude @('ff-branch')) -eq $ffOtherBefore)
+    Test-Check 'push fast-forward: local branch tip and tracking config unchanged' ((Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'ff-branch') -eq $ffSecondTip -and (Get-GitText -RepoPath $pushCase.BranchRepo -GitArgs @('config', '--get', 'branch.ff-branch.remote')) -eq '')
+    Assert-MergeCleanup -Label 'push fast-forward' -Case $pushCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 Push-LocalBranch: non-ff refusals, missing local, case-insensitive, push failure'
+    # =======================================================================
+    # Local behind the remote: remote has commits the local branch does not.
+    Add-LocalBranchAt -BranchRepo $pushCase.BranchRepo -Branch 'beta' -Ref $pushBaseTip
+    $betaRemoteTip = Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/beta'
+    $pushRefsBeforeRefusal = Get-RefsText -RepoPath $pushCase.Remote
+    $betaLocalTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'beta'
+    $pushBehind = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'beta' }
+    Test-Check 'push behind: refused with ExitCode 4' ($pushBehind.Threw -and $pushBehind.ExitCode -eq 4) (Get-ThrowDetail $pushBehind)
+    Test-Check 'push behind: error says the remote has commits not in the local branch and nothing was pushed' ($pushBehind.Threw -and $pushBehind.Message -match "cannot push local branch 'beta': remote branch 'beta' has commits that are not in the local branch \(or has diverged\); nothing was pushed") (Get-ShortText $pushBehind.Message)
+    Test-Check 'push behind: hints say to merge the remote branch first and that no force-push is performed' ($pushBehind.Threw -and (Get-ThrownHintText $pushBehind) -match 'Merge the remote branch into the local branch first' -and (Get-ThrownHintText $pushBehind) -match 'No force-push is ever performed')
+    Test-Check 'push behind: remote branch is unchanged (nothing was pushed)' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/beta') -eq $betaRemoteTip -and (Get-RefsText -RepoPath $pushCase.Remote) -eq $pushRefsBeforeRefusal)
+    Test-Check 'push behind: local branch is unchanged' ((Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'beta') -eq $betaLocalTip)
+
+    # Local diverged from the remote.
+    Add-LocalBranchAt -BranchRepo $pushCase.BranchRepo -Branch 'gamma' -Ref $pushBaseTip
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'gamma' -FilePath 'local-gamma.txt' -Content 'local gamma content' -Message 'local gamma commit'
+    $gammaLocalTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'gamma'
+    $gammaRemoteTip = Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/gamma'
+    $pushDiverged = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'gamma' }
+    Test-Check 'push diverged: refused with ExitCode 4 and nothing pushed' ($pushDiverged.Threw -and $pushDiverged.ExitCode -eq 4 -and $pushDiverged.Message -match "cannot push local branch 'gamma': remote branch 'gamma' has commits that are not in the local branch \(or has diverged\); nothing was pushed") (Get-ThrowDetail $pushDiverged)
+    Test-Check 'push diverged: remote branch and refs are unchanged' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/gamma') -eq $gammaRemoteTip -and (Get-RefsText -RepoPath $pushCase.Remote) -eq $pushRefsBeforeRefusal)
+    Test-Check 'push diverged: local branch is unchanged' ((Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'gamma') -eq $gammaLocalTip)
+    Test-OriginUnchanged -Label 'push refusals on the shared fixture remote'
+
+    $pushMissing = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'no-such-local' }
+    Test-Check 'push missing local: ExitCode 2 with a clear message and hint' ($pushMissing.Threw -and $pushMissing.ExitCode -eq 2 -and $pushMissing.Message -match "local branch 'no-such-local' does not exist" -and (Get-ThrownHintText $pushMissing) -match 'Create it first') (Get-ThrowDetail $pushMissing)
+    Test-Check 'push missing local: no remote branch is created and refs are unchanged' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/no-such-local') -eq '' -and (Get-RefsText -RepoPath $pushCase.Remote) -eq $pushRefsBeforeRefusal)
+    $pushInvalid = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name '-bad' }
+    Test-Check 'push invalid name: ExitCode 2 with the invalid-name message' ($pushInvalid.Threw -and $pushInvalid.ExitCode -eq 2 -and $pushInvalid.Message -match 'invalid branch name: -bad') (Get-ThrowDetail $pushInvalid)
+    $pushEmptyUrl = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl '' -Name 'push-me' }
+    Test-Check 'push with empty RepoUrl: ExitCode 4 with a clear message, nothing changed' ($pushEmptyUrl.Threw -and $pushEmptyUrl.ExitCode -eq 4 -and $pushEmptyUrl.Message -match 'the remote repository URL is empty, so nothing can be uploaded' -and (Get-RefsText -RepoPath $pushCase.Remote) -eq $pushRefsBeforeRefusal) (Get-ThrowDetail $pushEmptyUrl)
+
+    # Case-insensitive local and remote names: local SIMPLE is uploaded to remote simple.
+    $remoteSimpleTip = Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/simple'
+    Add-LocalBranchFromRemote -BranchRepo $pushCase.BranchRepo -Branch 'SIMPLE' -RemoteBranch 'simple'
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'SIMPLE' -FilePath 'simple-local.txt' -Content 'simple local content' -Message 'SIMPLE local commit'
+    $simpleLocalTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'SIMPLE'
+    $simpleOtherBefore = Get-RefsTextExcept -RepoPath $pushCase.Remote -Exclude @('simple')
+    $pushCaseName = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'simple'
+    Test-Check 'push case-insensitive: local SIMPLE is matched by -Name simple and pushed to remote simple' ([string]$pushCaseName.Name -eq 'SIMPLE' -and [string]$pushCaseName.RemoteName -eq 'simple' -and [bool]$pushCaseName.Created -eq $false -and [bool]$pushCaseName.UpToDate -eq $false -and [string]$pushCaseName.OldRemoteTip -eq $remoteSimpleTip -and [string]$pushCaseName.NewTip -eq $simpleLocalTip) ('name=' + [string]$pushCaseName.Name + ' remoteName=' + [string]$pushCaseName.RemoteName + ' old=' + [string]$pushCaseName.OldRemoteTip + ' new=' + [string]$pushCaseName.NewTip)
+    Test-Check 'push case-insensitive: remote simple is fast-forwarded to the local SIMPLE tip' ((Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/simple') -eq $simpleLocalTip -and (Get-RefFile -RepoPath $pushCase.Remote -Ref 'refs/heads/simple' -FilePath 'simple-local.txt') -eq 'simple local content')
+    Test-Check 'push case-insensitive: no new remote ref is created and other refs are unchanged' ((Get-RefsTextExcept -RepoPath $pushCase.Remote -Exclude @('simple')) -eq $simpleOtherBefore -and (Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/SIMPLE') -eq '')
+    $pushCaseUpToDate = Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'SIMPLE'
+    Test-Check 'push case-insensitive up-to-date: remote simple vs local SIMPLE at the same tip' ([bool]$pushCaseUpToDate.UpToDate -eq $true -and [bool]$pushCaseUpToDate.Created -eq $false -and [string]$pushCaseUpToDate.RemoteName -eq 'simple' -and [string]$pushCaseUpToDate.OldRemoteTip -eq $simpleLocalTip -and [string]$pushCaseUpToDate.NewTip -eq $simpleLocalTip) ('upToDate=' + [string]$pushCaseUpToDate.UpToDate + ' remoteName=' + [string]$pushCaseUpToDate.RemoteName)
+    Test-OriginUnchanged -Label 'push case-insensitive'
+
+    # Push rejection (portable simulation: remote refuses packs via receive.maxInputSize=1).
+    Add-LocalBranchAt -BranchRepo $pushCase.BranchRepo -Branch 'push-fail' -Ref $pushBaseTip
+    Add-LocalCommit -BranchRepo $pushCase.BranchRepo -Branch 'push-fail' -FilePath 'push-fail.txt' -Content 'push fail content' -Message 'push fail commit'
+    $pushFailTip = Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'push-fail'
+    $pushFailRefsBefore = Get-RefsText -RepoPath $pushCase.Remote
+    [void](Invoke-FixtureGit -RepoPath $pushCase.Remote -GitArgs @('config', 'receive.maxInputSize', '1'))
+    $pushFail = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'push-fail' }
+    Test-Check 'push rejected by the remote: ExitCode 4 and the not-changed message' ($pushFail.Threw -and $pushFail.ExitCode -eq 4 -and $pushFail.Message -match "pushing local branch 'push-fail' failed; the remote branch was not changed") (Get-ThrowDetail $pushFail)
+    Test-Check 'push rejected: hints include git output and a credentials/network hint' ($pushFail.Threw -and (Get-ThrownHintText $pushFail) -match 'git said:' -and (Get-ThrownHintText $pushFail) -match 'Check write access/credentials')
+    Test-Check 'push rejected: remote refs are unchanged (no remote branch was created)' ((Get-RefsText -RepoPath $pushCase.Remote) -eq $pushFailRefsBefore -and (Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/push-fail') -eq '')
+    Test-Check 'push rejected: local branch is unchanged' ((Get-BranchTip -RepoPath $pushCase.BranchRepo -Branch 'push-fail') -eq $pushFailTip)
+    [void](Invoke-FixtureGit -RepoPath $pushCase.Remote -GitArgs @('config', '--unset', 'receive.maxInputSize'))
+    $pushAfterReject = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $pushCase.BranchRepo -RepoUrl $pushCase.RemoteUrl -Name 'push-fail' }
+    Test-Check 'push after a rejected push: succeeds once the remote accepts pushes' (-not $pushAfterReject.Threw -and [bool]$pushAfterReject.Result.Created -eq $true -and [string]$pushAfterReject.Result.NewTip -eq $pushFailTip -and (Get-RefCommit -RepoPath $pushCase.Remote -Ref 'refs/heads/push-fail') -eq $pushFailTip) (Get-ThrowDetail $pushAfterReject)
+    Assert-MergeCleanup -Label 'push rejections' -Case $pushCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 Merge-RemoteBranches: clean multi-source, up-to-date, fast-forward, origin/, case-insensitive'
+    # =======================================================================
+    $mrCase = New-WriteCase 'merge-remote-clean'
+    $mrBaseTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/2022'
+    $ctargetRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget'
+    $betaRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/beta'
+    $gammaRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/gamma'
+    $deltaRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/delta'
+    $mtargetRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget'
+    $fftRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/fft'
+    $ffsRemoteTip = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ffs'
+    $mrOtherBefore = Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('ctarget')
+
+    $mrClean = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('beta', 'gamma')
+    Test-Check 'merge-remote clean: result fields (target/url/old remote/new remote/old local/local tip/created local)' ([string]$mrClean.Target -eq 'ctarget' -and [string]$mrClean.RemoteUrl -eq $mrCase.RemoteUrl -and [string]$mrClean.OldRemoteTip -eq $ctargetRemoteTip -and [string]$mrClean.NewRemoteTip -ne $ctargetRemoteTip -and [string]$mrClean.OldLocalTip -eq '' -and [string]$mrClean.LocalTip -eq [string]$mrClean.NewRemoteTip -and [bool]$mrClean.CreatedLocal -eq $true) ('target=' + [string]$mrClean.Target + ' oldRemote=' + [string]$mrClean.OldRemoteTip + ' newRemote=' + [string]$mrClean.NewRemoteTip + ' oldLocal=' + [string]$mrClean.OldLocalTip + ' created=' + [string]$mrClean.CreatedLocal)
+    Test-Check 'merge-remote clean: Merged lists both sources in order, UpToDate empty, LocalName is the target' ((@($mrClean.Merged) -join '|') -eq 'beta|gamma' -and @($mrClean.UpToDate).Count -eq 0 -and [string]$mrClean.LocalName -eq 'ctarget') ((@($mrClean.Merged) -join ','))
+    Test-Check 'merge-remote clean: remote target moved to the merged tip' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget') -eq [string]$mrClean.NewRemoteTip)
+    Test-Check 'merge-remote clean: local target created at the merged tip' ((Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'ctarget') -eq [string]$mrClean.NewRemoteTip)
+    Test-Check 'merge-remote clean: local target content from target, base and both sources' ((Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'ctarget' -FilePath 'ctarget.txt') -eq 'ctarget content' -and (Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'ctarget' -FilePath 'base.txt') -eq 'base content' -and (Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'ctarget' -FilePath 'gamma.txt') -eq 'gamma content')
+    Test-Check 'merge-remote clean: remote target content matches the local merged content' ((Get-RefFile -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-RefFile -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget' -FilePath 'gamma.txt') -eq 'gamma content')
+    Test-Check 'merge-remote clean: only the target remote ref changed (other remote branches unchanged)' ((Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('ctarget')) -eq $mrOtherBefore)
+    Test-Check 'merge-remote clean: source remote tips are ancestors of the merged tip' ((Test-IsAncestor -RepoPath $mrCase.Remote -Ancestor $betaRemoteTip -Descendant ([string]$mrClean.NewRemoteTip)) -and (Test-IsAncestor -RepoPath $mrCase.Remote -Ancestor $gammaRemoteTip -Descendant ([string]$mrClean.NewRemoteTip)))
+    $mrSubjects = @(Get-RefSubjects -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/ctarget')
+    Test-Check 'merge-remote clean: merge commits name beta and gamma and the target' (@($mrSubjects | Where-Object { $_ -eq "Merge branch 'beta' into ctarget" }).Count -eq 1 -and @($mrSubjects | Where-Object { $_ -eq "Merge branch 'gamma' into ctarget" }).Count -eq 1) (($mrSubjects | Select-Object -First 5) -join ' | ')
+    Test-Check 'merge-remote clean: two merge commits were created' ((Get-MergeCommitCount -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/ctarget') -eq 2) ('merges=' + (Get-MergeCommitCount -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/ctarget'))
+    Test-Check 'merge-remote clean: target and sources fetched into refs/remotes/origin' ((Get-RefCommit -RepoPath $mrCase.BranchRepo -Ref 'refs/remotes/origin/ctarget') -eq $ctargetRemoteTip -and (Get-RefCommit -RepoPath $mrCase.BranchRepo -Ref 'refs/remotes/origin/beta') -eq $betaRemoteTip -and (Get-RefCommit -RepoPath $mrCase.BranchRepo -Ref 'refs/remotes/origin/gamma') -eq $gammaRemoteTip)
+    Test-NoUpstream -Label 'merge-remote clean target' -RepoPath $mrCase.BranchRepo -Branch 'ctarget'
+    Assert-MergeCleanup -Label 'merge-remote clean' -Case $mrCase
+
+    $mrCleanTip = [string]$mrClean.NewRemoteTip
+    $mrUpToDate = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('beta', 'gamma')
+    Test-Check 'merge-remote up-to-date: old/new remote tip and old/local tip unchanged' ([string]$mrUpToDate.OldRemoteTip -eq $mrCleanTip -and [string]$mrUpToDate.NewRemoteTip -eq $mrCleanTip -and [string]$mrUpToDate.OldLocalTip -eq $mrCleanTip -and [string]$mrUpToDate.LocalTip -eq $mrCleanTip) ('oldRemote=' + [string]$mrUpToDate.OldRemoteTip + ' newRemote=' + [string]$mrUpToDate.NewRemoteTip + ' oldLocal=' + [string]$mrUpToDate.OldLocalTip)
+    Test-Check 'merge-remote up-to-date: CreatedLocal false, Merged empty, UpToDate lists both sources' ([bool]$mrUpToDate.CreatedLocal -eq $false -and @($mrUpToDate.Merged).Count -eq 0 -and (@($mrUpToDate.UpToDate) -join '|') -eq 'beta|gamma') ('merged=' + (@($mrUpToDate.Merged) -join ',') + ' uptodate=' + (@($mrUpToDate.UpToDate) -join ','))
+    Test-Check 'merge-remote up-to-date: remote and local unchanged, no new merge commit' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrCleanTip -and (Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'ctarget') -eq $mrCleanTip -and (Get-MergeCommitCount -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/ctarget') -eq 2)
+    Test-Check 'merge-remote up-to-date: other remote refs unchanged' ((Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('ctarget')) -eq $mrOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote up-to-date' -Case $mrCase
+
+    # duplicate/case-variant/prefix-variant sources are deduped case-insensitively.
+    $mrDupUp = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('beta', 'BETA', 'origin/beta')
+    Test-Check 'merge-remote duplicate/case-variant sources: deduped to one up-to-date entry, nothing changed' (@($mrDupUp.Merged).Count -eq 0 -and (@($mrDupUp.UpToDate) -join '|') -eq 'beta' -and [string]$mrDupUp.NewRemoteTip -eq $mrCleanTip -and [string]$mrDupUp.OldRemoteTip -eq $mrCleanTip) ('merged=' + (@($mrDupUp.Merged) -join ',') + ' uptodate=' + (@($mrDupUp.UpToDate) -join ','))
+    Test-Check 'merge-remote duplicate sources: remote and local unchanged' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrCleanTip -and (Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'ctarget') -eq $mrCleanTip)
+
+    # fast-forward: target has no commit of its own; the source tip becomes the target tip.
+    $fftOtherBefore = Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('fft')
+    $mrFf = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'fft' -Sources @('ffs')
+    Test-Check 'merge-remote fast-forward: result old remote = base, new remote = source tip, CreatedLocal true, Merged ffs' ([string]$mrFf.OldRemoteTip -eq $fftRemoteTip -and [string]$mrFf.NewRemoteTip -eq $ffsRemoteTip -and [bool]$mrFf.CreatedLocal -eq $true -and (@($mrFf.Merged) -join '|') -eq 'ffs' -and [string]$mrFf.OldLocalTip -eq '' -and [string]$mrFf.LocalTip -eq $ffsRemoteTip) ('oldRemote=' + [string]$mrFf.OldRemoteTip + ' newRemote=' + [string]$mrFf.NewRemoteTip + ' merged=' + (@($mrFf.Merged) -join ','))
+    Test-Check 'merge-remote fast-forward: remote target and local target both at the source tip' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/fft') -eq $ffsRemoteTip -and (Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'fft') -eq $ffsRemoteTip)
+    Test-Check 'merge-remote fast-forward: no merge commit is created' ((Get-MergeCommitCount -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/fft') -eq 0)
+    Test-Check 'merge-remote fast-forward: source content present and other remote refs unchanged' ((Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'fft' -FilePath 'ffs.txt') -eq 'ffs content' -and (Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('fft')) -eq $fftOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote fast-forward' -Case $mrCase
+
+    # origin/ prefixes on target and sources are stripped.
+    $mtargetOtherBefore = Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('mtarget')
+    $mrOrigin = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'origin/mtarget' -Sources @('origin/delta', 'beta')
+    Test-Check 'merge-remote origin/: target and sources are stripped and merged' ([string]$mrOrigin.Target -eq 'mtarget' -and (@($mrOrigin.Merged) -join '|') -eq 'delta|beta' -and [string]$mrOrigin.OldRemoteTip -eq $mtargetRemoteTip -and [string]$mrOrigin.NewRemoteTip -ne $mtargetRemoteTip -and [string]$mrOrigin.OldLocalTip -eq '' -and [bool]$mrOrigin.CreatedLocal -eq $true) ('target=' + [string]$mrOrigin.Target + ' merged=' + (@($mrOrigin.Merged) -join ','))
+    Test-Check 'merge-remote origin/: remote and local mtarget are at the merged tip with all content' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget') -eq [string]$mrOrigin.NewRemoteTip -and (Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'mtarget') -eq [string]$mrOrigin.NewRemoteTip -and (Get-RefFile -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget' -FilePath 'delta.txt') -eq 'delta content' -and (Get-RefFile -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-RefFile -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget' -FilePath 'mtarget.txt') -eq 'mtarget content')
+    $mtargetSubjects = @(Get-RefSubjects -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/mtarget')
+    Test-Check 'merge-remote origin/: merge commits use the stripped source names' (@($mtargetSubjects | Where-Object { $_ -eq "Merge branch 'delta' into mtarget" }).Count -eq 1 -and @($mtargetSubjects | Where-Object { $_ -eq "Merge branch 'beta' into mtarget" }).Count -eq 1) (($mtargetSubjects | Select-Object -First 5) -join ' | ')
+    Test-Check 'merge-remote origin/: other remote refs unchanged' ((Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('mtarget')) -eq $mtargetOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote origin/ prefixes' -Case $mrCase
+
+    # Case-insensitive remote names: target MTARGET/source GAMMA resolve to
+    # canonical mtarget/gamma; the existing local mtarget is matched too.
+    $mtargetTipAfterOrigin = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget'
+    $mtargetOtherAfterOrigin = Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('mtarget')
+    $mrCaseInsensitive = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'MTARGET' -Sources @('GAMMA')
+    Test-Check 'merge-remote case-insensitive: Target is canonical mtarget and Merged is canonical gamma' ([string]$mrCaseInsensitive.Target -eq 'mtarget' -and (@($mrCaseInsensitive.Merged) -join '|') -eq 'gamma' -and [string]$mrCaseInsensitive.OldRemoteTip -eq $mtargetTipAfterOrigin -and [string]$mrCaseInsensitive.NewRemoteTip -ne $mtargetTipAfterOrigin -and [bool]$mrCaseInsensitive.CreatedLocal -eq $false -and [string]$mrCaseInsensitive.OldLocalTip -eq $mtargetTipAfterOrigin) ('target=' + [string]$mrCaseInsensitive.Target + ' merged=' + (@($mrCaseInsensitive.Merged) -join ',') + ' local=' + [string]$mrCaseInsensitive.LocalName)
+    Test-Check 'merge-remote case-insensitive: existing local mtarget is fast-forwarded to the merged tip and content merged' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/mtarget') -eq [string]$mrCaseInsensitive.NewRemoteTip -and (Get-BranchTip -RepoPath $mrCase.BranchRepo -Branch 'mtarget') -eq [string]$mrCaseInsensitive.NewRemoteTip -and (Get-BranchFile -RepoPath $mrCase.BranchRepo -Branch 'mtarget' -FilePath 'gamma.txt') -eq 'gamma content')
+    $mtargetSubjectsAfter = @(Get-RefSubjects -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/mtarget')
+    Test-Check 'merge-remote case-insensitive: merge commit uses canonical names (gamma into mtarget)' (@($mtargetSubjectsAfter | Where-Object { $_ -eq "Merge branch 'gamma' into mtarget" }).Count -eq 1) (($mtargetSubjectsAfter | Select-Object -First 6) -join ' | ')
+    Test-Check 'merge-remote case-insensitive: other remote refs and source branches unchanged' ((Get-RefsTextExcept -RepoPath $mrCase.Remote -Exclude @('mtarget')) -eq $mtargetOtherAfterOrigin -and (Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/gamma') -eq $gammaRemoteTip)
+    Assert-MergeCleanup -Label 'merge-remote case-insensitive' -Case $mrCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 Merge-RemoteBranches refusals: self, no sources, missing target/source, unreachable, invalid names'
+    # =======================================================================
+    # a local branch whose name matches the target does not make a missing remote target valid
+    Add-LocalBranchAt -BranchRepo $mrCase.BranchRepo -Branch 'local-only-target' -Ref $mrBaseTip
+    $mrRefsBefore = Get-RefsText -RepoPath $mrCase.Remote
+    $mrLocalsBefore = Get-LocalRefsText -RepoPath $mrCase.BranchRepo
+    $mrCleanTipAfter = Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget'
+    $mrSelf = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('ctarget') }
+    Test-Check 'merge-remote self-source: ExitCode 2 with into-itself message' ($mrSelf.Threw -and $mrSelf.ExitCode -eq 2 -and $mrSelf.Message -match "cannot merge remote branch 'ctarget' into itself") (Get-ThrowDetail $mrSelf)
+    $mrSelfOrigin = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'origin/ctarget' -Sources @('CTARGET') }
+    Test-Check 'merge-remote self-source with origin/ and case difference: refused ExitCode 2' ($mrSelfOrigin.Threw -and $mrSelfOrigin.ExitCode -eq 2 -and $mrSelfOrigin.Message -match 'cannot merge remote branch' -and $mrSelfOrigin.Message -match 'into itself') (Get-ThrowDetail $mrSelfOrigin)
+    $mrSelfSourceOrigin = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('origin/ctarget') }
+    Test-Check 'merge-remote self-source via origin/SOURCE is refused ExitCode 2' ($mrSelfSourceOrigin.Threw -and $mrSelfSourceOrigin.ExitCode -eq 2 -and $mrSelfSourceOrigin.Message -match "cannot merge remote branch 'ctarget' into itself") (Get-ThrowDetail $mrSelfSourceOrigin)
+    $mrNoSources = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @() }
+    Test-Check 'merge-remote without sources: ExitCode 2 with the no-source message and hint' ($mrNoSources.Threw -and $mrNoSources.ExitCode -eq 2 -and $mrNoSources.Message -match 'no source branch was given to merge' -and (Get-ThrownHintText $mrNoSources) -match 'Select at least one remote branch to merge') (Get-ThrowDetail $mrNoSources)
+    $mrMissingTarget = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'no-such-remote' -Sources @('beta') }
+    Test-Check 'merge-remote missing target: ExitCode 4 and the not-found message' ($mrMissingTarget.Threw -and $mrMissingTarget.ExitCode -eq 4 -and $mrMissingTarget.Message -match "remote branch 'no-such-remote' was not found in") (Get-ThrowDetail $mrMissingTarget)
+    Test-Check 'merge-remote missing target: hints mention checking the branch name/network and no local branch is created' ($mrMissingTarget.Threw -and (Get-ThrownHintText $mrMissingTarget) -match 'Check the branch name' -and (Get-RefCommit -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/no-such-remote') -eq '')
+    $mrLocalOnlyTarget = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'local-only-target' -Sources @('beta') }
+    Test-Check 'merge-remote target that exists only locally: ExitCode 4 not-found; local target untouched and remote unchanged' ($mrLocalOnlyTarget.Threw -and $mrLocalOnlyTarget.ExitCode -eq 4 -and $mrLocalOnlyTarget.Message -match "remote branch 'local-only-target' was not found in" -and (Get-RefCommit -RepoPath $mrCase.BranchRepo -Ref 'refs/heads/local-only-target') -eq $mrBaseTip -and (Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/local-only-target') -eq '' -and (Get-RefsText -RepoPath $mrCase.Remote) -eq $mrRefsBefore) (Get-ThrowDetail $mrLocalOnlyTarget)
+    $mrMissingSource = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('beta', 'no-such-source') }
+    Test-Check 'merge-remote missing source: ExitCode 4 and the not-found message' ($mrMissingSource.Threw -and $mrMissingSource.ExitCode -eq 4 -and $mrMissingSource.Message -match "remote branch 'no-such-source' was not found in") (Get-ThrowDetail $mrMissingSource)
+    $mrWrongCaseMissing = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('NO-SUCH-SOURCE') }
+    Test-Check 'merge-remote source with no case-insensitive match: ExitCode 4 not-found naming the typed source' ($mrWrongCaseMissing.Threw -and $mrWrongCaseMissing.ExitCode -eq 4 -and $mrWrongCaseMissing.Message -match "remote branch 'NO-SUCH-SOURCE' was not found") (Get-ThrowDetail $mrWrongCaseMissing)
+    $mrUnreachable = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.OfflineUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote unreachable remote: ExitCode 4 cannot-list message with git hints' ($mrUnreachable.Threw -and $mrUnreachable.ExitCode -eq 4 -and $mrUnreachable.Message -match 'cannot list remote branches from' -and (Get-ThrownHintText $mrUnreachable) -match 'git said:') (Get-ThrowDetail $mrUnreachable)
+    $mrInvalidTarget = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target '-bad' -Sources @('beta') }
+    Test-Check 'merge-remote invalid target name: ExitCode 2' ($mrInvalidTarget.Threw -and $mrInvalidTarget.ExitCode -eq 2 -and $mrInvalidTarget.Message -match 'invalid target remote branch name: -bad') (Get-ThrowDetail $mrInvalidTarget)
+    $mrInvalidSource = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl $mrCase.RemoteUrl -Target 'ctarget' -Sources @('beta', '-bad') }
+    Test-Check 'merge-remote invalid source name: ExitCode 2' ($mrInvalidSource.Threw -and $mrInvalidSource.ExitCode -eq 2 -and $mrInvalidSource.Message -match 'invalid source remote branch name: -bad') (Get-ThrowDetail $mrInvalidSource)
+    $mrEmptyUrl = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrCase.BranchRepo -RepoUrl '' -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote with empty RepoUrl: ExitCode 4 and a clear message' ($mrEmptyUrl.Threw -and $mrEmptyUrl.ExitCode -eq 4 -and $mrEmptyUrl.Message -match 'the remote repository URL is empty') (Get-ThrowDetail $mrEmptyUrl)
+    Test-Check 'merge-remote refusals: remote ctarget and all remote refs unchanged' ((Get-RefCommit -RepoPath $mrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrCleanTipAfter -and (Get-RefsText -RepoPath $mrCase.Remote) -eq $mrRefsBefore)
+    Test-Check 'merge-remote refusals: local refs unchanged' ((Get-LocalRefsText -RepoPath $mrCase.BranchRepo) -eq $mrLocalsBefore)
+    Assert-MergeCleanup -Label 'merge-remote refusals' -Case $mrCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 Merge-RemoteBranches: local target absent/behind/ahead/diverged, worktree guard, mixed-case local name, missing identity'
+    # =======================================================================
+    $mlCase = New-WriteCase 'merge-remote-local'
+    $mlBaseTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/2022'
+    $mlCtargetRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/ctarget'
+    $mlAtargetRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/atarget'
+    $mlDtargetRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/dtarget'
+    $mlWtRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/wt-rm-target'
+    $mlMtargetRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/mtarget'
+    $mlItargetRemoteTip = Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/itarget'
+    [void](Invoke-LibCreate -Case $mlCase -Name 'seed' -From '2022')
+
+    # local target absent -> created (covered above); local target behind remote -> ff local first.
+    Add-LocalBranchAt -BranchRepo $mlCase.BranchRepo -Branch 'ctarget' -Ref $mlBaseTip
+    $mlOtherBefore = Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('ctarget')
+    $mlBehind = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'ctarget' -Sources @('beta')
+    Test-Check 'merge-remote local behind: result old local tip = pre-op local tip, CreatedLocal false, old remote = remote tip' ([string]$mlBehind.Target -eq 'ctarget' -and [string]$mlBehind.OldLocalTip -eq $mlBaseTip -and [bool]$mlBehind.CreatedLocal -eq $false -and [string]$mlBehind.OldRemoteTip -eq $mlCtargetRemoteTip -and [string]$mlBehind.NewRemoteTip -ne $mlCtargetRemoteTip -and [string]$mlBehind.LocalTip -eq [string]$mlBehind.NewRemoteTip -and (@($mlBehind.Merged) -join '|') -eq 'beta') ('oldLocal=' + [string]$mlBehind.OldLocalTip + ' oldRemote=' + [string]$mlBehind.OldRemoteTip + ' newRemote=' + [string]$mlBehind.NewRemoteTip)
+    Test-Check 'merge-remote local behind: remote and local target both at the merged tip' ((Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/ctarget') -eq [string]$mlBehind.NewRemoteTip -and (Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'ctarget') -eq [string]$mlBehind.NewRemoteTip)
+    Test-Check 'merge-remote local behind: remote target content (ctarget.txt) is included after the local ff' ((Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'ctarget' -FilePath 'ctarget.txt') -eq 'ctarget content' -and (Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'ctarget' -FilePath 'base.txt') -eq 'base content')
+    $mlBehindSubjects = @(Get-RefSubjects -RepoPath $mlCase.BranchRepo -Ref 'refs/heads/ctarget')
+    Test-Check 'merge-remote local behind: merge commit is named beta into ctarget and other remote refs are unchanged' ((@($mlBehindSubjects | Where-Object { $_ -eq "Merge branch 'beta' into ctarget" }).Count -eq 1) -and ((Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('ctarget')) -eq $mlOtherBefore)) (($mlBehindSubjects | Select-Object -First 4) -join ' | ')
+    Assert-MergeCleanup -Label 'merge-remote local behind' -Case $mlCase
+
+    # local target ahead of the remote -> refused exit 2, nothing changed.
+    Add-LocalBranchFromRemote -BranchRepo $mlCase.BranchRepo -Branch 'atarget' -RemoteBranch 'atarget'
+    Add-LocalCommit -BranchRepo $mlCase.BranchRepo -Branch 'atarget' -FilePath 'local-ahead.txt' -Content 'local ahead content' -Message 'atarget local ahead commit'
+    $mlAtargetLocalTip = Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'atarget'
+    $mlRefsBeforeAhead = Get-RefsText -RepoPath $mlCase.Remote
+    $mlLocalsBeforeAhead = Get-LocalRefsText -RepoPath $mlCase.BranchRepo
+    $mlAhead = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'atarget' -Sources @('beta') }
+    Test-Check 'merge-remote local ahead: refused with ExitCode 2 and the ahead/diverged message' ($mlAhead.Threw -and $mlAhead.ExitCode -eq 2 -and $mlAhead.Message -match "local branch 'atarget' has commits that are not on the remote branch 'atarget' \(or has diverged\); nothing was changed") (Get-ThrowDetail $mlAhead)
+    Test-Check 'merge-remote local ahead: hints say to push it first and that it never force-pushes' ($mlAhead.Threw -and (Get-ThrownHintText $mlAhead) -match "Upload it first \(BranchOps\.ps1 -Operation push -Name 'atarget'\)" -and (Get-ThrownHintText $mlAhead) -match 'never force-pushes') (Get-ThrownHintText $mlAhead)
+    Test-Check 'merge-remote local ahead: local tip, remote tip and all refs are unchanged' ((Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'atarget') -eq $mlAtargetLocalTip -and (Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/atarget') -eq $mlAtargetRemoteTip -and (Get-RefsText -RepoPath $mlCase.Remote) -eq $mlRefsBeforeAhead -and (Get-LocalRefsText -RepoPath $mlCase.BranchRepo) -eq $mlLocalsBeforeAhead)
+    Assert-MergeCleanup -Label 'merge-remote local ahead' -Case $mlCase
+
+    # local target diverged from the remote -> refused exit 2, nothing changed.
+    Add-LocalBranchAt -BranchRepo $mlCase.BranchRepo -Branch 'dtarget' -Ref $mlBaseTip
+    Add-LocalCommit -BranchRepo $mlCase.BranchRepo -Branch 'dtarget' -FilePath 'local-dtarget.txt' -Content 'local dtarget content' -Message 'dtarget local commit'
+    $mlDtargetLocalTip = Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'dtarget'
+    $mlRefsBeforeDiverged = Get-RefsText -RepoPath $mlCase.Remote
+    $mlLocalsBeforeDiverged = Get-LocalRefsText -RepoPath $mlCase.BranchRepo
+    $mlDiverged = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'dtarget' -Sources @('beta') }
+    Test-Check 'merge-remote local diverged: refused with ExitCode 2 and the ahead/diverged message' ($mlDiverged.Threw -and $mlDiverged.ExitCode -eq 2 -and $mlDiverged.Message -match "local branch 'dtarget' has commits that are not on the remote branch 'dtarget' \(or has diverged\); nothing was changed") (Get-ThrowDetail $mlDiverged)
+    Test-Check 'merge-remote local diverged: local tip, remote tip and all refs are unchanged' ((Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'dtarget') -eq $mlDtargetLocalTip -and (Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/dtarget') -eq $mlDtargetRemoteTip -and (Get-RefsText -RepoPath $mlCase.Remote) -eq $mlRefsBeforeDiverged -and (Get-LocalRefsText -RepoPath $mlCase.BranchRepo) -eq $mlLocalsBeforeDiverged)
+    Assert-MergeCleanup -Label 'merge-remote local diverged' -Case $mlCase
+
+    # local target checked out in a user worktree -> refused exit 2; works after removal.
+    Add-LocalBranchFromRemote -BranchRepo $mlCase.BranchRepo -Branch 'wt-rm-target' -RemoteBranch 'wt-rm-target'
+    $mlWtUserPath = Join-Path $mlCase.Dir 'user-worktree'
+    [void](Invoke-FixtureGit -RepoPath $mlCase.BranchRepo -GitArgs @('worktree', 'add', '--quiet', $mlWtUserPath, 'wt-rm-target'))
+    $mlWtLocalTip = Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'wt-rm-target'
+    $mlWtRefsBefore = Get-RefsText -RepoPath $mlCase.Remote
+    $mlWtLocalsBefore = Get-LocalRefsText -RepoPath $mlCase.BranchRepo
+    Test-Check 'fixture: user worktree has wt-rm-target checked out' ((Test-Path -LiteralPath (Join-Path $mlWtUserPath 'wt-rm-target.txt')) -and (Get-GitText -RepoPath $mlWtUserPath -GitArgs @('symbolic-ref', '--short', 'HEAD')) -eq 'wt-rm-target' -and @(Get-WorktreePaths -RepoPath $mlCase.BranchRepo).Count -eq 2)
+    $mlWorktreeGuard = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'wt-rm-target' -Sources @('beta') }
+    Test-Check 'merge-remote worktree guard: ExitCode 2 and the checked-out message with the user worktree path' ($mlWorktreeGuard.Threw -and $mlWorktreeGuard.ExitCode -eq 2 -and $mlWorktreeGuard.Message -match "local branch 'wt-rm-target' is checked out in another worktree" -and $mlWorktreeGuard.Message -match [regex]::Escape($mlWtUserPath)) (Get-ShortText $mlWorktreeGuard.Message)
+    Test-Check 'merge-remote worktree guard: hints say switch/remove the worktree and Nothing was changed' ($mlWorktreeGuard.Threw -and (Get-ThrownHintText $mlWorktreeGuard) -match 'Switch that worktree away' -and (Get-ThrownHintText $mlWorktreeGuard) -match 'Nothing was changed\.')
+    Test-Check 'merge-remote worktree guard: remote, target tip, refs and the user worktree are unchanged' ((Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/wt-rm-target') -eq $mlWtRemoteTip -and (Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'wt-rm-target') -eq $mlWtLocalTip -and (Get-RefsText -RepoPath $mlCase.Remote) -eq $mlWtRefsBefore -and (Get-LocalRefsText -RepoPath $mlCase.BranchRepo) -eq $mlWtLocalsBefore -and (Get-GitText -RepoPath $mlWtUserPath -GitArgs @('symbolic-ref', '--short', 'HEAD')) -eq 'wt-rm-target' -and (Get-GitText -RepoPath $mlWtUserPath -GitArgs @('rev-parse', 'HEAD')) -eq $mlWtLocalTip -and @(Get-WorktreePaths -RepoPath $mlCase.BranchRepo).Count -eq 2 -and @(Get-TempMergeDirs -BranchRepoPath $mlCase.BranchRepo).Count -eq 0)
+    [void](Invoke-FixtureGit -RepoPath $mlCase.BranchRepo -GitArgs @('worktree', 'remove', '--force', $mlWtUserPath))
+    $mlWtOtherBefore = Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('wt-rm-target')
+    $mlAfterWorktree = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'wt-rm-target' -Sources @('beta')
+    Test-Check 'merge-remote worktree guard: merge succeeds after the user worktree is removed' (-not $mlAfterWorktree.Threw -and [string]$mlAfterWorktree.Target -eq 'wt-rm-target' -and [bool]$mlAfterWorktree.CreatedLocal -eq $false -and [string]$mlAfterWorktree.OldLocalTip -eq $mlWtLocalTip -and [string]$mlAfterWorktree.NewRemoteTip -ne $mlWtLocalTip -and (Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/wt-rm-target') -eq [string]$mlAfterWorktree.NewRemoteTip -and (Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'wt-rm-target') -eq [string]$mlAfterWorktree.NewRemoteTip) (Get-ThrowDetail $mlAfterWorktree)
+    Test-Check 'merge-remote worktree guard: merged content includes wt-rm-target.txt and beta.txt; other remote refs unchanged' ((Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'wt-rm-target' -FilePath 'wt-rm-target.txt') -eq 'wt remote target content' -and (Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'wt-rm-target' -FilePath 'beta.txt') -eq 'beta content' -and (Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('wt-rm-target')) -eq $mlWtOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote after worktree removal' -Case $mlCase
+
+    # local branch with the target name but a different case is matched and kept.
+    Add-LocalBranchFromRemote -BranchRepo $mlCase.BranchRepo -Branch 'MTARGET' -RemoteBranch 'mtarget'
+    $mlMtargetOtherBefore = Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('mtarget')
+    $mlMixedCase = Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'mtarget' -Sources @('beta')
+    Test-Check 'merge-remote mixed-case local target: LocalName is the actual local branch (MTARGET), CreatedLocal false, old remote/local tips correct' ([string]$mlMixedCase.Target -eq 'mtarget' -and [string]$mlMixedCase.LocalName -eq 'MTARGET' -and [bool]$mlMixedCase.CreatedLocal -eq $false -and [string]$mlMixedCase.OldRemoteTip -eq $mlMtargetRemoteTip -and [string]$mlMixedCase.OldLocalTip -eq $mlMtargetRemoteTip -and [string]$mlMixedCase.LocalTip -eq [string]$mlMixedCase.NewRemoteTip) ('target=' + [string]$mlMixedCase.Target + ' localName=' + [string]$mlMixedCase.LocalName + ' oldRemote=' + [string]$mlMixedCase.OldRemoteTip + ' oldLocal=' + [string]$mlMixedCase.OldLocalTip)
+    Test-Check 'merge-remote mixed-case local target: remote mtarget and local MTARGET are at the merged tip; no lower-case local mtarget is created' ((Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/mtarget') -eq [string]$mlMixedCase.NewRemoteTip -and (Get-BranchTip -RepoPath $mlCase.BranchRepo -Branch 'MTARGET') -eq [string]$mlMixedCase.NewRemoteTip -and (Get-RefCommit -RepoPath $mlCase.BranchRepo -Ref 'refs/heads/mtarget') -eq '' -and (Get-BranchFile -RepoPath $mlCase.BranchRepo -Branch 'MTARGET' -FilePath 'beta.txt') -eq 'beta content')
+    Test-Check 'merge-remote mixed-case local target: other remote refs unchanged' ((Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('mtarget')) -eq $mlMtargetOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote mixed-case local target' -Case $mlCase
+
+    # missing git identity: local target created then removed again; remote unchanged.
+    $mlItargetOtherBefore = Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('itarget')
+    $mlLocalsBeforeIdentity = Get-LocalRefsText -RepoPath $mlCase.BranchRepo
+    Clear-TestIdentity
+    try {
+        $mlNoIdentity = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mlCase.BranchRepo -RepoUrl $mlCase.RemoteUrl -Target 'itarget' -Sources @('beta') }
+    } finally {
+        Set-TestIdentity
+    }
+    Test-Check 'merge-remote without git identity: ExitCode 4 and the clear identity message' ($mlNoIdentity.Threw -and $mlNoIdentity.ExitCode -eq 4 -and $mlNoIdentity.Message -match 'git author identity is not configured' -and $mlNoIdentity.Message -match 'user\.name') (Get-ThrowDetail $mlNoIdentity)
+    Test-Check 'merge-remote without git identity: the newly created local target is removed again and local refs are unchanged' ((Get-RefCommit -RepoPath $mlCase.BranchRepo -Ref 'refs/heads/itarget') -eq '' -and (Get-LocalRefsText -RepoPath $mlCase.BranchRepo) -eq $mlLocalsBeforeIdentity)
+    Test-Check 'merge-remote without git identity: remote target and other remote refs unchanged' ((Get-RefCommit -RepoPath $mlCase.Remote -Ref 'refs/heads/itarget') -eq $mlItargetRemoteTip -and (Get-RefsTextExcept -RepoPath $mlCase.Remote -Exclude @('itarget')) -eq $mlItargetOtherBefore)
+    Assert-MergeCleanup -Label 'merge-remote missing identity' -Case $mlCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 Merge-RemoteBranches: conflict atomic (local created / existing / behind) and push rejection rollback'
+    # =======================================================================
+    $mrcCase = New-WriteCase 'merge-remote-conflict'
+    $mrcBaseTip = Get-RefCommit -RepoPath $mrcCase.Remote -Ref 'refs/heads/2022'
+    $mrcCtargetTip = Get-RefCommit -RepoPath $mrcCase.Remote -Ref 'refs/heads/ctarget'
+    [void](Invoke-LibCreate -Case $mrcCase -Name 'seed' -From '2022')
+    $mrcOtherBefore = Get-RefsTextExcept -RepoPath $mrcCase.Remote -Exclude @('ctarget')
+
+    # local target absent -> created, merge conflicts, local removed again, remote unchanged.
+    $mrcRefsBefore = Get-RefsText -RepoPath $mrcCase.Remote
+    $mrcLocalsBefore = Get-LocalRefsText -RepoPath $mrcCase.BranchRepo
+    $mrcConflictCreated = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrcCase.BranchRepo -RepoUrl $mrcCase.RemoteUrl -Target 'ctarget' -Sources @('rc_a', 'rc_b') }
+    Test-Check 'merge-remote conflict (local created): ExitCode 4 and the remote-branch message with NOTHING was pushed' ($mrcConflictCreated.Threw -and $mrcConflictCreated.ExitCode -eq 4 -and $mrcConflictCreated.Message -match "auto-merge failed for source 'rc_b' into remote branch 'ctarget' \(conflict or merge error\); NOTHING was pushed") (Get-ThrowDetail $mrcConflictCreated)
+    Test-Check 'merge-remote conflict (local created): hints say remote NOT changed, new local branch removed again, and include git output' ($mrcConflictCreated.Threw -and (Get-ThrownHintText $mrcConflictCreated) -match "The remote branch 'ctarget' was NOT changed \(nothing was pushed\); the new local branch 'ctarget' was removed again\." -and (Get-ThrownHintText $mrcConflictCreated) -match 'git said:' -and (Get-ThrownHintText $mrcConflictCreated) -match 'Only clean/auto-merge-able merges are performed') (Get-ThrownHintText $mrcConflictCreated)
+    Test-Check 'merge-remote conflict (local created): hints do not use the local-merge wording (NONE of the old hints)' ((Get-ThrownHintText $mrcConflictCreated) -notmatch 'NOTHING was changed' -and (Get-ThrownHintText $mrcConflictCreated) -notmatch 'was restored to')
+    Test-Check 'merge-remote conflict (local created): the new local target was removed again' ((Get-RefCommit -RepoPath $mrcCase.BranchRepo -Ref 'refs/heads/ctarget') -eq '' -and (Get-LocalRefsText -RepoPath $mrcCase.BranchRepo) -eq $mrcLocalsBefore)
+    Test-Check 'merge-remote conflict (local created): remote target and all remote refs are unchanged' ((Get-RefCommit -RepoPath $mrcCase.Remote -Ref 'refs/heads/ctarget') -eq $mrcCtargetTip -and (Get-RefsText -RepoPath $mrcCase.Remote) -eq $mrcRefsBefore)
+    Assert-MergeCleanup -Label 'merge-remote conflict (local created)' -Case $mrcCase
+
+    $mrcAfterConflict = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrcCase.BranchRepo -RepoUrl $mrcCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote conflict: a later clean merge of the remote target works' (-not $mrcAfterConflict.Threw -and [string]$mrcAfterConflict.Result.NewRemoteTip -ne $mrcCtargetTip -and (Get-BranchFile -RepoPath $mrcCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-RefCommit -RepoPath $mrcCase.Remote -Ref 'refs/heads/ctarget') -eq [string]$mrcAfterConflict.Result.NewRemoteTip) (Get-ThrowDetail $mrcAfterConflict)
+    $mrcCleanTip = [string]$mrcAfterConflict.Result.NewRemoteTip
+    Assert-MergeCleanup -Label 'merge-remote after conflict (clean merge)' -Case $mrcCase
+
+    # local target exists and equals the remote tip -> merge conflicts, local restored to its pre-op tip.
+    $mrcRefsBeforeExisting = Get-RefsText -RepoPath $mrcCase.Remote
+    $mrcConflictExisting = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrcCase.BranchRepo -RepoUrl $mrcCase.RemoteUrl -Target 'ctarget' -Sources @('rc_a', 'rc_b') }
+    Test-Check 'merge-remote conflict (existing local): ExitCode 4 and the remote-branch message' ($mrcConflictExisting.Threw -and $mrcConflictExisting.ExitCode -eq 4 -and $mrcConflictExisting.Message -match "auto-merge failed for source 'rc_b' into remote branch 'ctarget' \(conflict or merge error\); NOTHING was pushed") (Get-ThrowDetail $mrcConflictExisting)
+    Test-Check "merge-remote conflict (existing local): hint says remote NOT changed and local restored to the pre-op tip" ($mrcConflictExisting.Threw -and (Get-ThrownHintText $mrcConflictExisting) -match ("The remote branch 'ctarget' was NOT changed \(nothing was pushed\); local branch 'ctarget' was restored to " + $mrcCleanTip.Substring(0, 12) + '\.')) (Get-ThrownHintText $mrcConflictExisting)
+    Test-Check 'merge-remote conflict (existing local): local target tip/tree unchanged, no clean.txt, remote refs unchanged' ((Get-BranchTip -RepoPath $mrcCase.BranchRepo -Branch 'ctarget') -eq $mrcCleanTip -and (Get-BranchTree -RepoPath $mrcCase.BranchRepo -Branch 'ctarget') -eq (Get-RefTree -RepoPath $mrcCase.Remote -Ref 'refs/heads/ctarget') -and (Get-BranchFile -RepoPath $mrcCase.BranchRepo -Branch 'ctarget' -FilePath 'clean.txt') -eq '' -and (Get-RefsText -RepoPath $mrcCase.Remote) -eq $mrcRefsBeforeExisting)
+    Assert-MergeCleanup -Label 'merge-remote conflict (existing local)' -Case $mrcCase
+
+    # local target behind the remote -> ff first, then conflict -> restored to the OLD local tip (not the remote tip).
+    [void](Invoke-FixtureGit -RepoPath $mrcCase.BranchRepo -GitArgs @('branch', '-f', 'ctarget', $mrcBaseTip))
+    $mrcRefsBeforeBehind = Get-RefsText -RepoPath $mrcCase.Remote
+    $mrcConflictBehind = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrcCase.BranchRepo -RepoUrl $mrcCase.RemoteUrl -Target 'ctarget' -Sources @('rc_a', 'rc_b') }
+    Test-Check 'merge-remote conflict (local behind): ExitCode 4 and the remote-branch message' ($mrcConflictBehind.Threw -and $mrcConflictBehind.ExitCode -eq 4 -and $mrcConflictBehind.Message -match "auto-merge failed for source 'rc_b' into remote branch 'ctarget' \(conflict or merge error\); NOTHING was pushed") (Get-ThrowDetail $mrcConflictBehind)
+    Test-Check 'merge-remote conflict (local behind): local target restored to its pre-operation tip (behind the remote), not to the remote tip' ((Get-BranchTip -RepoPath $mrcCase.BranchRepo -Branch 'ctarget') -eq $mrcBaseTip -and $mrcBaseTip -ne $mrcCleanTip) ('local=' + (Get-BranchTip -RepoPath $mrcCase.BranchRepo -Branch 'ctarget') + ' expected=' + $mrcBaseTip)
+    Test-Check "merge-remote conflict (local behind): hint says restored to the old local tip" ($mrcConflictBehind.Threw -and (Get-ThrownHintText $mrcConflictBehind) -match ("local branch 'ctarget' was restored to " + $mrcBaseTip.Substring(0, 12) + '\.')) (Get-ThrownHintText $mrcConflictBehind)
+    Test-Check 'merge-remote conflict (local behind): remote target and all remote refs unchanged' ((Get-RefCommit -RepoPath $mrcCase.Remote -Ref 'refs/heads/ctarget') -eq $mrcCleanTip -and (Get-RefsText -RepoPath $mrcCase.Remote) -eq $mrcRefsBeforeBehind)
+    Assert-MergeCleanup -Label 'merge-remote conflict (local behind)' -Case $mrcCase
+    Test-Check 'merge-remote conflict: non-target remote refs are unchanged throughout' ((Get-RefsTextExcept -RepoPath $mrcCase.Remote -Exclude @('ctarget')) -eq $mrcOtherBefore)
+
+    # Push rejected by the remote (portable receive.maxInputSize=1): local restored/deleted, remote unchanged.
+    $mrrCase = New-WriteCase 'merge-remote-reject'
+    $mrrBaseTip = Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/2022'
+    $mrrCtargetTip = Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget'
+    [void](Invoke-LibCreate -Case $mrrCase -Name 'seed' -From '2022')
+    $mrrOtherBefore = Get-RefsTextExcept -RepoPath $mrrCase.Remote -Exclude @('ctarget')
+    [void](Invoke-FixtureGit -RepoPath $mrrCase.Remote -GitArgs @('config', 'receive.maxInputSize', '1'))
+    $mrrRefsBefore = Get-RefsText -RepoPath $mrrCase.Remote
+    $mrrLocalsBefore = Get-LocalRefsText -RepoPath $mrrCase.BranchRepo
+    $mrrRejectCreated = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrrCase.BranchRepo -RepoUrl $mrrCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote push rejected (local created): ExitCode 4 and the push-failed message' ($mrrRejectCreated.Threw -and $mrrRejectCreated.ExitCode -eq 4 -and $mrrRejectCreated.Message -match "pushing remote branch 'ctarget' failed; the remote branch was not changed") (Get-ThrowDetail $mrrRejectCreated)
+    Test-Check 'merge-remote push rejected (local created): hints include git output, remote not changed / new local branch removed again, and retry' ($mrrRejectCreated.Threw -and (Get-ThrownHintText $mrrRejectCreated) -match 'git said:' -and (Get-ThrownHintText $mrrRejectCreated) -match 'The remote branch was not changed \(another commit may have landed, or the login/network failed\); the new local branch was removed again\.' -and (Get-ThrownHintText $mrrRejectCreated) -match 'Run the merge again after checking the remote branch') (Get-ThrownHintText $mrrRejectCreated)
+    Test-Check 'merge-remote push rejected (local created): local target removed again, local refs unchanged' ((Get-RefCommit -RepoPath $mrrCase.BranchRepo -Ref 'refs/heads/ctarget') -eq '' -and (Get-LocalRefsText -RepoPath $mrrCase.BranchRepo) -eq $mrrLocalsBefore)
+    Test-Check 'merge-remote push rejected (local created): remote target and all remote refs unchanged' ((Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrrCtargetTip -and (Get-RefsText -RepoPath $mrrCase.Remote) -eq $mrrRefsBefore)
+    Assert-MergeCleanup -Label 'merge-remote push rejected (local created)' -Case $mrrCase
+
+    # local target behind -> ff first -> push rejected -> restored to the OLD local tip.
+    Add-LocalBranchAt -BranchRepo $mrrCase.BranchRepo -Branch 'ctarget' -Ref $mrrBaseTip
+    $mrrRejectBehind = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrrCase.BranchRepo -RepoUrl $mrrCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote push rejected (local behind): ExitCode 4 with the push-failed message and restored-to hint' ($mrrRejectBehind.Threw -and $mrrRejectBehind.ExitCode -eq 4 -and $mrrRejectBehind.Message -match "pushing remote branch 'ctarget' failed; the remote branch was not changed" -and (Get-ThrownHintText $mrrRejectBehind) -match 'The remote branch was not changed \(another commit may have landed, or the login/network failed\); the local branch was restored\.') (Get-ThrowDetail $mrrRejectBehind)
+    Test-Check 'merge-remote push rejected (local behind): local target restored to its pre-op tip; remote unchanged' ((Get-BranchTip -RepoPath $mrrCase.BranchRepo -Branch 'ctarget') -eq $mrrBaseTip -and (Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrrCtargetTip -and (Get-RefsText -RepoPath $mrrCase.Remote) -eq $mrrRefsBefore)
+    Assert-MergeCleanup -Label 'merge-remote push rejected (local behind)' -Case $mrrCase
+
+    # local target equal to the remote tip -> merge commit, push rejected -> restored to the old (== remote) tip.
+    # (the previous test restored the local target to the old base tip; move it up to the remote tip)
+    [void](Invoke-FixtureGit -RepoPath $mrrCase.BranchRepo -GitArgs @('branch', '-f', 'ctarget', $mrrCtargetTip))
+    $mrrRejectEqual = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrrCase.BranchRepo -RepoUrl $mrrCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote push rejected (local equal): ExitCode 4 with the push-failed message and restored hint' ($mrrRejectEqual.Threw -and $mrrRejectEqual.ExitCode -eq 4 -and $mrrRejectEqual.Message -match "pushing remote branch 'ctarget' failed; the remote branch was not changed" -and (Get-ThrownHintText $mrrRejectEqual) -match 'the local branch was restored\.') (Get-ThrowDetail $mrrRejectEqual)
+    Test-Check 'merge-remote push rejected (local equal): local target restored to the old (remote) tip, no beta.txt; remote unchanged' ((Get-BranchTip -RepoPath $mrrCase.BranchRepo -Branch 'ctarget') -eq $mrrCtargetTip -and (Get-BranchFile -RepoPath $mrrCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq '' -and (Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrrCtargetTip -and (Get-RefsText -RepoPath $mrrCase.Remote) -eq $mrrRefsBefore)
+    Assert-MergeCleanup -Label 'merge-remote push rejected (local equal)' -Case $mrrCase
+    Test-Check 'merge-remote push rejected: non-target remote refs unchanged' ((Get-RefsTextExcept -RepoPath $mrrCase.Remote -Exclude @('ctarget')) -eq $mrrOtherBefore)
+
+    # BranchOps merge-remote push rejection: exit 4, ERROR + hints, local restored, remote unchanged.
+    $mrrOpsRun = Invoke-Ops -Case $mrrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta')
+    Test-Check 'ops merge-remote push rejected: exits 4 with ERROR and the push-failed message' ($mrrOpsRun.ExitCode -eq 4 -and $mrrOpsRun.Output -match '(?m)^ERROR: ' -and $mrrOpsRun.Output -match "pushing remote branch 'ctarget' failed; the remote branch was not changed") ('exit=' + $mrrOpsRun.ExitCode + ' output=' + (Get-ShortText $mrrOpsRun.Output))
+    Test-Check 'ops merge-remote push rejected: prints git-said and remote-not-changed hints' ($mrrOpsRun.Output -match '  - git said:' -and $mrrOpsRun.Output -match 'The remote branch was not changed \(another commit may have landed, or the login/network failed\); the local branch was restored\.' -and $mrrOpsRun.Output -match '  - Run the merge again after checking the remote branch')
+    Test-Check 'ops merge-remote push rejected: local target restored and remote unchanged' ((Get-BranchTip -RepoPath $mrrCase.BranchRepo -Branch 'ctarget') -eq $mrrCtargetTip -and (Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget') -eq $mrrCtargetTip -and (Get-RefsText -RepoPath $mrrCase.Remote) -eq $mrrRefsBefore)
+    Test-Check 'ops merge-remote push rejected: no success lines are printed' (-not ($mrrOpsRun.Output -match 'remote branch .* updated:') -and -not ($mrrOpsRun.Output -match 'only remote branch'))
+    [void](Invoke-FixtureGit -RepoPath $mrrCase.Remote -GitArgs @('config', '--unset', 'receive.maxInputSize'))
+    $mrrAfterUnset = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $mrrCase.BranchRepo -RepoUrl $mrrCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+    Test-Check 'merge-remote after the remote accepts pushes again: succeeds and updates remote + local' (-not $mrrAfterUnset.Threw -and [string]$mrrAfterUnset.Result.OldRemoteTip -eq $mrrCtargetTip -and [string]$mrrAfterUnset.Result.NewRemoteTip -ne $mrrCtargetTip -and (Get-RefCommit -RepoPath $mrrCase.Remote -Ref 'refs/heads/ctarget') -eq [string]$mrrAfterUnset.Result.NewRemoteTip -and (Get-BranchTip -RepoPath $mrrCase.BranchRepo -Branch 'ctarget') -eq [string]$mrrAfterUnset.Result.NewRemoteTip -and (Get-BranchFile -RepoPath $mrrCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq 'beta content') (Get-ThrowDetail $mrrAfterUnset)
+    Assert-MergeCleanup -Label 'merge-remote after push rejection' -Case $mrrCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 BranchOps push: human output, JSON, exit codes 0/2/4'
+    # =======================================================================
+    $opbCase = New-WriteCase 'ops-push'
+    $opbBaseTip = Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/2022'
+    [void](Invoke-LibCreate -Case $opbCase -Name 'seed' -From '2022')
+    Add-LocalBranchAt -BranchRepo $opbCase.BranchRepo -Branch 'ops-create' -Ref $opbBaseTip
+    Add-LocalCommit -BranchRepo $opbCase.BranchRepo -Branch 'ops-create' -FilePath 'ops-create.txt' -Content 'ops create content' -Message 'ops create commit'
+    $opbCreateTip = Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-create'
+
+    $opbCreateRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-create')
+    Test-Check 'ops push create: exits 0 and creates the remote branch' ($opbCreateRun.ExitCode -eq 0 -and (Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-create') -eq $opbCreateTip) ('exit=' + $opbCreateRun.ExitCode + ' output=' + (Get-ShortText $opbCreateRun.Output))
+    Test-Check "ops push create: single line 'created remote branch ... at <12> (pushed local branch ...)'" ($opbCreateRun.Output -match "(?m)^created remote branch 'ops-create' at [0-9a-f]{12} \(pushed local branch 'ops-create'\)") (Get-ShortText $opbCreateRun.Output)
+    Test-Check 'ops push create: no local-only note and no create/merge lines' (-not ($opbCreateRun.Output -match 'local only:') -and -not ($opbCreateRun.Output -match 'created local branch') -and -not ($opbCreateRun.Output -match 'source ')) (Get-ShortText $opbCreateRun.Output)
+    Test-Check 'ops push create: remote content matches the local branch' ((Get-RefFile -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-create' -FilePath 'ops-create.txt') -eq 'ops create content')
+
+    # fast-forward update
+    Add-LocalBranchAt -BranchRepo $opbCase.BranchRepo -Branch 'ops-ff' -Ref $opbBaseTip
+    Add-LocalCommit -BranchRepo $opbCase.BranchRepo -Branch 'ops-ff' -FilePath 'ops-ff-one.txt' -Content 'ops ff one' -Message 'ops ff one'
+    $opbFfFirstTip = Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-ff'
+    $opbFfFirstRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-ff')
+    Test-Check 'ops push ff fixture: first upload creates the remote branch' ($opbFfFirstRun.ExitCode -eq 0 -and (Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-ff') -eq $opbFfFirstTip) ('exit=' + $opbFfFirstRun.ExitCode + ' output=' + (Get-ShortText $opbFfFirstRun.Output))
+    Add-LocalCommit -BranchRepo $opbCase.BranchRepo -Branch 'ops-ff' -FilePath 'ops-ff-two.txt' -Content 'ops ff two' -Message 'ops ff two'
+    $opbFfSecondTip = Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-ff'
+    $opbFfRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-ff')
+    Test-Check 'ops push fast-forward: exits 0 and prints old -> new (12 chars each)' ($opbFfRun.ExitCode -eq 0 -and $opbFfRun.Output -match ("(?m)^pushed local branch 'ops-ff' to remote: " + $opbFfFirstTip.Substring(0, 12) + ' -> ' + $opbFfSecondTip.Substring(0, 12))) ('exit=' + $opbFfRun.ExitCode + ' output=' + (Get-ShortText $opbFfRun.Output))
+    Test-Check 'ops push fast-forward: remote moved to the local tip with both files' ((Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-ff') -eq $opbFfSecondTip -and (Get-RefFile -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-ff' -FilePath 'ops-ff-two.txt') -eq 'ops ff two')
+    $opbUpRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-ff')
+    Test-Check "ops push up-to-date: exits 0 and prints 'remote branch ... is already up to date at <12>'" ($opbUpRun.ExitCode -eq 0 -and $opbUpRun.Output -match ("(?m)^remote branch 'ops-ff' is already up to date at " + $opbFfSecondTip.Substring(0, 12))) ('exit=' + $opbUpRun.ExitCode + ' output=' + (Get-ShortText $opbUpRun.Output))
+    Test-Check 'ops push up-to-date: remote unchanged' ((Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/ops-ff') -eq $opbFfSecondTip)
+
+    # push -Json (created then up-to-date)
+    Add-LocalBranchAt -BranchRepo $opbCase.BranchRepo -Branch 'ops-json' -Ref $opbBaseTip
+    Add-LocalCommit -BranchRepo $opbCase.BranchRepo -Branch 'ops-json' -FilePath 'ops-json.txt' -Content 'ops json content' -Message 'ops json commit'
+    $opbJsonTip = Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-json'
+    $opbJsonRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-json') -Json
+    $opbJsonParsed = ConvertFrom-JsonText -Text $opbJsonRun.Output
+    Test-Check 'ops push -Json: exits 0 with parseable JSON only' ($opbJsonRun.ExitCode -eq 0 -and $opbJsonParsed.Ok -and -not ($opbJsonRun.Output -match 'created remote branch')) ('exit=' + $opbJsonRun.ExitCode + ' error=' + $opbJsonParsed.Error + ' output=' + (Get-ShortText $opbJsonRun.Output))
+    if ($opbJsonParsed.Ok) {
+        $pj = $opbJsonParsed.Value
+        Test-Check 'ops push -Json: operation/name/remote_name/remote_url fields' ([string]$pj.operation -eq 'push' -and [string]$pj.name -eq 'ops-json' -and [string]$pj.remote_name -eq 'ops-json' -and [string]$pj.remote_url -eq $opbCase.RemoteUrl) ('operation=' + [string]$pj.operation + ' name=' + [string]$pj.name + ' remote=' + [string]$pj.remote_name)
+        Test-Check 'ops push -Json (created): created true, up_to_date false, empty old tip, new tip = local tip' ([bool]$pj.created -eq $true -and [bool]$pj.up_to_date -eq $false -and [string]$pj.old_remote_tip -eq '' -and [string]$pj.new_tip -eq $opbJsonTip) ('created=' + [string]$pj.created + ' old=' + [string]$pj.old_remote_tip + ' new=' + [string]$pj.new_tip + ' expected=' + $opbJsonTip)
+    } else {
+        Test-Check 'ops push -Json: operation/name/remote_name/remote_url fields' $false $opbJsonParsed.Error
+        Test-Check 'ops push -Json (created): created true, up_to_date false, empty old tip, new tip = local tip' $false $opbJsonParsed.Error
+    }
+    $opbJsonUpRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-json') -Json
+    $opbJsonUpParsed = ConvertFrom-JsonText -Text $opbJsonUpRun.Output
+    Test-Check 'ops push -Json (up-to-date): parseable, created false, up_to_date true, old == new == tip' ($opbJsonUpRun.ExitCode -eq 0 -and $opbJsonUpParsed.Ok -and [bool]$opbJsonUpParsed.Value.created -eq $false -and [bool]$opbJsonUpParsed.Value.up_to_date -eq $true -and [string]$opbJsonUpParsed.Value.old_remote_tip -eq $opbJsonTip -and [string]$opbJsonUpParsed.Value.new_tip -eq $opbJsonTip) ('exit=' + $opbJsonUpRun.ExitCode + ' error=' + $opbJsonUpParsed.Error + ' output=' + (Get-ShortText $opbJsonUpRun.Output))
+
+    # refusals / errors through the CLI
+    $opbRefsBefore = Get-RefsText -RepoPath $opbCase.Remote
+    $opbMissingLocal = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'no-such-local')
+    Test-Check 'ops push missing local: exits 2 with ERROR, the not-exist message and the Create-it-first hint' ($opbMissingLocal.ExitCode -eq 2 -and $opbMissingLocal.Output -match '(?m)^ERROR: ' -and $opbMissingLocal.Output -match "local branch 'no-such-local' does not exist" -and $opbMissingLocal.Output -match '  - Create it first') ('exit=' + $opbMissingLocal.ExitCode + ' output=' + (Get-ShortText $opbMissingLocal.Output))
+    $opbNoName = Invoke-Ops -Case $opbCase -Operation 'push'
+    Test-Check 'ops push without -Name: exits 2 with ERROR and the Pass -Name hint' ($opbNoName.ExitCode -eq 2 -and $opbNoName.Output -match '(?m)^ERROR: ' -and $opbNoName.Output -match 'no local branch was given to upload' -and $opbNoName.Output -match '  - Pass -Name') ('exit=' + $opbNoName.ExitCode + ' output=' + (Get-ShortText $opbNoName.Output))
+
+    Add-LocalBranchAt -BranchRepo $opbCase.BranchRepo -Branch 'beta' -Ref $opbBaseTip
+    $opbBetaRemoteTip = Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/beta'
+    $opbDiverged = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'beta')
+    Test-Check 'ops push divergent local: exits 4 with ERROR and the nothing-was-pushed message' ($opbDiverged.ExitCode -eq 4 -and $opbDiverged.Output -match '(?m)^ERROR: ' -and $opbDiverged.Output -match "cannot push local branch 'beta': remote branch 'beta' has commits that are not in the local branch \(or has diverged\); nothing was pushed") ('exit=' + $opbDiverged.ExitCode + ' output=' + (Get-ShortText $opbDiverged.Output))
+    Test-Check 'ops push divergent local: prints the merge-first and no-force-push hints' ($opbDiverged.Output -match '  - Merge the remote branch into the local branch first' -and $opbDiverged.Output -match '  - No force-push is ever performed')
+    Test-Check 'ops push divergent local: remote branch and all remote refs unchanged' ((Get-RefCommit -RepoPath $opbCase.Remote -Ref 'refs/heads/beta') -eq $opbBetaRemoteTip -and (Get-RefsText -RepoPath $opbCase.Remote) -eq $opbRefsBefore)
+
+    Add-LocalBranchAt -BranchRepo $opbCase.BranchRepo -Branch 'ops-fail' -Ref $opbBaseTip
+    Add-LocalCommit -BranchRepo $opbCase.BranchRepo -Branch 'ops-fail' -FilePath 'ops-fail.txt' -Content 'ops fail content' -Message 'ops fail commit'
+    $opbFailTip = Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-fail'
+    [void](Invoke-FixtureGit -RepoPath $opbCase.Remote -GitArgs @('config', 'receive.maxInputSize', '1'))
+    $opbFailRun = Invoke-Ops -Case $opbCase -Operation 'push' -Extra @('-Name', 'ops-fail')
+    Test-Check 'ops push rejected: exits 4 with ERROR and the push-failed/not-changed message' ($opbFailRun.ExitCode -eq 4 -and $opbFailRun.Output -match '(?m)^ERROR: ' -and $opbFailRun.Output -match "pushing local branch 'ops-fail' failed; the remote branch was not changed") ('exit=' + $opbFailRun.ExitCode + ' output=' + (Get-ShortText $opbFailRun.Output))
+    Test-Check 'ops push rejected: prints git-said and write-access/credentials hints' ($opbFailRun.Output -match '  - git said:' -and $opbFailRun.Output -match '  - Check write access/credentials')
+    Test-Check 'ops push rejected: remote refs unchanged and local branch kept' ((Get-RefsText -RepoPath $opbCase.Remote) -eq $opbRefsBefore -and (Get-BranchTip -RepoPath $opbCase.BranchRepo -Branch 'ops-fail') -eq $opbFailTip)
+    [void](Invoke-FixtureGit -RepoPath $opbCase.Remote -GitArgs @('config', '--unset', 'receive.maxInputSize'))
+
+    # unknown/missing -Operation still exit 2 (not a PowerShell binding error)
+    $opbUnknown = Invoke-Ops -Case $opbCase -Operation 'bogus'
+    Test-Check 'ops unknown -Operation: exits 2 with ERROR and the operation-list hint' ($opbUnknown.ExitCode -eq 2 -and $opbUnknown.Output -match '(?m)^ERROR: ' -and $opbUnknown.Output -match "unknown -Operation: 'bogus'" -and $opbUnknown.Output -match '  - Use -Operation list, create, merge, push or merge-remote') ('exit=' + $opbUnknown.ExitCode + ' output=' + (Get-ShortText $opbUnknown.Output))
+    $opbMissingOp = Invoke-PwshFile -ScriptPath $script:BranchOpsPath -Arguments @('-BranchRepoPath', $opbCase.BranchRepo, '-RepoUrl', $opbCase.RemoteUrl)
+    Test-Check "ops missing -Operation: exits 2 with ERROR unknown -Operation: ''" ($opbMissingOp.ExitCode -eq 2 -and $opbMissingOp.Output -match '(?m)^ERROR: ' -and $opbMissingOp.Output -match "unknown -Operation: ''") ('exit=' + $opbMissingOp.ExitCode + ' output=' + (Get-ShortText $opbMissingOp.Output))
+    Test-OriginUnchanged -Label 'ops push on the shared fixture remote'
+    Assert-MergeCleanup -Label 'ops push' -Case $opbCase
+
+    # =======================================================================
+    Test-Section 'v0.0029 BranchOps merge-remote: human output, JSON, exit codes 0/2/4'
+    # =======================================================================
+    $omrCase = New-WriteCase 'ops-merge-remote'
+    $omrBaseTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/2022'
+    $omrCtargetTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/ctarget'
+    $omrFftTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/fft'
+    $omrFfsTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/ffs'
+    $omrMtargetTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/mtarget'
+    $omrJtargetTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/jtarget'
+    $omrItargetTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/itarget'
+    $omrAtargetTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/atarget'
+    $omrDeltaTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/delta'
+    $omrOtherBefore = Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('ctarget')
+
+    $omrRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta,gamma')
+    $omrNewTip = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/ctarget'
+    Test-Check 'ops merge-remote clean: exits 0 and updates the remote target' ($omrRun.ExitCode -eq 0 -and $omrNewTip -ne $omrCtargetTip -and $omrNewTip -ne '') ('exit=' + $omrRun.ExitCode + ' output=' + (Get-ShortText $omrRun.Output))
+    Test-Check "ops merge-remote clean: per-source merged lines" ($omrRun.Output -match "source 'beta': merged" -and $omrRun.Output -match "source 'gamma': merged")
+    Test-Check "ops merge-remote clean: summary and merged list" ($omrRun.Output -match "merged 2 source\(s\) into remote branch 'ctarget' \(0 already up to date\)" -and $omrRun.Output -match '  merged: beta gamma') (Get-ShortText $omrRun.Output)
+    Test-Check "ops merge-remote clean: prints 'remote branch ... updated: old -> new' (12 chars)" ($omrRun.Output -match ("remote branch 'ctarget' updated: " + $omrCtargetTip.Substring(0, 12) + ' -> ' + $omrNewTip.Substring(0, 12))) (Get-ShortText $omrRun.Output)
+    Test-Check "ops merge-remote clean: prints 'local branch 'ctarget' now at <12>' and the only-pushed line" ($omrRun.Output -match ("local branch 'ctarget' now at " + $omrNewTip.Substring(0, 12)) -and $omrRun.Output -match "only remote branch 'ctarget' was pushed \(nothing else was changed\)\.") (Get-ShortText $omrRun.Output)
+    Test-Check 'ops merge-remote clean: no local-only note, no ERROR, no per-source already-up-to-date lines' (-not ($omrRun.Output -match 'local only:') -and -not ($omrRun.Output -match '(?m)^ERROR: ') -and -not ($omrRun.Output -match "source '.*': already up to date"))
+    Test-Check 'ops merge-remote clean: local target created at the new remote tip with content from all sources' ((Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'ctarget') -eq $omrNewTip -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'ctarget' -FilePath 'beta.txt') -eq 'beta content' -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'ctarget' -FilePath 'gamma.txt') -eq 'gamma content' -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'ctarget' -FilePath 'ctarget.txt') -eq 'ctarget content')
+    Test-Check 'ops merge-remote clean: two merge commits; other remote refs unchanged' ((Get-MergeCommitCount -RepoPath $omrCase.BranchRepo -Ref 'refs/heads/ctarget') -eq 2 -and (Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('ctarget')) -eq $omrOtherBefore)
+    Assert-MergeCleanup -Label 'ops merge-remote clean' -Case $omrCase
+
+    $omrUp = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta,gamma')
+    Test-Check "ops merge-remote up-to-date: exits 0 with per-source 'already up to date' lines" ($omrUp.ExitCode -eq 0 -and $omrUp.Output -match "source 'beta': already up to date" -and $omrUp.Output -match "source 'gamma': already up to date") ('exit=' + $omrUp.ExitCode + ' output=' + (Get-ShortText $omrUp.Output))
+    Test-Check "ops merge-remote up-to-date: summary '0 merged / 2 up to date' and list" ($omrUp.Output -match "merged 0 source\(s\) into remote branch 'ctarget' \(2 already up to date\)" -and $omrUp.Output -match '  already up to date: beta gamma') (Get-ShortText $omrUp.Output)
+    Test-Check 'ops merge-remote up-to-date: prints already-up-to-date line, local line and only-pushed line' ($omrUp.Output -match ("remote branch 'ctarget' is already up to date at " + $omrNewTip.Substring(0, 12)) -and $omrUp.Output -match ("local branch 'ctarget' now at " + $omrNewTip.Substring(0, 12)) -and $omrUp.Output -match "only remote branch 'ctarget' was pushed") (Get-ShortText $omrUp.Output)
+    Test-Check 'ops merge-remote up-to-date: remote and local unchanged, no new merge commit; other remote refs unchanged' ((Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/ctarget') -eq $omrNewTip -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'ctarget') -eq $omrNewTip -and (Get-MergeCommitCount -RepoPath $omrCase.BranchRepo -Ref 'refs/heads/ctarget') -eq 2 -and (Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('ctarget')) -eq $omrOtherBefore)
+    Assert-MergeCleanup -Label 'ops merge-remote up-to-date' -Case $omrCase
+
+    $omrFfRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'fft', '-Merge', 'ffs')
+    Test-Check 'ops merge-remote fast-forward: exits 0; source merged; remote updated old base -> source tip; local now at source tip' ($omrFfRun.ExitCode -eq 0 -and $omrFfRun.Output -match "source 'ffs': merged" -and $omrFfRun.Output -match "merged 1 source\(s\) into remote branch 'fft' \(0 already up to date\)" -and $omrFfRun.Output -match ("remote branch 'fft' updated: " + $omrFftTip.Substring(0, 12) + ' -> ' + $omrFfsTip.Substring(0, 12)) -and $omrFfRun.Output -match ("local branch 'fft' now at " + $omrFfsTip.Substring(0, 12))) ('exit=' + $omrFfRun.ExitCode + ' output=' + (Get-ShortText $omrFfRun.Output))
+    Test-Check 'ops merge-remote fast-forward: remote and local fft at the ffs tip, no merge commit' ((Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/fft') -eq $omrFfsTip -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'fft') -eq $omrFfsTip -and (Get-MergeCommitCount -RepoPath $omrCase.BranchRepo -Ref 'refs/heads/fft') -eq 0)
+    Assert-MergeCleanup -Label 'ops merge-remote fast-forward' -Case $omrCase
+
+    $omrOriginRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'origin/mtarget', '-Merge', 'origin/delta,beta')
+    $omrMtargetNew = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/mtarget'
+    Test-Check 'ops merge-remote origin/ prefixes: exits 0, strips target and sources, updates mtarget' ($omrOriginRun.ExitCode -eq 0 -and $omrOriginRun.Output -match "source 'delta': merged" -and $omrOriginRun.Output -match "source 'beta': merged" -and $omrOriginRun.Output -match "merged 2 source\(s\) into remote branch 'mtarget' \(0 already up to date\)" -and $omrOriginRun.Output -match ("remote branch 'mtarget' updated: " + $omrMtargetTip.Substring(0, 12) + ' -> ' + $omrMtargetNew.Substring(0, 12)) -and $omrOriginRun.Output -match "only remote branch 'mtarget' was pushed") ('exit=' + $omrOriginRun.ExitCode + ' output=' + (Get-ShortText $omrOriginRun.Output))
+    Test-Check 'ops merge-remote origin/ prefixes: local mtarget at new tip with delta+beta content' ($omrMtargetNew -ne $omrMtargetTip -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'mtarget') -eq $omrMtargetNew -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'mtarget' -FilePath 'delta.txt') -eq 'delta content' -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'mtarget' -FilePath 'beta.txt') -eq 'beta content')
+    Assert-MergeCleanup -Label 'ops merge-remote origin/' -Case $omrCase
+
+    # refusals through the CLI
+    $omrRefsBefore = Get-RefsText -RepoPath $omrCase.Remote
+    $omrLocalsBefore = Get-LocalRefsText -RepoPath $omrCase.BranchRepo
+    $omrSelf = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'ctarget')
+    Test-Check 'ops merge-remote self-source: exits 2 with ERROR and the into-itself message' ($omrSelf.ExitCode -eq 2 -and $omrSelf.Output -match '(?m)^ERROR: ' -and $omrSelf.Output -match "cannot merge remote branch 'ctarget' into itself") ('exit=' + $omrSelf.ExitCode + ' output=' + (Get-ShortText $omrSelf.Output))
+    $omrMissingTarget = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'no-such-remote', '-Merge', 'beta')
+    Test-Check 'ops merge-remote missing target: exits 4 with ERROR, the not-found message and the check-name hint' ($omrMissingTarget.ExitCode -eq 4 -and $omrMissingTarget.Output -match '(?m)^ERROR: ' -and $omrMissingTarget.Output -match "remote branch 'no-such-remote' was not found in" -and $omrMissingTarget.Output -match '  - Check the branch name') ('exit=' + $omrMissingTarget.ExitCode + ' output=' + (Get-ShortText $omrMissingTarget.Output))
+    $omrMissingSource = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta,no-such-source')
+    Test-Check 'ops merge-remote missing source: exits 4 with ERROR and the not-found message' ($omrMissingSource.ExitCode -eq 4 -and $omrMissingSource.Output -match '(?m)^ERROR: ' -and $omrMissingSource.Output -match "remote branch 'no-such-source' was not found in") ('exit=' + $omrMissingSource.ExitCode + ' output=' + (Get-ShortText $omrMissingSource.Output))
+    $omrNoSources = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget')
+    Test-Check 'ops merge-remote without -Merge: exits 2 with ERROR and the Pass -Merge hint' ($omrNoSources.ExitCode -eq 2 -and $omrNoSources.Output -match '(?m)^ERROR: ' -and $omrNoSources.Output -match 'no source branch was given to merge' -and $omrNoSources.Output -match '  - Pass -Merge') ('exit=' + $omrNoSources.ExitCode + ' output=' + (Get-ShortText $omrNoSources.Output))
+    $omrNoTarget = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Merge', 'beta')
+    Test-Check 'ops merge-remote without -Target: exits 2 with ERROR and the Pass -Target hint' ($omrNoTarget.ExitCode -eq 2 -and $omrNoTarget.Output -match '(?m)^ERROR: ' -and $omrNoTarget.Output -match 'no target remote branch was given' -and $omrNoTarget.Output -match '  - Pass -Target') ('exit=' + $omrNoTarget.ExitCode + ' output=' + (Get-ShortText $omrNoTarget.Output))
+    Test-Check 'ops merge-remote refusals: remote and local refs unchanged' ((Get-RefsText -RepoPath $omrCase.Remote) -eq $omrRefsBefore -and (Get-LocalRefsText -RepoPath $omrCase.BranchRepo) -eq $omrLocalsBefore)
+
+    # conflict through the CLI: local target exists (equals remote tip) -> restored, remote unchanged.
+    $omrConflict = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'rc_a,rc_b')
+    Test-Check 'ops merge-remote conflict: exits 4 with ERROR and the remote-branch/NOTHING-was-pushed message' ($omrConflict.ExitCode -eq 4 -and $omrConflict.Output -match '(?m)^ERROR: ' -and $omrConflict.Output -match "auto-merge failed for source 'rc_b' into remote branch 'ctarget' \(conflict or merge error\); NOTHING was pushed") ('exit=' + $omrConflict.ExitCode + ' output=' + (Get-ShortText $omrConflict.Output))
+    Test-Check "ops merge-remote conflict: prints git-said and 'remote branch ... NOT changed ... local branch restored to <12>' hints" ($omrConflict.Output -match '  - git said:' -and $omrConflict.Output -match ("The remote branch 'ctarget' was NOT changed \(nothing was pushed\); local branch 'ctarget' was restored to " + $omrNewTip.Substring(0, 12) + '\.')) (Get-ShortText $omrConflict.Output)
+    Test-Check 'ops merge-remote conflict: no success lines and remote/local target unchanged' (-not ($omrConflict.Output -match 'remote branch .* updated:') -and -not ($omrConflict.Output -match 'only remote branch') -and (Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/ctarget') -eq $omrNewTip -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'ctarget') -eq $omrNewTip -and (Get-RefsText -RepoPath $omrCase.Remote) -eq $omrRefsBefore -and (Get-LocalRefsText -RepoPath $omrCase.BranchRepo) -eq $omrLocalsBefore)
+    Assert-MergeCleanup -Label 'ops merge-remote conflict' -Case $omrCase
+
+    # local target ahead of the remote -> exit 2 refusal with push-first hints.
+    Add-LocalBranchFromRemote -BranchRepo $omrCase.BranchRepo -Branch 'atarget' -RemoteBranch 'atarget'
+    Add-LocalCommit -BranchRepo $omrCase.BranchRepo -Branch 'atarget' -FilePath 'local-atarget.txt' -Content 'local atarget content' -Message 'atarget local commit'
+    $omrAtargetLocalTip = Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'atarget'
+    $omrAheadRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'atarget', '-Merge', 'beta')
+    Test-Check 'ops merge-remote local ahead: exits 2 with ERROR and the ahead/diverged message' ($omrAheadRun.ExitCode -eq 2 -and $omrAheadRun.Output -match '(?m)^ERROR: ' -and $omrAheadRun.Output -match "local branch 'atarget' has commits that are not on the remote branch 'atarget' \(or has diverged\); nothing was changed") ('exit=' + $omrAheadRun.ExitCode + ' output=' + (Get-ShortText $omrAheadRun.Output))
+    Test-Check 'ops merge-remote local ahead: prints the upload-first and never-force-push hints; local/remote unchanged' ($omrAheadRun.Output -match "  - Upload it first \(BranchOps\.ps1 -Operation push -Name 'atarget'\), or move/delete the local branch\." -and $omrAheadRun.Output -match '  - The remote merge uses the remote branch as its base; it never force-pushes\.' -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'atarget') -eq $omrAtargetLocalTip -and (Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/atarget') -eq $omrAtargetTip)
+    Assert-MergeCleanup -Label 'ops merge-remote local ahead' -Case $omrCase
+
+    # merge-remote -Json
+    $omrOtherBeforeJson = Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('jtarget')
+    $omrJsonRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'jtarget', '-Merge', 'beta,gamma') -Json
+    $omrJsonParsed = ConvertFrom-JsonText -Text $omrJsonRun.Output
+    $omrJtargetNew = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/jtarget'
+    Test-Check 'ops merge-remote -Json: exits 0 with parseable JSON only' ($omrJsonRun.ExitCode -eq 0 -and $omrJsonParsed.Ok -and -not ($omrJsonRun.Output -match 'merged 2 source') -and -not ($omrJsonRun.Output -match 'only remote branch')) ('exit=' + $omrJsonRun.ExitCode + ' error=' + $omrJsonParsed.Error + ' output=' + (Get-ShortText $omrJsonRun.Output))
+    if ($omrJsonParsed.Ok) {
+        $mj = $omrJsonParsed.Value
+        Test-Check 'ops merge-remote -Json: operation merge_remote, target and remote_url fields' ([string]$mj.operation -eq 'merge_remote' -and [string]$mj.target -eq 'jtarget' -and [string]$mj.remote_url -eq $omrCase.RemoteUrl) ('operation=' + [string]$mj.operation + ' target=' + [string]$mj.target)
+        Test-Check 'ops merge-remote -Json: old/new remote tips, old local empty, local tip and local_name' ([string]$mj.old_remote_tip -eq $omrJtargetTip -and [string]$mj.new_remote_tip -eq $omrJtargetNew -and [string]$mj.new_remote_tip -ne [string]$mj.old_remote_tip -and [string]$mj.old_local_tip -eq '' -and [string]$mj.local_tip -eq $omrJtargetNew -and [string]$mj.local_name -eq 'jtarget' -and [bool]$mj.created_local -eq $true) ('oldRemote=' + [string]$mj.old_remote_tip + ' newRemote=' + [string]$mj.new_remote_tip + ' oldLocal=' + [string]$mj.old_local_tip + ' created=' + [string]$mj.created_local)
+        Test-Check 'ops merge-remote -Json: merged/up_to_date arrays' (((@($mj.merged) -join '|') -eq 'beta|gamma') -and @($mj.up_to_date).Count -eq 0) ('merged=' + (@($mj.merged) -join ',') + ' uptodate=' + (@($mj.up_to_date) -join ','))
+    } else {
+        Test-Check 'ops merge-remote -Json: operation merge_remote, target and remote_url fields' $false $omrJsonParsed.Error
+        Test-Check 'ops merge-remote -Json: old/new remote tips, old local empty, local tip and local_name' $false $omrJsonParsed.Error
+        Test-Check 'ops merge-remote -Json: merged/up_to_date arrays' $false $omrJsonParsed.Error
+    }
+    Test-Check 'ops merge-remote -Json: remote and local jtarget at the new tip; other remote refs unchanged' ($omrJtargetNew -ne $omrJtargetTip -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'jtarget') -eq $omrJtargetNew -and (Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('jtarget')) -eq $omrOtherBeforeJson)
+    Assert-MergeCleanup -Label 'ops merge-remote JSON' -Case $omrCase
+
+    # missing identity through the CLI: local target created then removed, remote unchanged.
+    $omrLocalsBeforeIdent = Get-LocalRefsText -RepoPath $omrCase.BranchRepo
+    Clear-TestIdentity
+    try {
+        $omrIdentRun = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'itarget', '-Merge', 'beta')
+    } finally {
+        Set-TestIdentity
+    }
+    Test-Check 'ops merge-remote without git identity: exits 4 with ERROR and the clear identity message' ($omrIdentRun.ExitCode -eq 4 -and $omrIdentRun.Output -match '(?m)^ERROR: ' -and $omrIdentRun.Output -match 'git author identity is not configured') ('exit=' + $omrIdentRun.ExitCode + ' output=' + (Get-ShortText $omrIdentRun.Output))
+    Test-Check 'ops merge-remote without git identity: prints the configure-user.name hint' ($omrIdentRun.Output -match '  - Set them once with: git config --global user\.name')
+    Test-Check 'ops merge-remote without git identity: local itarget removed, remote itarget and local refs unchanged' ((Get-RefCommit -RepoPath $omrCase.BranchRepo -Ref 'refs/heads/itarget') -eq '' -and (Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/itarget') -eq $omrItargetTip -and (Get-LocalRefsText -RepoPath $omrCase.BranchRepo) -eq $omrLocalsBeforeIdent)
+    Assert-MergeCleanup -Label 'ops merge-remote identity' -Case $omrCase
+
+    # worktree guard through the CLI; works after removal.
+    Add-LocalBranchFromRemote -BranchRepo $omrCase.BranchRepo -Branch 'delta' -RemoteBranch 'delta'
+    $omrWtUserPath = Join-Path $omrCase.Dir 'user-worktree'
+    [void](Invoke-FixtureGit -RepoPath $omrCase.BranchRepo -GitArgs @('worktree', 'add', '--quiet', $omrWtUserPath, 'delta'))
+    $omrWtGuard = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'delta', '-Merge', 'gamma')
+    Test-Check 'ops merge-remote worktree guard: exits 2 with ERROR, the checked-out message and worktree path' ($omrWtGuard.ExitCode -eq 2 -and $omrWtGuard.Output -match '(?m)^ERROR: ' -and $omrWtGuard.Output -match "local branch 'delta' is checked out in another worktree" -and $omrWtGuard.Output -match [regex]::Escape($omrWtUserPath)) ('exit=' + $omrWtGuard.ExitCode + ' output=' + (Get-ShortText $omrWtGuard.Output))
+    Test-Check 'ops merge-remote worktree guard: prints the Nothing-was-changed hint; remote delta and worktree unchanged' ($omrWtGuard.Output -match '  - Nothing was changed\.' -and (Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/delta') -eq $omrDeltaTip -and (Get-GitText -RepoPath $omrWtUserPath -GitArgs @('symbolic-ref', '--short', 'HEAD')) -eq 'delta' -and @(Get-WorktreePaths -RepoPath $omrCase.BranchRepo).Count -eq 2)
+    [void](Invoke-FixtureGit -RepoPath $omrCase.BranchRepo -GitArgs @('worktree', 'remove', '--force', $omrWtUserPath))
+    $omrDeltaOtherBefore = Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('delta')
+    $omrWtAfter = Invoke-Ops -Case $omrCase -Operation 'merge-remote' -Extra @('-Target', 'delta', '-Merge', 'gamma')
+    $omrDeltaNew = Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/delta'
+    Test-Check 'ops merge-remote worktree guard: merge succeeds after removal; remote and local delta updated' ($omrWtAfter.ExitCode -eq 0 -and $omrDeltaNew -ne $omrDeltaTip -and (Get-RefCommit -RepoPath $omrCase.Remote -Ref 'refs/heads/delta') -eq $omrDeltaNew -and (Get-BranchTip -RepoPath $omrCase.BranchRepo -Branch 'delta') -eq $omrDeltaNew -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'delta' -FilePath 'gamma.txt') -eq 'gamma content' -and (Get-BranchFile -RepoPath $omrCase.BranchRepo -Branch 'delta' -FilePath 'delta.txt') -eq 'delta content') ('exit=' + $omrWtAfter.ExitCode + ' output=' + (Get-ShortText $omrWtAfter.Output))
+    Test-Check 'ops merge-remote worktree guard: other remote refs unchanged' ((Get-RefsTextExcept -RepoPath $omrCase.Remote -Exclude @('delta')) -eq $omrDeltaOtherBefore)
+    Assert-MergeCleanup -Label 'ops merge-remote worktree guard' -Case $omrCase
+    Test-OriginUnchanged -Label 'ops merge-remote on the shared fixture remote'
+
+    # =======================================================================
+    Test-Section 'v0.0029 BranchOps create -Push: create + upload, JSON, local kept on push failure, remote collision'
+    # =======================================================================
+    $ocpCase = New-WriteCase 'ops-create-push'
+    $ocpBaseTip = Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/2022'
+    $ocpOtherBefore = Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote')
+    $ocpRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'new-remote', '-Base', '2022', '-Merge', 'beta', '-Push')
+    $ocpLocalTip = Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'new-remote'
+    $ocpRemoteTip = Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/new-remote'
+    Test-Check 'ops create -Push: exits 0, creates the local branch and the remote branch at the same tip' ($ocpRun.ExitCode -eq 0 -and $ocpLocalTip -ne '' -and $ocpRemoteTip -eq $ocpLocalTip -and $ocpLocalTip -ne $ocpBaseTip) ('exit=' + $ocpRun.ExitCode + ' local=' + $ocpLocalTip + ' remote=' + $ocpRemoteTip + ' output=' + (Get-ShortText $ocpRun.Output))
+    Test-Check "ops create -Push: prints the create lines (created local branch, source merged, summary) and suppresses the local-only line" ($ocpRun.Output -match "created local branch 'new-remote' at [0-9a-f]{12} \(base: remote 2022 @ [0-9a-f]{8}\)" -and $ocpRun.Output -match "source 'beta': merged" -and $ocpRun.Output -match "merged 1 source\(s\) into new branch 'new-remote' \(0 already up to date\)" -and -not ($ocpRun.Output -match 'local only:')) (Get-ShortText $ocpRun.Output)
+    Test-Check "ops create -Push: prints 'created remote branch new-remote at <12> (pushed local branch new-remote)'" ($ocpRun.Output -match ("created remote branch 'new-remote' at " + $ocpLocalTip.Substring(0, 12) + " \(pushed local branch 'new-remote'\)")) (Get-ShortText $ocpRun.Output)
+    Test-Check 'ops create -Push: create output is printed before the push output' ($ocpRun.Output.IndexOf("created local branch 'new-remote'") -ge 0 -and $ocpRun.Output.IndexOf("created remote branch 'new-remote'") -gt $ocpRun.Output.IndexOf("created local branch 'new-remote'"))
+    Test-Check 'ops create -Push: remote content includes the merged source and base' ((Get-RefFile -RepoPath $ocpCase.Remote -Ref 'refs/heads/new-remote' -FilePath 'beta.txt') -eq 'beta content' -and (Get-RefFile -RepoPath $ocpCase.Remote -Ref 'refs/heads/new-remote' -FilePath 'base.txt') -eq 'base content')
+    Test-Check 'ops create -Push: only the new remote branch was added; other remote refs unchanged' ((Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote')) -eq $ocpOtherBefore)
+    Test-NoUpstream -Label 'ops create -Push new-remote' -RepoPath $ocpCase.BranchRepo -Branch 'new-remote'
+    Assert-MergeCleanup -Label 'ops create -Push' -Case $ocpCase
+
+    # create -Push without merges: local branch at the base tip, remote created at the same tip.
+    $ocpOtherBefore2 = Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote', 'push-only')
+    $ocpPushOnlyRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'push-only', '-Base', '2022', '-Push')
+    Test-Check 'ops create -Push without merges: exits 0; local and remote at the base tip' ($ocpPushOnlyRun.ExitCode -eq 0 -and (Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'push-only') -eq $ocpBaseTip -and (Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/push-only') -eq $ocpBaseTip) ('exit=' + $ocpPushOnlyRun.ExitCode + ' output=' + (Get-ShortText $ocpPushOnlyRun.Output))
+    Test-Check 'ops create -Push without merges: prints the create line then the created-remote line, with no local-only line' ($ocpPushOnlyRun.Output -match "created local branch 'push-only' at " -and -not ($ocpPushOnlyRun.Output -match 'local only:') -and $ocpPushOnlyRun.Output -match "created remote branch 'push-only' at " -and $ocpPushOnlyRun.Output.IndexOf("created remote branch 'push-only'") -gt $ocpPushOnlyRun.Output.IndexOf("created local branch 'push-only'"))
+    Test-Check 'ops create -Push without merges: remote content is the base; other refs unchanged' ((Get-RefFile -RepoPath $ocpCase.Remote -Ref 'refs/heads/push-only' -FilePath 'base.txt') -eq 'base content' -and (Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote', 'push-only')) -eq $ocpOtherBefore2)
+    Assert-MergeCleanup -Label 'ops create -Push without merges' -Case $ocpCase
+
+    # create -Push -Json: create payload plus a combined push object.
+    $ocpOtherBeforeJson = Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote', 'push-only', 'json-remote')
+    $ocpJsonRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'json-remote', '-Base', '2022', '-Merge', 'beta', '-Push') -Json
+    $ocpJsonParsed = ConvertFrom-JsonText -Text $ocpJsonRun.Output
+    $ocpJsonLocalTip = Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'json-remote'
+    $ocpJsonRemoteTip = Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/json-remote'
+    Test-Check 'ops create -Push -Json: exits 0 with parseable JSON only' ($ocpJsonRun.ExitCode -eq 0 -and $ocpJsonParsed.Ok -and -not ($ocpJsonRun.Output -match 'created local branch') -and -not ($ocpJsonRun.Output -match 'created remote branch')) ('exit=' + $ocpJsonRun.ExitCode + ' error=' + $ocpJsonParsed.Error + ' output=' + (Get-ShortText $ocpJsonRun.Output))
+    if ($ocpJsonParsed.Ok) {
+        $cj = $ocpJsonParsed.Value
+        Test-Check 'ops create -Push -Json: create fields still present (operation/name/base/base_kind/tip/merged)' ([string]$cj.operation -eq 'create' -and [string]$cj.name -eq 'json-remote' -and [string]$cj.base -eq '2022' -and [string]$cj.base_kind -eq 'remote' -and [string]$cj.base_commit -eq $ocpBaseTip -and [string]$cj.tip -eq $ocpJsonLocalTip -and (@($cj.merged) -join '|') -eq 'beta') ('operation=' + [string]$cj.operation + ' tip=' + [string]$cj.tip + ' merged=' + (@($cj.merged) -join ','))
+        Test-Check 'ops create -Push -Json: combined push object (name/remote_name/remote_url/created/up_to_date/old/new)' ([string]$cj.push.name -eq 'json-remote' -and [string]$cj.push.remote_name -eq 'json-remote' -and [string]$cj.push.remote_url -eq $ocpCase.RemoteUrl -and [bool]$cj.push.created -eq $true -and [bool]$cj.push.up_to_date -eq $false -and [string]$cj.push.old_remote_tip -eq '' -and [string]$cj.push.new_tip -eq $ocpJsonLocalTip) ('push.name=' + [string]$cj.push.name + ' created=' + [string]$cj.push.created + ' new=' + [string]$cj.push.new_tip)
+    } else {
+        Test-Check 'ops create -Push -Json: create fields still present (operation/name/base/base_kind/tip/merged)' $false $ocpJsonParsed.Error
+        Test-Check 'ops create -Push -Json: combined push object (name/remote_name/remote_url/created/up_to_date/old/new)' $false $ocpJsonParsed.Error
+    }
+    Test-Check 'ops create -Push -Json: remote branch exists at the local tip; other remote refs unchanged' ($ocpJsonRemoteTip -eq $ocpJsonLocalTip -and $ocpJsonLocalTip -ne '' -and (Get-RefsTextExcept -RepoPath $ocpCase.Remote -Exclude @('new-remote', 'push-only', 'json-remote')) -eq $ocpOtherBeforeJson)
+    Assert-MergeCleanup -Label 'ops create -Push JSON' -Case $ocpCase
+
+    # remote-name collision still refuses before anything is created or pushed.
+    $ocpRefsBeforeCollision = Get-RefsText -RepoPath $ocpCase.Remote
+    $ocpCollision = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'beta', '-Base', '2022', '-Push')
+    Test-Check 'ops create -Push remote collision: exits 2 with ERROR and the remote-already-exists message' ($ocpCollision.ExitCode -eq 2 -and $ocpCollision.Output -match '(?m)^ERROR: ' -and $ocpCollision.Output -match "a remote branch named 'beta' already exists") ('exit=' + $ocpCollision.ExitCode + ' output=' + (Get-ShortText $ocpCollision.Output))
+    Test-Check 'ops create -Push remote collision: hint suggests another name; no local beta; remote refs unchanged' ($ocpCollision.Output -match '  - Choose another local name' -and (Get-RefCommit -RepoPath $ocpCase.BranchRepo -Ref 'refs/heads/beta') -eq '' -and (Get-RefsText -RepoPath $ocpCase.Remote) -eq $ocpRefsBeforeCollision)
+
+    # push failure: local branch is kept, remote branch is not created, exit 4 with the created-locally message.
+    [void](Invoke-FixtureGit -RepoPath $ocpCase.Remote -GitArgs @('config', 'receive.maxInputSize', '1'))
+    $ocpRefsBeforeFail = Get-RefsText -RepoPath $ocpCase.Remote
+    $ocpFailRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'push-fail-local', '-Base', '2022', '-Merge', 'beta', '-Push')
+    $ocpFailLocalTip = Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'push-fail-local'
+    Test-Check 'ops create -Push push failure: exits 4 and prints the created-locally ERROR line' ($ocpFailRun.ExitCode -eq 4 -and $ocpFailRun.Output -match "(?m)^ERROR: local branch 'push-fail-local' was created locally, but the push failed; the remote branch was not created/changed") ('exit=' + $ocpFailRun.ExitCode + ' output=' + (Get-ShortText $ocpFailRun.Output))
+    Test-Check 'ops create -Push push failure: the local create output was printed first (created local branch, source merged, no local-only line)' ($ocpFailRun.Output -match "created local branch 'push-fail-local' at [0-9a-f]{12} \(base: remote 2022 @ [0-9a-f]{8}\)" -and $ocpFailRun.Output -match "source 'beta': merged" -and -not ($ocpFailRun.Output -match 'local only:') -and $ocpFailRun.Output.IndexOf("created local branch 'push-fail-local'") -lt $ocpFailRun.Output.IndexOf('ERROR: local branch'))
+    Test-Check 'ops create -Push push failure: prints the push-failed hint, git-said output and credentials hint' ($ocpFailRun.Output -match "  - pushing local branch 'push-fail-local' failed; the remote branch was not changed" -and $ocpFailRun.Output -match '  - git said:' -and $ocpFailRun.Output -match 'Check write access/credentials')
+    Test-Check 'ops create -Push push failure: local branch is kept with its merged content' ($ocpFailLocalTip -ne '' -and $ocpFailLocalTip -ne $ocpBaseTip -and (Get-BranchFile -RepoPath $ocpCase.BranchRepo -Branch 'push-fail-local' -FilePath 'beta.txt') -eq 'beta content' -and (Get-BranchFile -RepoPath $ocpCase.BranchRepo -Branch 'push-fail-local' -FilePath 'base.txt') -eq 'base content')
+    Test-Check 'ops create -Push push failure: remote branch not created, all remote refs unchanged, no created-remote line' ((Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/push-fail-local') -eq '' -and (Get-RefsText -RepoPath $ocpCase.Remote) -eq $ocpRefsBeforeFail -and -not ($ocpFailRun.Output -match 'created remote branch'))
+    Assert-MergeCleanup -Label 'ops create -Push push failure' -Case $ocpCase
+
+    # create -Push -Json on push failure: ERROR (no JSON), local kept, remote unchanged.
+    $ocpFailJsonRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'json-push-fail', '-Base', '2022', '-Push') -Json
+    Test-Check 'ops create -Push -Json push failure: exits 4 with ERROR, no JSON, local kept, remote unchanged' ($ocpFailJsonRun.ExitCode -eq 4 -and $ocpFailJsonRun.Output -match "(?m)^ERROR: local branch 'json-push-fail' was created locally, but the push failed; the remote branch was not created/changed" -and -not ($ocpFailJsonRun.Output -match '(?m)^\{') -and (Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'json-push-fail') -ne '' -and (Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/json-push-fail') -eq '' -and (Get-RefsText -RepoPath $ocpCase.Remote) -eq $ocpRefsBeforeFail) ('exit=' + $ocpFailJsonRun.ExitCode + ' output=' + (Get-ShortText $ocpFailJsonRun.Output))
+    [void](Invoke-FixtureGit -RepoPath $ocpCase.Remote -GitArgs @('config', '--unset', 'receive.maxInputSize'))
+
+    # without -Push the create is local-only and never writes to the remote (unchanged v0.0028 behaviour).
+    $ocpRefsBeforeNoPush = Get-RefsText -RepoPath $ocpCase.Remote
+    $ocpNoPushRun = Invoke-Ops -Case $ocpCase -Operation 'create' -Extra @('-Name', 'no-push', '-Base', '2022')
+    Test-Check 'ops create without -Push: exits 0, local-only output, no remote branch and no remote writes' ($ocpNoPushRun.ExitCode -eq 0 -and $ocpNoPushRun.Output -match "created local branch 'no-push' at " -and $ocpNoPushRun.Output -match 'local only: nothing was pushed\.' -and -not ($ocpNoPushRun.Output -match 'created remote branch') -and -not ($ocpNoPushRun.Output -match 'pushed local branch') -and (Get-RefCommit -RepoPath $ocpCase.Remote -Ref 'refs/heads/no-push') -eq '' -and (Get-RefsText -RepoPath $ocpCase.Remote) -eq $ocpRefsBeforeNoPush -and (Get-BranchTip -RepoPath $ocpCase.BranchRepo -Branch 'no-push') -eq $ocpBaseTip) ('exit=' + $ocpNoPushRun.ExitCode + ' output=' + (Get-ShortText $ocpNoPushRun.Output))
+    Test-OriginUnchanged -Label 'ops create -Push on the shared fixture remote'
+
+    # =======================================================================
+    Test-Section 'v0.0029 Remote writes: lock busy -> exit 75 (library + BranchOps), then works after release'
+    # =======================================================================
+    $rlCase = New-WriteCase 'remote-lock'
+    $rlBaseTip = Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/2022'
+    $rlCtargetTip = Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/ctarget'
+    [void](Invoke-LibCreate -Case $rlCase -Name 'seed' -From '2022')
+    Add-LocalBranchAt -BranchRepo $rlCase.BranchRepo -Branch 'lock-push' -Ref $rlBaseTip
+    Add-LocalCommit -BranchRepo $rlCase.BranchRepo -Branch 'lock-push' -FilePath 'lock-push.txt' -Content 'lock push content' -Message 'lock push commit'
+    $rlPushTip = Get-BranchTip -RepoPath $rlCase.BranchRepo -Branch 'lock-push'
+    $rlRefsBefore = Get-RefsText -RepoPath $rlCase.Remote
+    $rlLocalsBefore = Get-LocalRefsText -RepoPath $rlCase.BranchRepo
+    $rlHeld = Open-HeldLock -BranchRepoPath $rlCase.BranchRepo
+    try {
+        $rlPushLocked = Invoke-Catch { Push-LocalBranch -GitExe $script:GitExe -BranchRepoPath $rlCase.BranchRepo -RepoUrl $rlCase.RemoteUrl -Name 'lock-push' }
+        Test-Check 'lock busy: Push-LocalBranch throws ExitCode 75 with the lock message/hint' ($rlPushLocked.Threw -and $rlPushLocked.ExitCode -eq 75 -and $rlPushLocked.Message -match 'another local branch operation is running' -and (Get-ThrownHintText $rlPushLocked) -match 'Wait for it to finish') (Get-ThrowDetail $rlPushLocked)
+        Test-Check 'lock busy: Push-LocalBranch leaves remote and local refs unchanged' ((Get-RefsText -RepoPath $rlCase.Remote) -eq $rlRefsBefore -and (Get-LocalRefsText -RepoPath $rlCase.BranchRepo) -eq $rlLocalsBefore)
+        $rlMergeLocked = Invoke-Catch { Merge-RemoteBranches -GitExe $script:GitExe -BranchRepoPath $rlCase.BranchRepo -RepoUrl $rlCase.RemoteUrl -Target 'ctarget' -Sources @('beta') }
+        Test-Check 'lock busy: Merge-RemoteBranches throws ExitCode 75 with the lock message/hint' ($rlMergeLocked.Threw -and $rlMergeLocked.ExitCode -eq 75 -and $rlMergeLocked.Message -match 'another local branch operation is running' -and (Get-ThrownHintText $rlMergeLocked) -match 'Wait for it to finish') (Get-ThrowDetail $rlMergeLocked)
+        Test-Check 'lock busy: Merge-RemoteBranches leaves remote/local refs and target unchanged' ((Get-RefsText -RepoPath $rlCase.Remote) -eq $rlRefsBefore -and (Get-LocalRefsText -RepoPath $rlCase.BranchRepo) -eq $rlLocalsBefore -and (Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/ctarget') -eq $rlCtargetTip)
+        $rlOpsPushLocked = Invoke-Ops -Case $rlCase -Operation 'push' -Extra @('-Name', 'lock-push')
+        Test-Check 'lock busy: BranchOps push exits 75 with ERROR and the wait hint' ($rlOpsPushLocked.ExitCode -eq 75 -and $rlOpsPushLocked.Output -match '(?m)^ERROR: ' -and $rlOpsPushLocked.Output -match 'another local branch operation is running' -and $rlOpsPushLocked.Output -match '  - Wait for it to finish') ('exit=' + $rlOpsPushLocked.ExitCode + ' output=' + (Get-ShortText $rlOpsPushLocked.Output))
+        $rlOpsMergeLocked = Invoke-Ops -Case $rlCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta')
+        Test-Check 'lock busy: BranchOps merge-remote exits 75 with ERROR and the wait hint' ($rlOpsMergeLocked.ExitCode -eq 75 -and $rlOpsMergeLocked.Output -match '(?m)^ERROR: ' -and $rlOpsMergeLocked.Output -match 'another local branch operation is running' -and $rlOpsMergeLocked.Output -match '  - Wait for it to finish') ('exit=' + $rlOpsMergeLocked.ExitCode + ' output=' + (Get-ShortText $rlOpsMergeLocked.Output))
+        $rlOpsCreateLocked = Invoke-Ops -Case $rlCase -Operation 'create' -Extra @('-Name', 'lock-create', '-Base', '2022', '-Push')
+        Test-Check 'lock busy: BranchOps create -Push exits 75 with ERROR and creates nothing locally or remotely' ($rlOpsCreateLocked.ExitCode -eq 75 -and $rlOpsCreateLocked.Output -match '(?m)^ERROR: ' -and $rlOpsCreateLocked.Output -match 'another local branch operation is running' -and (Get-RefCommit -RepoPath $rlCase.BranchRepo -Ref 'refs/heads/lock-create') -eq '' -and (Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/lock-create') -eq '' -and (Get-RefsText -RepoPath $rlCase.Remote) -eq $rlRefsBefore -and (Get-LocalRefsText -RepoPath $rlCase.BranchRepo) -eq $rlLocalsBefore) ('exit=' + $rlOpsCreateLocked.ExitCode + ' output=' + (Get-ShortText $rlOpsCreateLocked.Output))
+    } finally {
+        $rlHeld.Dispose()
+    }
+    $rlAfterPush = Invoke-Ops -Case $rlCase -Operation 'push' -Extra @('-Name', 'lock-push')
+    Test-Check 'lock released: BranchOps push succeeds and creates the remote branch at the local tip' ($rlAfterPush.ExitCode -eq 0 -and (Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/lock-push') -eq $rlPushTip) ('exit=' + $rlAfterPush.ExitCode + ' output=' + (Get-ShortText $rlAfterPush.Output))
+    $rlAfterMerge = Invoke-Ops -Case $rlCase -Operation 'merge-remote' -Extra @('-Target', 'ctarget', '-Merge', 'beta')
+    $rlCtargetNew = Get-RefCommit -RepoPath $rlCase.Remote -Ref 'refs/heads/ctarget'
+    Test-Check 'lock released: BranchOps merge-remote succeeds and updates remote + local ctarget' ($rlAfterMerge.ExitCode -eq 0 -and $rlCtargetNew -ne $rlCtargetTip -and (Get-BranchTip -RepoPath $rlCase.BranchRepo -Branch 'ctarget') -eq $rlCtargetNew) ('exit=' + $rlAfterMerge.ExitCode + ' output=' + (Get-ShortText $rlAfterMerge.Output))
+    Assert-MergeCleanup -Label 'remote lock' -Case $rlCase
+    Test-OriginUnchanged -Label 'remote lock on the shared fixture remote'
 
     # === SECTIONS-MARKER ===
 

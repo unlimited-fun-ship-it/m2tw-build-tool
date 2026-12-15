@@ -30,13 +30,23 @@ upstream `build.py` packaging. The managed clone is created with
 
 As of **v0.0028** the manager (version **1.1.0**) can create and merge **local
 branches** and build them: a new **Branches** tab manages a tool-managed **bare**
-branch repository at **BranchRepoPath** (default `F:\m2tw-branches`, local only —
-nothing is pushed), creates a local branch from a local or remote base with optional
+branch repository at **BranchRepoPath** (default `F:\m2tw-branches`; v0.0028 was local
+only — nothing was pushed, remote writes arrive in v0.0029 below), creates a local branch
+from a local or remote base with optional
 auto-merge sources in one step, and auto-merges local/remote branches into an existing
 local branch (auto-merge only, atomic; a conflict leaves the target unchanged or
 removes a newly created branch). Local branches are listed on the Build tab and built
 from the branch repository; remote branches remain the default source. See
 [Branches tab (local create + auto-merge)](#branches-tab-local-create--auto-merge).
+
+As of **v0.0029** the manager (version **1.2.0**) can also perform **explicit remote
+writes** on the configured remote repository: create a **remote branch** (create + push),
+upload a **local branch** with *Push selected local branch to remote*, and **merge remote
+branches into a remote branch**. Every remote write is confirmed first, is **fast-forward
+only** and **never force-pushes**; a conflict or push failure leaves the remote branch
+unchanged and restores/removes the local branch. Only the named branch is pushed; no tags,
+releases or PRs are created. See
+[Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote).
 
 ## Files
 
@@ -93,8 +103,15 @@ If you keep the files somewhere else, point the manager at the engine script in
 - For the optional **local branches** workflow (v0.0028): Git and a path for the
   tool-managed bare branch repository (`BranchRepoPath`, default `F:\m2tw-branches`).
   The manager initialises it on first use (an existing empty folder is fine); it needs
-  only a little disk space. Local branches are local only — nothing is pushed — and
-  remote branches remain the default build source.
+  only a little disk space. Local create/merge never push; remote branches remain the
+  default build source.
+- For the optional **remote branch operations** (v0.0029): Git with **write access** to
+  the configured remote repository (`SourceRepoUrl`) — pushing creates/updates a remote
+  branch, so a read-only account can list/fetch but the push is refused by the remote.
+  Sign in through git's credential helper / Git Credential Manager / `gh auth login`; the
+  manager sets `GIT_TERMINAL_PROMPT=0` so a credential failure is reported instead of
+  hanging. To upload to a different repository (for example a fork), change the Build
+  tab's **Repository URL** first.
 - Disk space (approximate):
 
 | What | Download | Installed |
@@ -153,6 +170,11 @@ As of v0.0012 the Build tab defaults to **Git branch (managed clone)** on branch
   fetched/checked out/cleaned and the **committed** local tip is built. Remote branches
   still come from `SourceRepoUrl` and remain the default. Creating/merging local
   branches is described under [Branches tab](#branches-tab-local-create--auto-merge).
+- **Remote writes (v0.0029):** the Branches tab can push a local branch to the remote,
+  create a remote branch (create + push), and merge remote branches into a remote branch.
+  The remote is always the configured `SourceRepoUrl` — change the Build tab's
+  *Repository URL* to push somewhere else (e.g. a fork). See
+  [Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote).
 - **Zip / folder:** unchanged; the engine imports the archive/folder as before.
 
 A **dry run** (readiness check) never fetches anything: with no managed clone yet
@@ -289,27 +311,38 @@ Windows and an STA PowerShell host, so it cannot run on Linux.
 
 ### Branches tab (local create + auto-merge)
 
-**As of v0.0028** the manager can create and merge **local** branches and build them.
-Everything happens in a tool-managed **bare** git repository at **Branch repo path**
+**As of v0.0028** the manager can create and merge **local** branches and build them;
+**v0.0029** adds explicit, confirmed remote writes (push a local branch, create a remote
+branch, merge remote branches into a remote branch — see
+[Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote)).
+Local branches live in a tool-managed **bare** git repository at **Branch repo path**
 (`BranchRepoPath` in settings, default `F:\m2tw-branches`); remote branches are fetched
-into it on demand. The tool **never pushes** — no push, no PR, no release — and the
-remote repository is read-only (listed and used as a base/source).
+into it on demand. Local create/merge never push, open a PR or release, or write to the
+remote; only the explicit, confirmed remote actions push, and they never force-push.
 
 Tab order is now **Build, Branches, Dependencies, Storage, Games, Settings / About**
 (6 tabs; Branches right after Build). The tab contains:
 
 - **Branch repository (bare)** — editable path, **Browse...** and **Refresh branches**,
-  with the "Local only — nothing is ever pushed." note and a catalog/status line;
-- **Local branches (local only)** — name, short commit hash and subject; **Remote
-  branches (source repository, read-only)** — name and short hash;
+  a catalog/status line, and the note that local create/merge stay local while remote
+  writes are explicit, fast-forward-only and confirmed (no force-push);
+- **Local branches (local only)** — name, short commit hash and subject; select one and
+  press **Push selected local branch to remote...** to upload it. **Remote branches
+  (source repository)** — name and short hash; they are used as bases/sources and are
+  written only by the confirmed push / remote-merge actions;
 - **Create local branch** — new branch name, base combo (local names and
   `origin/NAME` remote entries; default `2022` when present, otherwise the selected
   `SourceBranch`), an optional **merge-sources** checklist (local names and
-  `origin/NAME` remote entries) and **Create local branch**;
+  `origin/NAME` remote entries), **Create local branch**, and the checkbox **"Also create
+  the remote branch (push the new branch to the remote)"** (default off);
 - **Merge into existing local branch** — target combo (local branches only), source
   checklist (local + remote; any entry whose plain name equals the target is hidden,
   case-insensitively, so both the local target and `origin/TARGET` are excluded) and
-  **Merge into target**.
+  **Merge into target**;
+- **Merge remote branches into a remote branch (push; confirmed, fast-forward only)** —
+  remote target combo, remote source checklist (remote names; the target is excluded)
+  and **Merge remote branches...**; see
+  [Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote).
 
 **Branch repository.** The repository is bare, so local branches are
 `refs/heads/<name>` and there is no working tree. A missing path or an existing **empty**
@@ -396,16 +429,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
     -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
 ```
 
-`-Operation list|create|merge`, `-GitExe`, `-BranchRepoPath`, `-RepoUrl`, `-Name`,
-`-Base` (default `2022`), `-Merge` (one comma-separated value, e.g.
+`-Operation list|create|merge|push|merge-remote`, `-GitExe`, `-BranchRepoPath`,
+`-RepoUrl`, `-Name`, `-Base` (default `2022`), `-Merge` (one comma-separated value, e.g.
 `-Merge origin/a,origin/b`; **do not repeat `-Merge`** — PowerShell's parameter binder
 rejects a repeated `-Merge a -Merge b` with a binding error; the manager passes one
-comma-joined value), `-Target` and `-Json`. `list` prints local branches (name, short
-hash, subject) and remote
+comma-joined value), `-Target`, `-Push` (only with `-Operation create`) and `-Json`.
+`list` prints local branches (name, short hash, subject) and remote
 branches (name, short hash); a failed remote query prints a warning and still exits 0.
 `-Json` for `list` returns `repo_url`, `branch_repo`, `branch_repo_exists`, `local`
 (objects with `name`, `commit`, `short`, `subject`), `remote` (objects with `name`,
-`commit`, `short`) and `remote_error`; `create` and `merge` also support `-Json`.
+`commit`, `short`) and `remote_error`; `create`, `merge`, `push` and `merge-remote` also
+support `-Json` (a successful `create -Push` adds a `push` object; see
+[Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote)).
 Exit codes: **0** ok, **2** usage/validation, **4** fetch/merge, **75** another branch
 operation is running. A missing or unknown `-Operation` is a usage error (exit 2,
 `unknown -Operation: '<value>'`). Output uses the same wording the log shows: `created local
@@ -413,15 +448,140 @@ branch '<name>' at <12> (base: <local|remote> <base> @ <8>)`; `source '<s>': mer
 `already up to date`; `merged N source(s) into new branch '<name>'` or `into local
 branch '<target>'`; `new tip: <12> (was <12>)` (a create whose sources were already
 merged says `(unchanged; sources were already merged)`, and a create without merge
-sources prints just the created and local-only lines); `local only: nothing was
-pushed...`; and `ERROR: ...` plus hints on failure.
+sources prints just the created and local-only lines — except `create -Push`, which omits
+the `local only` line and prints the push line after the create lines); `local only:
+nothing was pushed...`; and `ERROR: ...` plus hints on failure.
 
-**Safety.** Local only: nothing is pushed, no pull request or release is created, and
-the remote refs are never written. Merge conflicts never leave conflict markers or a
-partial merge: the target is restored (or the new branch removed), and the temporary
+**Safety.** Local create/merge never push: nothing is written to the remote, and no pull
+request or release is created. Remote writes happen only through the explicit, confirmed
+actions in [Remote branch operations](#remote-branch-operations-push-create-remote-merge-remote)
+and never force-push. Merge conflicts never leave conflict markers or a partial merge:
+the target is restored (or the new branch removed), and the temporary
 `.m2tw-merge-<guid>` worktree is removed on exit. A user worktree with the target
 checked out is never modified (the merge is refused). Windows branch names are
 case-insensitive (NTFS refs), so `Foo` and `foo` are the same branch.
+
+### Remote branch operations (push, create remote, merge remote)
+
+**As of v0.0029** the manager can write to the **configured remote repository** — the
+Build tab's **Repository URL** (`SourceRepoUrl`) — in three explicit, confirmed ways.
+The configured remote is the only remote the tool knows: to upload to a different
+repository (for example a fork), change the repository URL first. Writes go through
+`windows/lib/BranchOps.ps1` (`-Operation push`, `-Operation merge-remote`,
+`-Operation create -Push`) and `windows/lib/Branches.ps1` (`Push-LocalBranch`,
+`Merge-RemoteBranches`), which the manager runs as a child process and logs.
+
+**Safety rules (all remote writes):**
+
+- **Fast-forward only, never force.** Pushes use
+  `git push <url> refs/heads/<local>:refs/heads/<remote>` with `GIT_TERMINAL_PROMPT=0`;
+  no `--force` / `--force-with-lease` is ever used. If the remote has commits the local
+  branch does not, the upload is **refused** and nothing is pushed.
+- **Confirmation first.** Every remote write starts only after a confirmation dialog
+  showing the remote URL and the branch(es) involved (no CLI flag, no checkbox is a
+  shortcut around it). In the terminal you invoke `BranchOps.ps1` explicitly.
+- **Only the named branch.** No tags, releases or PRs are created; no other remote ref
+  is pushed. Credentials come from git's credential helper / Git Credential Manager /
+  `gh`; a credential or network failure is reported (never hangs) and the remote branch
+  is unchanged.
+- **Atomic on failure.** For a remote merge, a conflict, any merge failure, a rejected push
+  (e.g. the remote moved) or a fetch error leaves the **remote branch unchanged** and
+  restores the local target branch (or removes it if the operation had just created it). A
+  failed **create + push** keeps the local branch and leaves the remote branch
+  uncreated/unchanged; a failed **push** changes neither the remote nor the local branch.
+  Remote writes take the same branch-repository lock; a busy lock exits **75**; a
+  permission/path problem opening the lock exits **4**.
+
+**Create a remote branch (create + push).** In the Create group tick **"Also create the
+remote branch (push the new branch to the remote)"**, then **Create local branch**:
+after the confirmation dialog the manager runs BranchOps `create` with `-Push`. The local
+create/optional-merge happens first, then the new local branch is pushed to create the
+remote branch of the same name. If the push fails, the **local branch is kept** and the
+remote branch is not created/changed (exit 4, message
+`local branch '<name>' was created locally, but the push failed; the remote branch was
+not created/changed`); the log shows whether the local create succeeded. On success the
+log prints the create output (without its `local only: nothing was pushed.` line) followed
+by the push line, the status says the local and remote branch were created and the branch
+lists refresh.
+
+**Upload a local branch (push).** Select the branch in the **Local branches** list and
+press **Push selected local branch to remote...**; confirm, then BranchOps runs
+`-Operation push -Name <local>`. The remote branch has the same name:
+
+- remote branch missing → the remote branch is **created**;
+- remote branch exists and the local branch is ahead (remote tip is an ancestor) →
+  fast-forward push;
+- remote == local → success, already up to date;
+- remote has commits not in the local branch (diverged or local behind) → **refused**
+  (exit 4) with the "remote branch has commits that are not in the local branch /
+  diverged; merge or pull first; nothing was pushed" message;
+- push rejected/network/auth failure → exit 4, remote unchanged, git output in the log.
+
+Success prints `created remote branch '<name>' at <12> (pushed local branch '<name>')`,
+`pushed local branch '<name>' to remote: <old12> -> <new12>`, or `remote branch '<name>'
+is already up to date at <12>`.
+
+**Merge remote branches into a remote branch ("Merge remote branches").** The group
+*Merge remote branches into a remote branch* takes a **remote target** and one or more
+**remote sources** (plain remote branch names; an `origin/` prefix is accepted and
+stripped; the target is excluded from the source checklist, and a source equal to the
+target is refused). The target must already exist on the remote. After confirmation,
+BranchOps `merge-remote`:
+
+- fetches the target and all sources first and validates everything before changing
+  anything;
+- merges in the existing unique temporary worktree next to the branch repository
+  (auto-merge only; fast-forward allowed; "already up to date" is success; merge message
+  `Merge branch '<source>' into <TARGET>`);
+- handles the local branch named like the target safely: **absent** → created at the
+  remote tip and kept afterwards; **behind** the remote → fast-forwarded to the remote
+  tip first; **ahead or diverged** → refused (exit 2: the local branch has commits not on
+  the remote; push it first with *Push selected local branch to remote* / `-Operation
+  push`, or move/delete it; nothing changed). A local target checked out in another
+  worktree is refused too (exit 2).
+- if any merge fails (conflict etc.) the remote branch is **unchanged**, the local target
+  is restored to its pre-operation tip (or deleted if it was just created), and the
+  command exits 4 (`auto-merge failed for source '<s>' into remote branch '<T>' (conflict
+  or merge error); NOTHING was pushed`);
+- pushes **only** the target branch. A rejected push (remote moved, auth/network) exits 4
+  with the local target restored/deleted and the remote unchanged (`pushing remote branch
+  '<T>' failed; the remote branch was not changed`);
+- on success the local target, the merged tip and the remote target all match; the log
+  prints the per-source `source '<s>': merged` / `already up to date` lines, `merged N
+  source(s) into remote branch '<T>' (M already up to date)`, `remote branch '<T>'
+  updated: <old12> -> <new12>` (or `remote branch '<T>' is already up to date at <12>`),
+  `local branch '<T>' now at <12>`, and `only remote branch '<T>' was pushed (nothing
+  else was changed).` The lists refresh afterwards.
+
+**Terminal usage.** The same operations are available without the GUI:
+
+```powershell
+# push a local branch to the remote (same name; creates it if missing, fast-forward only)
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation push -Name integration -BranchRepoPath F:\m2tw-branches `
+    -RepoUrl https://github.com/<owner>/<game-repo>.git
+
+# create a local branch (+ optional merges) and push it as a new remote branch
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation create -Name integration -Base 2022 -Push -BranchRepoPath F:\m2tw-branches `
+    -RepoUrl https://github.com/<owner>/<game-repo>.git
+
+# merge remote branches into a remote target (pushes only the target)
+powershell -NoProfile -ExecutionPolicy Bypass -File windows\lib\BranchOps.ps1 `
+    -Operation merge-remote -Target integration -Merge origin/feature-a,origin/feature-b `
+    -BranchRepoPath F:\m2tw-branches -RepoUrl https://github.com/<owner>/<game-repo>.git
+```
+
+`-Operation` is now `list|create|merge|push|merge-remote`; `-Push` is valid only with
+`-Operation create`; the remote target/source names for `merge-remote` are remote branch
+names (`origin/` accepted). `-Json` adds the push result (`operation: 'push'`, `name`,
+`remote_name`, `remote_url`, `created`, `up_to_date`, `old_remote_tip`, `new_tip`), the
+remote-merge result (`operation: 'merge_remote'`, `target`, `remote_url`,
+`old_remote_tip`, `new_remote_tip`, `old_local_tip`, `local_tip`, `local_name`,
+`created_local`, `merged`, `up_to_date`), and a `push` field on a successful
+`create -Push`. Exit codes stay **0** ok, **2** usage/validation (including a local
+target ahead of the remote), **4** fetch/merge/push refusal or failure, **75** another
+branch operation is running. The output wording matches the log and the Linux launcher.
 
 ### Dependencies tab
 
@@ -709,6 +869,17 @@ branch helpers) and needs a real Windows/STA host. A run of the v0.0028 manager
 (Branches tab and building a local branch on a real Windows machine) remains the
 end-to-end validation step.
 
+**v0.0029 status (2026-12-15):** again **no new real-Windows execution** in this authoring
+session. The remote operations (`Push-LocalBranch`, `Merge-RemoteBranches`, BranchOps
+`push` / `merge-remote` / `create -Push`, no-force/fast-forward-only refusals, atomic
+rollback and confirmations) are covered by the offline cross-platform suite
+`windows/tests/branch-tests.ps1` (local bare git repos stand in for the remote; no
+network): **1123 pass** (0 fail) on PowerShell 7 on Linux. `windows/tests/validate.ps1`
+is extended for the new operations, controls, confirmations and README checks:
+**404/404 checks**. The manager version is **1.2.0**; the self-test still defines
+**17 checks**. A run of the v0.0029 manager (remote operations on a real Windows machine)
+remains the end-to-end validation step.
+
 ## Known limitations
 
 - The manager runs elevated, so the GUI and the child processes share the
@@ -753,13 +924,16 @@ end-to-end validation step.
   with fake game dirs/logs and the pure-helper test suite only, so a run on a
   real Windows machine is still the end-to-end validation step.
 - **Local branches** (v0.0028) exist only in the tool-managed branch repository on
-  this machine: create/merge never push, so sharing a branch or updating the remote
-  still needs normal git. A local branch build uses the branch's **committed** tip
-  (uncommitted edits in a worktree are not built), and a merge target that is checked
-  out in another worktree is refused rather than moved. The branch helpers/BranchOps
-  wrapper are covered by the offline branch-test suite on PowerShell 7; the WinForms
-  Branches tab itself is validated statically/self-test and a real-Windows GUI run is
-  still the end-to-end check.
+  this machine; local create/merge never push. Since v0.0029 the **explicit, confirmed
+  remote actions** (push a local branch, create a remote branch, merge remote branches
+  into a remote branch) are the only remote writes: fast-forward only, never force, only
+  the named branch, and only to the configured `SourceRepoUrl`. Sharing a branch beyond
+  that repository, or pushing a non-fast-forward update, still needs normal git. A local
+  branch build uses the branch's **committed** tip (uncommitted edits in a worktree are
+  not built), and a merge target that is checked out in another worktree is refused
+  rather than moved. The branch helpers/BranchOps wrapper are covered by the offline
+  branch-test suite on PowerShell 7; the WinForms Branches tab itself is validated
+  statically/self-test and a real-Windows GUI run is still the end-to-end check.
 - Steam app ids are `4700` (Medieval II) and `4760` (Rome); a non-Steam copy is
   detected only if it contains `medieval2.exe` / `RomeTW.exe` or is listed in
   `ExtraGameRoots`.
@@ -789,13 +963,15 @@ end-to-end validation step.
 - The optional game-load tests only close the process tree they started
   (`taskkill /PID <pid> /T /F`, then a `Stop-Process` fallback), never kill by
   image name, and copy the game log instead of moving or deleting it.
-- Local branches (v0.0028) are local only: the branch repository at `BranchRepoPath` is
-  a bare git repo on this machine, create/merge never push or write to the remote, and
-  the remote is only read (listed / fetched as a base or source). A merge conflict
-  restores the target to its previous tip (or removes a newly created branch), leaves
-  no conflict markers and no temporary `.m2tw-merge-<guid>` worktree, and a target
-  checked out in another worktree is refused rather than moved. Branch operations are
-  serialised by `${BranchRepoPath}.lock`.
+- Local branches (v0.0028) live in the branch repository at `BranchRepoPath`, a bare git
+  repo on this machine; local create/merge never write to the remote. Remote writes
+  (v0.0029) are explicit and confirmed, fast-forward only and never force-push, push only
+  the named branch (no tags, releases or PRs), and target only the configured
+  `SourceRepoUrl`. A failed remote merge/push leaves the remote unchanged and restores the
+  local target (or removes it if it had just been created). A local merge conflict
+  restores the target to its previous tip, leaves no conflict markers and no temporary
+  `.m2tw-merge-<guid>` worktree, and a target checked out in another worktree is refused
+  rather than moved. Branch operations are serialised by `${BranchRepoPath}.lock`.
 
 ## License and distribution
 
@@ -825,6 +1001,12 @@ data.
 | "cannot open the local branch repository lock" | A permission/path problem opening `${BranchRepoPath}.lock` (exit 4 — this is not the busy case); fix the folder permissions or point the branch repository at a writable path. The busy case is exit 75 and names another running branch operation. |
 | Merge refused: "local branch 'X' is checked out in another worktree" | A worktree (or your own checkout) has the target branch checked out; switch that worktree away or remove it (`git -C "<BranchRepoPath>" worktree remove <path>`), then merge again. |
 | Merge fails: "git author identity is not configured" | Merges that create a commit need a git identity: `git config --global user.name "..."` and `git config --global user.email "..."` once, then retry. |
+| Push refused: "cannot push local branch 'X': remote branch 'R' has commits that are not in the local branch (or has diverged); nothing was pushed" | The remote has work your local branch lacks. Merge/pull it into the local branch (or integrate first), then push again. No force-push is ever used. |
+| "auto-merge failed for source ... into remote branch ... NOTHING was pushed" / "pushing remote branch ... failed; the remote branch was not changed" | The remote target is unchanged and the local target was restored (or removed if it had just been created). Resolve the conflict in the local branch / worktree, or fix the credentials/network, then retry. |
+| Remote merge refused because the local branch named like the target is ahead/diverged | Push that local branch first with **Push selected local branch to remote...** (or move/delete it), then merge remote branches again; nothing on the remote was changed. |
+| "local branch 'X' was created locally, but the push failed; the remote branch was not created/changed" | The local branch is kept; the remote branch was not created. Fix the credential/remote problem, then select the local branch and press **Push selected local branch to remote...**. |
+| After a failed create+push, the new local branch is not yet shown in the Branches/Build lists | The local branch may have been created and kept while the push failed; press **Refresh branches** on the Branches tab to see it (the remote branch was not created). The Linux GUI refreshes automatically in this case. |
+| Push/remote merge fails with authentication or network errors | Sign in for the remote repository with Git Credential Manager or `gh auth login` in a normal terminal; check that the Build tab **Repository URL** is a repository you can write to. The manager sets `GIT_TERMINAL_PROMPT=0`, so credential failures are reported instead of hanging. |
 | Building a local branch uses the wrong commit | Local branches are built from their **committed** tip; commit edits in your worktree first. The log shows the source stage fetching the local branch from the branch repository. |
 | Visual Studio installer asks for a reboot (exit 3010 / 0) | Reboot, then **Install / repair missing...** again. |
 | The manager keeps asking about modifying an existing Visual Studio install | Leave **Don't ask me again** ticked (records `VsProfilePrompt=never`) or untick *Ask before modifying...* on the Settings tab; the explicit **Apply profile to existing Visual Studio...** button always works. |

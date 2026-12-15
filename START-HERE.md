@@ -75,13 +75,18 @@ platform; everything is in the repository root.
    Want to work on a **local branch**? The **Branches** tab (v0.0027) creates a
    local branch from a base, optionally auto-merges selected local/remote branches
    into the new branch in one step (v0.0028), and auto-merges branches into an
-   existing local branch. It is local only — nothing is pushed — and a merge with a
-   conflict is cancelled with the target left unchanged (a failed create+merge
-   creates no branch). Local branches then appear on the Build tab.
-   Terminal equivalents: `m2tw-latest-build --branch-list`,
-   `--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
-   `--merge-into TARGET --merge SOURCE ...`. Details:
-   `README.md` §"Local branches: create and auto-merge".
+   existing local branch. Local create/merge never push; a merge with a conflict is
+   cancelled with the target left unchanged (a failed create+merge creates no branch).
+   Local branches then appear on the Build tab.
+   Since v0.0029 the same tab (GUI 1.6) can also perform **explicit remote writes** —
+   upload a local branch, create a remote branch (create + push), and merge remote
+   branches into a remote branch. Every remote write is confirmed, fast-forward only and
+   never force-pushed; a conflict or failed push leaves the remote unchanged. Terminal
+   equivalents: `m2tw-latest-build --branch-list`,
+   `--create-branch NAME [--from BASE] [--merge SOURCE ...] [--push]`,
+   `--merge-into TARGET --merge SOURCE ...`, `--push-branch NAME`,
+   `--merge-remote TARGET --merge SOURCE ...`. Details: `README.md` §"Local branches:
+   create and auto-merge" and §"Remote branch operations (v0.0029)".
 7. **Games** tab: detect game folders and (optionally) install finished builds automatically.
    **"Per-branch install folders (auto-install)"** lets each built branch go to its own REX/M2EX
    game folder after every build (settings keys `M2TW_BRANCH_REX_DIRS` /
@@ -118,10 +123,17 @@ Read next (in order): `gui/README.md` → `launcher/VM-SETUP.md` → `pipeline/R
 5. **Branches** tab (v0.0028): create a local branch from a local or remote base — optionally
    auto-merging local/remote branches into it in one step — or auto-merge branches into an
    existing local branch. Everything stays in the tool-managed branch repository
-   (`BranchRepoPath`, default `F:\m2tw-branches`); nothing is pushed. A conflict cancels the
-   whole operation (no new branch is created / the target is unchanged). Local branches are
+   (`BranchRepoPath`, default `F:\m2tw-branches`); local create/merge never push. A conflict
+   cancels the whole operation (no new branch is created / the target is unchanged). Local branches are
    listed on the Build tab and built from the branch repository; remote branches remain the
    default source.
+   Since v0.0029 (manager 1.2.0) the tab also has **explicit, confirmed remote writes**:
+   upload a selected local branch, create a remote branch (create + push), and merge remote
+   branches into a remote branch. They are fast-forward only, never force-pushed, push only
+   the named branch to the configured remote repository (`SourceRepoUrl` — change the Build
+   tab's Repository URL to push elsewhere), and a conflict or failed push leaves the remote
+   unchanged and restores/removes the local target. Details:
+   `windows\README.md` §"Remote branch operations".
 
 Read next (in order): `windows\README.md` → `pipeline\PROVISION-BUILD.md`.
 

@@ -54,6 +54,21 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     nothing was changed", new branch removed, no refresh, retry fields kept)
     and an unresolvable source (exit 4, branch never created) — fake launcher
     only, no real git/network;
+  * the v0.0029 **remote writes** in the Branches tab: create + push checkbox
+    (default off, confirmation with remote URL/new branch/fast-forward/no
+    force, cancel, argv ``--create-branch NAME --from BASE --merge SRC --push``,
+    success + remote catalog refresh, push failure after the local create
+    keeping the local branch and not creating the remote branch, earlier
+    failure with nothing pushed); local branches selection + **Push selected
+    local branch to remote** (no-selection guard, confirmation, cancel,
+    ``--push-branch NAME`` argv, success + refresh, diverged failure leaving
+    the remote and local branch unchanged); **Merge remote branches**
+    (catalog population with the target excluded, target/ticks kept across
+    refresh, no-source guard, confirmation, cancel, ``--merge-remote TARGET
+    --merge SRC ...`` argv, success + refresh + updated remote tip, conflict
+    failure leaving the remote branch unchanged); all confirmations recorded
+    in testing mode and no process started before a button is pressed — fake
+    launcher only, no real git push/network;
   * the GitHub tab: repository/branch/tool-version display, the ``github.py``
     pure parsers, the credential-helper/access-check handlers, and —
     v0.0016 — a **purely in-window sign-in**: ``github_auth.py`` token
@@ -232,20 +247,31 @@ def _fake_calls(log_path: Path, build_only: bool = False) -> list:
 
 def _write_fake_branch_launcher(work: Path, log_path: Path, list_path: Path,
                                 create_rc_path: Path | None = None,
-                                merge_rc_path: Path | None = None) -> Path:
-    """Fake launcher for the v0.0027 branch commands (no git, no network).
+                                merge_rc_path: Path | None = None,
+                                push_rc_path: Path | None = None) -> Path:
+    """Fake launcher for the branch commands (no git, no network).
 
     * ``--branch-list --json`` prints *list_path* (the current fixture payload);
-    * ``--create-branch NAME --from BASE [--merge SRC ...]`` succeeds unless
-      *create_rc_path* holds a non-zero exit code, and on success adds NAME to
-      the local branch list in *list_path* so the follow-up refresh sees it
-      (like the real launcher would); a source named ``ghost`` /
+    * ``--create-branch NAME --from BASE [--merge SRC ...] [--push]`` succeeds
+      unless *create_rc_path* holds a non-zero exit code, and on success adds
+      NAME to the local branch list in *list_path* so the follow-up refresh sees
+      it (like the real launcher would); a source named ``ghost`` /
       ``origin/ghost`` simulates an unresolvable source (exit 4, branch never
       created), a plain source equal to NAME simulates the self-merge refusal
       (exit 2), and a non-zero *create_rc_path* with sources simulates the
-      atomic create+merge rollback (exit 4, "new branch removed again");
+      atomic create+merge rollback (exit 4, "new branch removed again").
+      With ``--push`` the fake also adds NAME to the remote list and prints the
+      push line; when *push_rc_path* is non-zero the local branch is still
+      added to the local list, the remote list is not changed, and the fake
+      prints the v0.0029 push-failure line (exit 4);
+    * ``--push-branch NAME`` uploads local NAME to remote NAME: adds/updates
+      the remote list on success, or simulates a diverged refusal / push error
+      from *push_rc_path* (exit 4, remote unchanged);
     * ``--merge-into TARGET --merge SRC ...`` succeeds unless *merge_rc_path*
-      holds a non-zero exit code (e.g. 4 for the atomic conflict rollback).
+      holds a non-zero exit code (e.g. 4 for the atomic conflict rollback);
+    * ``--merge-remote TARGET --merge SRC ...`` updates the remote TARGET entry
+      on success; *merge_rc_path* non-zero simulates the atomic failure
+      ("NOTHING was pushed", exit 4).
 
     Every call, plus the ``M2TW_BRANCH_REPO`` / ``M2TW_REPO_URL`` env values,
     is appended to *log_path*.
@@ -260,6 +286,7 @@ LOG = @LOG@
 LIST = @LIST@
 CREATE_RC = @CREATE_RC@
 MERGE_RC = @MERGE_RC@
+PUSH_RC = @PUSH_RC@
 
 args = sys.argv[1:]
 with open(LOG, 'a', encoding='utf-8') as handle:
@@ -273,6 +300,20 @@ def read_rc(path):
         text = open(path, encoding='utf-8').read().strip()
         if text:
             return int(text)
+    return 0
+
+
+def read_push_rc(path):
+    if path and os.path.isfile(path):
+        text = open(path, encoding='utf-8').read().strip()
+        if text in ('', '0'):
+            return 0
+        if text == 'diverged':
+            return 'diverged'
+        try:
+            return int(text)
+        except ValueError:
+            return 'fail'
     return 0
 
 
@@ -333,8 +374,65 @@ if '--create-branch' in args:
         print("merged %d source(s) into new branch '%s' (0 already up to date)"
               % (len(sources), name))
         print('new tip: dddddddddddd')
+    if '--push' in args:
+        push_rc = read_push_rc(PUSH_RC)
+        if push_rc != 0:
+            print("local branch '%s' was created locally, but the push failed; "
+                  "the remote branch was not changed" % name, file=sys.stderr)
+            sys.exit(4)
+        remote_entries = [entry for entry in payload.get('remote', [])
+                          if entry.get('name') != name]
+        remote_entries.append({
+            'name': name,
+            'commit': 'dddddddddddddddddddddddddddddddddddddddd',
+        })
+        remote_entries.sort(key=lambda entry: entry.get('name', ''))
+        payload['remote'] = remote_entries
+        with open(LIST, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle)
+        print("created remote branch '%s' at dddddddddddd (pushed local branch "
+              "'%s')" % (name, name))
+        sys.exit(0)
     print("local only: nothing was pushed. Build it with: m2tw-latest-build "
           "--branch '%s'" % name)
+    sys.exit(0)
+
+if '--push-branch' in args:
+    name = args[args.index('--push-branch') + 1]
+    push_rc = read_push_rc(PUSH_RC)
+    if push_rc == 'diverged':
+        print("error: remote branch '%s' has commits not in the local branch "
+              "(diverged); nothing was pushed" % name, file=sys.stderr)
+        sys.exit(4)
+    if push_rc != 0:
+        print("error: pushing local branch '%s' failed; the remote branch was "
+              "not changed" % name, file=sys.stderr)
+        sys.exit(4)
+    with open(LIST, encoding='utf-8') as handle:
+        payload = json.load(handle)
+    local_entry = next((entry for entry in payload.get('local', [])
+                        if entry.get('name') == name), None)
+    if local_entry is None:
+        print("error: local branch '%s' was not found" % name,
+              file=sys.stderr)
+        sys.exit(2)
+    commit = local_entry.get('commit', '')
+    short = local_entry.get('short') or commit[:8]
+    old = next((entry for entry in payload.get('remote', [])
+                if entry.get('name') == name), None)
+    remote_entries = [entry for entry in payload.get('remote', [])
+                      if entry.get('name') != name]
+    remote_entries.append({'name': name, 'commit': commit})
+    remote_entries.sort(key=lambda entry: entry.get('name', ''))
+    payload['remote'] = remote_entries
+    with open(LIST, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    if old is None:
+        print("created remote branch '%s' at %s (pushed local branch '%s')"
+              % (name, short, name))
+    else:
+        print("pushed local branch '%s' to remote: %s -> %s"
+              % (name, old.get('commit', '')[:8], short))
     sys.exit(0)
 
 if '--merge-into' in args:
@@ -350,13 +448,49 @@ if '--merge-into' in args:
           % (', '.join(sources), target), file=sys.stderr)
     sys.exit(rc)
 
+if '--merge-remote' in args:
+    target = args[args.index('--merge-remote') + 1]
+    sources = [args[index + 1] for index, arg in enumerate(args)
+               if arg == '--merge']
+    rc = read_rc(MERGE_RC)
+    if rc != 0:
+        print("error: auto-merge failed for source '%s' into remote branch "
+              "'%s' (conflict or merge error); NOTHING was pushed"
+              % (sources[0] if sources else '?', target), file=sys.stderr)
+        print("  - remote branch '%s' was not changed." % target,
+              file=sys.stderr)
+        sys.exit(rc)
+    with open(LIST, encoding='utf-8') as handle:
+        payload = json.load(handle)
+    target_entry = next((entry for entry in payload.get('remote', [])
+                         if entry.get('name') == target), None)
+    if target_entry is None:
+        print("error: remote branch '%s' was not found" % target,
+              file=sys.stderr)
+        sys.exit(4)
+    old_short = target_entry.get('commit', '')[:12]
+    target_entry['commit'] = 'e' * 40
+    with open(LIST, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+    for source in sources:
+        print("source '%s': merged" % source)
+    print("merged %d source(s) into remote branch '%s' (0 already up to date)"
+          % (len(sources), target))
+    print("remote branch '%s' updated: %s -> eeeeeeeeeeee"
+          % (target, old_short))
+    print("local branch '%s' now at eeeeeeeeeeee" % target)
+    print("only remote branch '%s' was pushed; nothing else on the remote was "
+          "changed" % target)
+    sys.exit(0)
+
 print('unexpected arguments: ' + ' '.join(args), file=sys.stderr)
 sys.exit(2)
 """
     body = (body.replace('@LOG@', repr(str(log_path)))
             .replace('@LIST@', repr(str(list_path)))
             .replace('@CREATE_RC@', repr(str(create_rc_path or '')))
-            .replace('@MERGE_RC@', repr(str(merge_rc_path or ''))))
+            .replace('@MERGE_RC@', repr(str(merge_rc_path or '')))
+            .replace('@PUSH_RC@', repr(str(push_rc_path or ''))))
     return _make_script(script, body)
 
 
@@ -554,8 +688,8 @@ def _sync_run_task(func, on_done) -> None:
 @_check('package imports and version')
 def test_imports():
     _expect(__version__, 'package version is empty')
-    _expect(__version__ == '1.5',
-            'GUI program version should be 1.5 (v0.0028): %r' % __version__)
+    _expect(__version__ == '1.6',
+            'GUI program version should be 1.6 (v0.0029): %r' % __version__)
     _expect('M2TW_BRANCH_REPO' in config.MANAGED_KEYS,
             'M2TW_BRANCH_REPO is not a managed setting (v0.0027)')
     _expect(config.DEFAULTS.get('M2TW_BRANCH_REPO') == '',
@@ -4126,6 +4260,738 @@ def test_branches_tab_merge():
                  for index in range(tab.target_combo.count())]
                 == ['2022', 'feature/local'],
                 'failed merge changed the local target list')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: create+push and push-selected (confirmations, argv, local kept)')
+def test_branches_tab_remote_push():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-remote-push')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    create_rc_path = work / 'create-rc'
+    push_rc_path = work / 'push-rc'
+    fake = _write_fake_branch_launcher(work, log_path, list_path,
+                                       create_rc_path=create_rc_path,
+                                       push_rc_path=push_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.self_check() == [],
+                'self_check problems: %r' % (win.self_check(),))
+
+        # Inert: constructing the window / before any button press, no process
+        # runs and the new remote-write controls start empty/disabled.
+        _expect(win._calls == [] and win._streams == [],
+                'Branches tab construction started a process: %r %r'
+                % (win._calls, win._streams))
+        _expect(not log_path.exists(),
+                'the fake launcher ran before any button was pressed')
+        _expect(tab.push_new_check.isChecked() is False,
+                'the "Also push the new branch to the remote" checkbox must '
+                'default off')
+        _expect('Also push the new branch to the remote'
+                in tab.push_new_check.text(),
+                'create+push checkbox text mismatch: %r'
+                % tab.push_new_check.text())
+        _expect(tab.remote_target_refs() == [],
+                'remote-merge target combo should start empty')
+        _expect(not tab.push_button.isEnabled(),
+                'push button should be disabled without a local selection')
+        _expect(not tab.remote_merge_button.isEnabled(),
+                'remote-merge button should be disabled without remote branches')
+
+        def tick_create(ref: str, checked: bool = True) -> None:
+            for row in range(tab.create_source_list.count()):
+                item = tab.create_source_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) == ref:
+                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                    return
+            raise AssertionError('create source %r not offered' % ref)
+
+        def tick_remote_source(ref: str, checked: bool = True) -> None:
+            for row in range(tab.remote_source_list.count()):
+                item = tab.remote_source_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) == ref:
+                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                    return
+            raise AssertionError('remote source %r not offered: %r'
+                                 % (ref, tab.remote_source_refs()))
+
+        def select_local(name: str) -> None:
+            for row in range(tab.local_table.rowCount()):
+                if tab.local_table.item(row, 0).text() == name:
+                    tab.local_table.selectRow(row)
+                    return
+            raise AssertionError('local branch %r not in the table' % name)
+
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+
+        # Catalog population: remote-merge target list = remote branches (plain
+        # names in the data), sources = remote branches excluding the target.
+        _expect(tab.remote_target_refs() == ['2022', 'beta', 'feature/local'],
+                'remote-merge target refs mismatch: %r'
+                % tab.remote_target_refs())
+        target_labels = [tab.remote_target_combo.itemText(index)
+                         for index in range(tab.remote_target_combo.count())]
+        _expect(target_labels == ['2022  (remote)', 'beta  (remote)',
+                                  'feature/local  (remote)'],
+                'remote-merge target labels mismatch: %r' % target_labels)
+        _expect(tab.remote_target_combo.currentData() == '2022',
+                'remote-merge default target should be the first remote branch: '
+                '%r' % tab.remote_target_combo.currentData())
+        _expect(tab.remote_source_refs() == ['beta', 'feature/local'],
+                'remote-merge sources for target 2022 mismatch: %r'
+                % tab.remote_source_refs())
+        source_labels = [tab.remote_source_list.item(index).text()
+                         for index in range(tab.remote_source_list.count())]
+        _expect(source_labels == ['beta  (remote)', 'feature/local  (remote)'],
+                'remote-merge source labels mismatch: %r' % source_labels)
+        # Local table defaults to selecting the first row; push is usable.
+        _expect(tab.selected_local_branch() == '2022',
+                'first local row should be selected by default: %r'
+                % tab.selected_local_branch())
+        _expect(tab.push_button.isEnabled(),
+                'push button should be enabled with a selected local branch')
+
+        # Remote-merge target and ticks survive a catalog refresh.
+        tab.remote_target_combo.setCurrentIndex(
+            tab.remote_target_combo.findData('beta'))
+        _expect(tab.remote_source_refs() == ['2022', 'feature/local'],
+                'remote-merge sources for target beta mismatch: %r'
+                % tab.remote_source_refs())
+        tick_remote_source('feature/local')
+        select_local('feature/local')
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'refresh did not complete')
+        _expect(tab.remote_target_combo.currentData() == 'beta',
+                'remote-merge target lost across refresh: %r'
+                % tab.remote_target_combo.currentData())
+        _expect(tab._selected_remote_sources() == ['feature/local'],
+                'remote-merge ticks lost across refresh: %r'
+                % tab._selected_remote_sources())
+        _expect(tab.selected_local_branch() == 'feature/local',
+                'selected local branch lost across refresh: %r'
+                % tab.selected_local_branch())
+
+        # --- create + push: confirmation, cancel, success -----------------
+        tab.base_combo.setCurrentIndex(tab.base_combo.findData('2022'))
+        tick_create('origin/beta')
+        tab.name_edit.setText('pushed-feature')
+        tab.push_new_check.setChecked(True)
+        win.testing_confirm_answer = False
+        win.testing_dialogs.clear()
+        calls_before = len(_fake_calls(log_path))
+        tab.create_branch()
+        dialog = win.last_testing_dialog('confirm')
+        _expect(dialog is not None,
+                'create+push did not ask for confirmation')
+        combined = (dialog['title'] + ' ' + dialog['text'] + ' '
+                    + dialog['detail']).lower()
+        _expect('remote' in dialog['title'].lower(),
+                'create+push confirmation title mismatch: %r'
+                % dialog['title'])
+        _expect('https://github.com/<owner>/<game-repo>.git' in combined,
+                'create+push confirmation lacks the remote URL: %r' % combined)
+        _expect('pushed-feature' in combined,
+                'create+push confirmation lacks the new branch name')
+        _expect('fast-forward' in combined,
+                'create+push confirmation must mention fast-forward only')
+        _expect('no force' in combined,
+                'create+push confirmation must mention no force')
+        _expect('--create-branch pushed-feature' in dialog['detail']
+                and '--push' in dialog['detail'],
+                'create+push confirmation detail should show the command: %r'
+                % dialog['detail'])
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'cancelled create+push started the launcher')
+        _expect(not tab.is_running(),
+                'cancelled create+push left the tab busy')
+        _expect('cancelled' in tab.status_label.text().lower()
+                and 'nothing was created' in tab.status_label.text().lower()
+                and 'nothing was pushed' in tab.status_label.text().lower(),
+                'create+push cancel status mismatch: %r'
+                % tab.status_label.text())
+        _expect(tab.push_new_check.isChecked(),
+                'cancel should leave the push checkbox as the user set it')
+        _expect('pushed-feature' not in
+                [tab.local_table.item(row, 0).text()
+                 for row in range(tab.local_table.rowCount())],
+                'cancelled create+push added a local branch')
+        _expect(win.build_tab.selected_branches() == ['2022'],
+                'cancelled create+push changed the Build selection: %r'
+                % win.build_tab.selected_branches())
+
+        win.testing_confirm_answer = True
+        win.testing_dialogs.clear()
+        tab.create_branch()
+        _expect(tab.is_running(), 'create+push did not mark the tab busy')
+        _expect(not tab.create_button.isEnabled()
+                and not tab.push_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.remote_merge_button.isEnabled()
+                and not tab.refresh_button.isEnabled(),
+                'all branch action buttons must be disabled while create+push '
+                'runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'pushed-feature' in [tab.local_table.item(row, 0).text()
+                                     for row in range(tab.local_table.rowCount())],
+            60.0, app), 'create+push + refresh did not complete')
+        create_argv = ('CALL: --create-branch pushed-feature --from 2022 '
+                       '--merge origin/beta --push')
+        calls = _fake_calls(log_path)
+        _expect(create_argv in calls,
+                'create+push argv mismatch: %r' % calls)
+        merge_index = calls.index(create_argv)
+        _expect('CALL: --branch-list --json' in calls[merge_index + 1:],
+                'create+push success did not refresh: %r' % calls)
+        log_text = tab.log.toPlainText()
+        _expect("created local branch 'pushed-feature' from 2022" in log_text,
+                'create output missing from the log')
+        _expect("created remote branch 'pushed-feature' at dddddddddddd "
+                "(pushed local branch 'pushed-feature')" in log_text,
+                'push output missing from the log')
+        _expect('--create-branch pushed-feature --from 2022 --merge origin/beta '
+                '--push' in log_text, 'create+push command not logged')
+        _expect('[gui] push requested:' in log_text,
+                'push request note missing from the log')
+        status = tab.status_label.text()
+        _expect('Created local branch pushed-feature from 2022' in status,
+                'create+push status missing: %r' % status)
+        _expect('(merge sources: origin/beta)' in status,
+                'create+push status should name the merge sources: %r' % status)
+        _expect('pushed to the remote (remote branch pushed-feature created)'
+                in status, 'create+push status should say the remote branch '
+                'was created: %r' % status)
+        _expect(tab.push_new_check.isChecked() is False,
+                'the push checkbox should reset after a completed create')
+        _expect(tab.name_edit.text() == '',
+                'the name field should be cleared after create+push success')
+        _expect(tab._selected_create_sources() == [],
+                'create sources should be cleared after create+push success')
+        _expect('pushed-feature' in win.build_tab.selected_branches(),
+                'create+push did not select the new branch on the Build tab')
+        _expect('pushed-feature' in tab.remote_target_refs(),
+                'the new remote branch is missing from the remote-merge target '
+                'list after refresh: %r' % tab.remote_target_refs())
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect(any(text.startswith('pushed-feature')
+                    for text in remote_texts),
+                'the new remote branch is missing from the remote list: %r'
+                % remote_texts)
+        _expect(not win._dirty,
+                'create+push success + refresh should have saved settings')
+
+        # --- create + push where the push fails: local branch KEPT, remote
+        # branch NOT created (exit 4 after the local create output) ---------
+        push_rc_path.write_text('fail', encoding='utf-8')
+        tab.base_combo.setCurrentIndex(tab.base_combo.findData('2022'))
+        tab.name_edit.setText('push-fail-feature')
+        tab.push_new_check.setChecked(True)
+        rows_before = tab.local_table.rowCount()
+        remote_targets_before = list(tab.remote_target_refs())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        win.testing_confirm_answer = True
+        win.testing_dialogs.clear()
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'push failed' in tab.status_label.text().lower(),
+            60.0, app),
+            'create+push failure status missing: %r' % tab.status_label.text())
+        _expect('CALL: --create-branch push-fail-feature --from 2022 --push'
+                in _fake_calls(log_path),
+                'push-failure create argv mismatch: %r' % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('local branch push-fail-feature was created locally' in status,
+                'status must say the local branch was created: %r' % status)
+        _expect('push failed' in status.lower(),
+                'status must say the push failed: %r' % status)
+        _expect('remote branch push-fail-feature was not created' in status,
+                'status must say the remote branch was not created: %r'
+                % status)
+        _expect('remote branch was not changed' in status.lower(),
+                'status must say the remote branch was not changed: %r'
+                % status)
+        _expect('#a04000' in tab.status_label.styleSheet(),
+                'push-failure status should be shown as an error')
+        _expect("local branch 'push-fail-feature' was created locally, but the "
+                'push failed; the remote branch was not changed'
+                in tab.log.toPlainText(),
+                'launcher push-failure line missing from the log')
+        _expect('push-fail-feature' in
+                [tab.local_table.item(row, 0).text()
+                 for row in range(tab.local_table.rowCount())],
+                'the created local branch should be listed after a push '
+                'failure')
+        _expect(tab.local_table.rowCount() == rows_before + 1,
+                'push failure after local create should add exactly one local '
+                'branch row')
+        _expect('push-fail-feature' in win.build_tab.selected_branches(),
+                'the created local branch should be added to the Build '
+                'selection after a push failure')
+        _expect('push-fail-feature' not in tab.remote_target_refs(),
+                'the remote branch must not appear after a failed push: %r'
+                % tab.remote_target_refs())
+        _expect(tab.remote_target_refs() == remote_targets_before,
+                'the remote catalog changed although the push failed: %r'
+                % tab.remote_target_refs())
+        _expect(tab.name_edit.text() == '',
+                'the name should be cleared when the local branch was created')
+        _expect(tab._selected_create_sources() == [],
+                'create sources should be cleared when the local branch was '
+                'created')
+        _expect(tab.push_new_check.isChecked() is False,
+                'the push checkbox should reset after completion')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) > list_calls_before,
+                'push failure after a local create should refresh the lists')
+        _expect('push-fail-feature' in config.split_branches(
+            config.EnvConfig.load(config_file).value('M2TW_BRANCHES')),
+            'the new local Build selection was not persisted')
+        _expect(not win._dirty,
+                'push failure after local create should have saved settings')
+
+        # --- create + push where the earlier local create fails: no local
+        # branch created AND nothing pushed --------------------------------
+        create_rc_path.write_text('4', encoding='utf-8')
+        push_rc_path.write_text('0', encoding='utf-8')
+        tab.base_combo.setCurrentIndex(tab.base_combo.findData('2022'))
+        tab.name_edit.setText('early-fail-feature')
+        tab.push_new_check.setChecked(True)
+        rows_before = tab.local_table.rowCount()
+        selected_build_before = list(win.build_tab.selected_branches())
+        remote_targets_before = list(tab.remote_target_refs())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        win.testing_dialogs.clear()
+        tab.create_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'create failed' in tab.status_label.text().lower(),
+            60.0, app),
+            'early create failure status missing: %r' % tab.status_label.text())
+        _expect('CALL: --create-branch early-fail-feature --from 2022 --push'
+                in _fake_calls(log_path),
+                'early-failure create argv mismatch: %r' % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('no local branch was created' in status.lower(),
+                'early failure must say no local branch was created: %r'
+                % status)
+        _expect('nothing was pushed' in status.lower(),
+                'early failure must say nothing was pushed: %r' % status)
+        _expect('nothing was changed' in status.lower(),
+                'early failure must say nothing was changed: %r' % status)
+        _expect("created local branch 'early-fail-feature'"
+                not in tab.log.toPlainText(),
+                'an early failure must not report a created local branch')
+        _expect(tab.local_table.rowCount() == rows_before
+                and 'early-fail-feature' not in
+                [tab.local_table.item(row, 0).text()
+                 for row in range(tab.local_table.rowCount())],
+                'an early failure added a local branch row')
+        _expect(win.build_tab.selected_branches() == selected_build_before,
+                'an early failure changed the Build selection: %r'
+                % win.build_tab.selected_branches())
+        _expect(tab.remote_target_refs() == remote_targets_before,
+                'an early failure changed the remote catalog')
+        _expect(tab.name_edit.text() == 'early-fail-feature',
+                'an early failure should keep the typed name for a retry')
+        _expect(tab.push_new_check.isChecked() is False,
+                'the push checkbox should reset after failure')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'an early create+push failure must not refresh')
+        create_rc_path.write_text('0', encoding='utf-8')
+
+        # --- push selected local branch: no-selection guard, confirmation,
+        # cancel, success, diverged failure --------------------------------
+        tab.local_table.clearSelection()
+        tab.local_table.selectionModel().clearCurrentIndex()
+        _expect(tab.selected_local_branch() == '',
+                'clearing the table selection should clear the selected branch')
+        _expect(not tab.push_button.isEnabled(),
+                'push button should be disabled without a local selection')
+        calls_before = len(_fake_calls(log_path))
+        tab.push_selected_branch()
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'push without a selection started the launcher')
+        _expect('select a local branch' in tab.status_label.text().lower(),
+                'no-selection push error missing: %r' % tab.status_label.text())
+
+        select_local('2022')
+        _expect(tab.selected_local_branch() == '2022',
+                'selecting a local row did not update selected_local_branch')
+        _expect(tab.push_button.isEnabled(),
+                'push button should be enabled after selecting a local branch')
+        win.testing_confirm_answer = False
+        win.testing_dialogs.clear()
+        calls_before = len(_fake_calls(log_path))
+        tab.push_selected_branch()
+        dialog = win.last_testing_dialog('confirm')
+        _expect(dialog is not None,
+                'push selected local branch did not ask for confirmation')
+        combined = (dialog['title'] + ' ' + dialog['text'] + ' '
+                    + dialog['detail']).lower()
+        _expect('push' in dialog['title'].lower(),
+                'push confirmation title mismatch: %r' % dialog['title'])
+        _expect('https://github.com/<owner>/<game-repo>.git' in combined,
+                'push confirmation lacks the remote URL: %r' % combined)
+        _expect('remote branch: 2022' in combined,
+                'push confirmation lacks the branch name: %r' % combined)
+        _expect('fast-forward' in combined and 'no force' in combined,
+                'push confirmation must mention fast-forward only and no force')
+        _expect('--push-branch 2022' in dialog['detail'],
+                'push confirmation detail should show the command: %r'
+                % dialog['detail'])
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'cancelled push started the launcher')
+        _expect('cancelled' in tab.status_label.text().lower()
+                and 'nothing was pushed' in tab.status_label.text().lower(),
+                'push cancel status mismatch: %r' % tab.status_label.text())
+        _expect(not tab.is_running(), 'cancelled push left the tab busy')
+
+        win.testing_confirm_answer = True
+        win.testing_dialogs.clear()
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        tab.push_selected_branch()
+        _expect(tab.is_running(), 'push selected did not mark the tab busy')
+        _expect(not tab.push_button.isEnabled()
+                and not tab.create_button.isEnabled()
+                and not tab.refresh_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.remote_merge_button.isEnabled(),
+                'all branch action buttons must be disabled while push runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'Pushed local branch 2022 to the remote.'
+            in tab.status_label.text(),
+            60.0, app), 'push selected did not complete: %r'
+            % tab.status_label.text())
+        calls = _fake_calls(log_path)
+        _expect('CALL: --push-branch 2022' in calls,
+                'push-selected argv mismatch: %r' % calls)
+        push_index = calls.index('CALL: --push-branch 2022')
+        _expect('CALL: --branch-list --json' in calls[push_index + 1:],
+                'push success did not refresh: %r' % calls)
+        _expect("pushed local branch '2022' to remote: aaaaaaaa -> 11111111"
+                in tab.log.toPlainText(),
+                'launcher push output missing from the log: %r'
+                % tab.log.toPlainText()[-500:])
+        _expect('Pushed local branch 2022 to the remote.'
+                in tab.status_label.text(),
+                'push success status missing: %r' % tab.status_label.text())
+        _expect(tab.selected_local_branch() == '2022',
+                'selected local branch should survive the refresh: %r'
+                % tab.selected_local_branch())
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect('2022  (11111111)' in remote_texts,
+                'remote list should show the pushed local tip: %r'
+                % remote_texts)
+        _expect(not win._dirty,
+                'push success + refresh should have saved settings')
+
+        push_rc_path.write_text('diverged', encoding='utf-8')
+        select_local('feature/local')
+        rows_before = tab.local_table.rowCount()
+        selected_build_before = list(win.build_tab.selected_branches())
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        win.testing_dialogs.clear()
+        tab.push_selected_branch()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'push failed' in tab.status_label.text().lower(),
+            60.0, app), 'push failure status missing: %r'
+            % tab.status_label.text())
+        calls = _fake_calls(log_path)
+        _expect('CALL: --push-branch feature/local' in calls,
+                'push-failure argv mismatch: %r' % calls)
+        status = tab.status_label.text()
+        _expect('push failed (exit 4)' in status.lower(),
+                'push failure status should name exit 4: %r' % status)
+        _expect('remote branch feature/local was not changed' in status,
+                'push failure must say the remote branch was not changed: %r'
+                % status)
+        _expect('local branch feature/local is unchanged' in status,
+                'push failure must say the local branch is unchanged: %r'
+                % status)
+        _expect('diverged' in tab.log.toPlainText()
+                and 'nothing was pushed' in tab.log.toPlainText(),
+                'launcher diverged message missing from the log')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a failed push must not refresh')
+        _expect(tab.local_table.rowCount() == rows_before
+                and win.build_tab.selected_branches() == selected_build_before,
+                'failed push changed local state')
+        _expect(tab.selected_local_branch() == 'feature/local',
+                'failed push changed the selected local branch')
+        _expect('#a04000' in tab.status_label.styleSheet(),
+                'push-failure status should be shown as an error')
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+@_check('Branches tab: merge remote branches (catalog, confirm, argv, refresh, failure)')
+def test_branches_tab_merge_remote():
+    from PyQt5.QtCore import Qt
+    from gui.m2tw_build_manager import window as window_module
+
+    work = _temp_dir('branches-merge-remote')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    list_path = work / 'branch-list.json'
+    shutil.copyfile(_fixture('branch_list.json'), list_path)
+    log_path = work / 'branch-launcher.log'
+    merge_rc_path = work / 'merge-rc'
+    fake = _write_fake_branch_launcher(work, log_path, list_path,
+                                       merge_rc_path=merge_rc_path)
+    app = _app()
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        tab = win.branches_tab
+        win.tools['launcher'] = fake
+        _expect(win.self_check() == [],
+                'self_check problems: %r' % (win.self_check(),))
+        _expect(win._calls == [] and win._streams == [],
+                'Branches tab construction started a process')
+        _expect(not log_path.exists(),
+                'the fake launcher ran before any button was pressed')
+
+        def tick_remote_source(ref: str, checked: bool = True) -> None:
+            for row in range(tab.remote_source_list.count()):
+                item = tab.remote_source_list.item(row)
+                if (item.data(Qt.UserRole) or item.text()) == ref:
+                    item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                    return
+            raise AssertionError('remote source %r not offered: %r'
+                                 % (ref, tab.remote_source_refs()))
+
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'initial branch refresh did not complete')
+
+        # Remote-merge controls are populated from the remote catalog (plain
+        # remote names), target excluded from the sources.
+        _expect(tab.remote_target_refs() == ['2022', 'beta', 'feature/local'],
+                'remote target refs mismatch: %r' % tab.remote_target_refs())
+        _expect(tab.remote_source_refs() == ['beta', 'feature/local'],
+                'remote source refs for target 2022 mismatch: %r'
+                % tab.remote_source_refs())
+        tab.remote_target_combo.setCurrentIndex(
+            tab.remote_target_combo.findData('feature/local'))
+        _expect(tab.remote_source_refs() == ['2022', 'beta'],
+                'remote source refs for target feature/local mismatch: %r'
+                % tab.remote_source_refs())
+        _expect(tab.remote_merge_button.isEnabled(),
+                'remote-merge button should be enabled with remote branches')
+
+        # Target + ticks survive a refresh.
+        tick_remote_source('beta')
+        tab.refresh_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running() and tab.local_table.rowCount() == 2,
+            60.0, app), 'refresh did not complete')
+        _expect(tab.remote_target_combo.currentData() == 'feature/local',
+                'remote-merge target lost across refresh: %r'
+                % tab.remote_target_combo.currentData())
+        _expect(tab._selected_remote_sources() == ['beta'],
+                'remote-merge ticks lost across refresh: %r'
+                % tab._selected_remote_sources())
+
+        # No source ticked: nothing runs, error shown.
+        calls_before = len(_fake_calls(log_path))
+        tick_remote_source('beta', False)
+        tab.merge_remote_branches()
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'remote merge without sources started the launcher')
+        _expect('tick at least one remote source'
+                in tab.status_label.text().lower(),
+                'no-sources error missing: %r' % tab.status_label.text())
+
+        # Target 2022 with both remote sources: confirmation can be cancelled.
+        tab.remote_target_combo.setCurrentIndex(
+            tab.remote_target_combo.findData('2022'))
+        tick_remote_source('beta')
+        tick_remote_source('feature/local')
+        _expect(tab._selected_remote_sources() == ['beta', 'feature/local'],
+                'selected remote sources mismatch: %r'
+                % tab._selected_remote_sources())
+        win.testing_confirm_answer = False
+        win.testing_dialogs.clear()
+        calls_before = len(_fake_calls(log_path))
+        tab.merge_remote_branches()
+        dialog = win.last_testing_dialog('confirm')
+        _expect(dialog is not None,
+                'remote merge did not ask for confirmation')
+        combined = (dialog['title'] + ' ' + dialog['text'] + ' '
+                    + dialog['detail']).lower()
+        _expect('remote' in dialog['title'].lower(),
+                'remote-merge confirmation title mismatch: %r'
+                % dialog['title'])
+        _expect('https://github.com/<owner>/<game-repo>.git' in combined,
+                'remote-merge confirmation lacks the remote URL: %r' % combined)
+        _expect('target remote branch: 2022' in combined,
+                'remote-merge confirmation lacks the target: %r' % combined)
+        _expect('source remote branches: beta, feature/local' in combined,
+                'remote-merge confirmation lacks the sources: %r' % combined)
+        _expect('conflict' in combined,
+                'remote-merge confirmation should mention conflict handling')
+        _expect('no force' in combined,
+                'remote-merge confirmation must mention no force')
+        _expect('--merge-remote 2022 --merge beta --merge feature/local'
+                in dialog['detail'],
+                'remote-merge confirmation detail should show the command: %r'
+                % dialog['detail'])
+        _expect(len(_fake_calls(log_path)) == calls_before,
+                'cancelled remote merge started the launcher')
+        _expect('cancelled' in tab.status_label.text().lower()
+                and 'nothing was pushed' in tab.status_label.text().lower()
+                and 'remote branch 2022 is unchanged'
+                in tab.status_label.text(),
+                'remote-merge cancel status mismatch: %r'
+                % tab.status_label.text())
+        _expect(not tab.is_running(),
+                'cancelled remote merge left the tab busy')
+
+        # Accepted: argv order follows the checklist; success refreshes.
+        win.testing_confirm_answer = True
+        win.testing_dialogs.clear()
+        tab.merge_remote_branches()
+        _expect(tab.is_running(), 'remote merge did not mark the tab busy')
+        _expect(not tab.remote_merge_button.isEnabled()
+                and not tab.push_button.isEnabled()
+                and not tab.create_button.isEnabled()
+                and not tab.merge_button.isEnabled()
+                and not tab.refresh_button.isEnabled(),
+                'all branch action buttons must be disabled while remote merge '
+                'runs')
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'Merged remote beta, feature/local into remote branch 2022.'
+            in tab.status_label.text(),
+            60.0, app), 'remote merge did not complete: %r'
+            % tab.status_label.text())
+        merge_argv = ('CALL: --merge-remote 2022 --merge beta '
+                      '--merge feature/local')
+        calls = _fake_calls(log_path)
+        _expect(merge_argv in calls,
+                'remote-merge argv mismatch: %r' % calls)
+        merge_index = calls.index(merge_argv)
+        _expect('CALL: --branch-list --json' in calls[merge_index + 1:],
+                'remote merge success did not refresh: %r' % calls)
+        log_text = tab.log.toPlainText()
+        _expect("source 'beta': merged" in log_text
+                and "source 'feature/local': merged" in log_text,
+                'per-source remote merge output missing from the log')
+        _expect("merged 2 source(s) into remote branch '2022' "
+                '(0 already up to date)' in log_text,
+                'remote merge summary missing from the log')
+        _expect("remote branch '2022' updated:" in log_text
+                and "local branch '2022' now at" in log_text
+                and "only remote branch '2022' was pushed" in log_text,
+                'remote merge tail missing from the log: %r'
+                % log_text[-700:])
+        _expect('--merge-remote 2022 --merge beta --merge feature/local'
+                in log_text, 'remote-merge command not logged')
+        _expect('Merged remote beta, feature/local into remote branch 2022.'
+                in tab.status_label.text(),
+                'remote merge success status missing: %r'
+                % tab.status_label.text())
+        _expect(tab.remote_target_combo.currentData() == '2022',
+                'remote-merge target should survive the refresh: %r'
+                % tab.remote_target_combo.currentData())
+        _expect(tab._selected_remote_sources() == ['beta', 'feature/local'],
+                'remote-merge ticks should survive the refresh: %r'
+                % tab._selected_remote_sources())
+        remote_texts = [tab.remote_list.item(index).text()
+                        for index in range(tab.remote_list.count())]
+        _expect('2022  (eeeeeeee)' in remote_texts,
+                'remote list should show the updated remote tip: %r'
+                % remote_texts)
+        _expect(tab.local_table.rowCount() == 2,
+                'remote merge changed the local branch table')
+        _expect(not win._dirty,
+                'remote merge success + refresh should have saved settings')
+
+        # Failure (exit 4, conflict): remote branch unchanged, no refresh.
+        merge_rc_path.write_text('4', encoding='utf-8')
+        tick_remote_source('beta', False)
+        _expect(tab._selected_remote_sources() == ['feature/local'],
+                'remote sources before the failure case mismatch: %r'
+                % tab._selected_remote_sources())
+        remote_texts_before = [tab.remote_list.item(index).text()
+                               for index in range(tab.remote_list.count())]
+        list_calls_before = sum(1 for call in _fake_calls(log_path)
+                                if '--branch-list' in call)
+        win.testing_dialogs.clear()
+        tab.merge_remote_branches()
+        _expect(_spin_until(
+            lambda: not tab.is_running()
+            and 'remote merge failed' in tab.status_label.text().lower(),
+            60.0, app), 'remote merge failure status missing: %r'
+            % tab.status_label.text())
+        _expect('CALL: --merge-remote 2022 --merge feature/local'
+                in _fake_calls(log_path),
+                'remote-merge failure argv mismatch: %r'
+                % _fake_calls(log_path))
+        status = tab.status_label.text()
+        _expect('remote merge failed (exit 4)' in status.lower(),
+                'remote-merge failure should name exit 4: %r' % status)
+        _expect('remote branch 2022 is unchanged' in status,
+                'remote-merge failure must say the remote branch is unchanged: '
+                '%r' % status)
+        _expect('nothing was pushed' in status.lower(),
+                'remote-merge failure must say nothing was pushed: %r' % status)
+        _expect('local branch 2022 was restored' in status,
+                'remote-merge failure must mention the local target restore: '
+                '%r' % status)
+        _expect('auto-merge only' in status.lower(),
+                'remote-merge failure should explain auto-merge only: %r'
+                % status)
+        _expect('#a04000' in tab.status_label.styleSheet(),
+                'remote-merge failure status should be shown as an error')
+        _expect("auto-merge failed for source 'feature/local' into remote "
+                "branch '2022'" in tab.log.toPlainText(),
+                'launcher remote-merge failure output missing from the log')
+        _expect('NOTHING was pushed' in tab.log.toPlainText()
+                and "remote branch '2022' was not changed"
+                in tab.log.toPlainText(),
+                'launcher remote-merge failure hints missing from the log')
+        _expect(sum(1 for call in _fake_calls(log_path)
+                    if '--branch-list' in call) == list_calls_before,
+                'a failed remote merge must not refresh')
+        remote_texts_after = [tab.remote_list.item(index).text()
+                              for index in range(tab.remote_list.count())]
+        _expect(remote_texts_after == remote_texts_before,
+                'failed remote merge changed the remote list: %r -> %r'
+                % (remote_texts_before, remote_texts_after))
+        _expect(tab.remote_target_combo.currentData() == '2022',
+                'failed remote merge changed the target selection')
+        _expect(tab._selected_remote_sources() == ['feature/local'],
+                'failed remote merge changed the source ticks')
     finally:
         win.close()
         win.deleteLater()

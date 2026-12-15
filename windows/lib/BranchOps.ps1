@@ -1,4 +1,4 @@
-# BranchOps.ps1 - command-line wrapper around Branches.ps1 (v0.0028).
+# BranchOps.ps1 - command-line wrapper around Branches.ps1 (v0.0028; remote operations v0.0029).
 #
 # Used by the Windows Build Manager (Branches tab -> create / merge, streamed
 # into the log) and usable directly from a terminal:
@@ -9,10 +9,19 @@
 #       -Name integration -Base 2022 -Merge origin/feature-a,origin/feature-b ...
 #   powershell ... -File windows\lib\BranchOps.ps1 -Operation merge `
 #       -Target integration -Merge origin/feature-c ...
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation push -Name my-fix ...
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation merge-remote `
+#       -Target integration -Merge origin/feature-a,origin/feature-b ...
+#   powershell ... -File windows\lib\BranchOps.ps1 -Operation create -Name integration `
+#       -Base 2022 -Merge origin/feature-a -Push ...
 #
-# It is local-only (nothing is pushed) and auto-merge only (a conflict or any
-# other failure leaves the target unchanged / removes a newly created branch).
-# Exit codes: 0 ok, 2 usage/validation, 4 fetch/merge, 75 another branch
+# list/create/merge never push.  Remote writing operations (push, merge-remote,
+# create -Push) are fast-forward only and never force-push: push creates a
+# missing remote branch or fast-forwards an existing one (it refuses when the
+# remote has commits the local branch does not); merge-remote merges remote
+# branches into a remote target and pushes only that branch, restoring the
+# local target and leaving the remote unchanged on any failure.
+# Exit codes: 0 ok, 2 usage/validation, 4 fetch/merge/push, 75 another branch
 # operation is running.
 
 [CmdletBinding()]
@@ -28,6 +37,8 @@ param(
     [string]$Base = '2022',
     [string[]]$Merge = @(),
     [string]$Target = '',
+    # create: also upload the new local branch (creates the remote branch).
+    [switch]$Push,
     [switch]$Json
 )
 
@@ -70,7 +81,7 @@ function Format-BranchOpsShort {
 }
 
 function Write-BranchOpsCreateOutput {
-    param($Result)
+    param($Result, [switch]$SkipLocalOnly)
     $baseShort = [string]$Result.BaseCommit
     if ($baseShort.Length -gt 8) { $baseShort = $baseShort.Substring(0, 8) }
     Write-BranchOpsLine ("created local branch '{0}' at {1} (base: {2} {3} @ {4})" -f $Result.Name, (Format-BranchOpsShort $Result.Tip), $Result.BaseKind, $Result.Base, $baseShort)
@@ -92,7 +103,9 @@ function Write-BranchOpsCreateOutput {
             Write-BranchOpsLine ("new tip: {0} (unchanged; sources were already merged)" -f $tipShort)
         }
     }
-    Write-BranchOpsLine 'local only: nothing was pushed. Build it in the M2TW Build Manager (Build tab branch list) or with BranchOps.ps1.'
+    if (-not $SkipLocalOnly) {
+        Write-BranchOpsLine 'local only: nothing was pushed. Build it in the M2TW Build Manager (Build tab branch list) or with BranchOps.ps1.'
+    }
 }
 
 function Write-BranchOpsMergeOutput {
@@ -108,9 +121,38 @@ function Write-BranchOpsMergeOutput {
     Write-BranchOpsLine 'local only: nothing was pushed. Build it in the M2TW Build Manager (Build tab branch list) or with BranchOps.ps1.'
 }
 
+function Write-BranchOpsPushOutput {
+    param($Result)
+    if ([bool]$Result.Created) {
+        Write-BranchOpsLine ("created remote branch '{0}' at {1} (pushed local branch '{2}')" -f $Result.RemoteName, (Format-BranchOpsShort $Result.NewTip), $Result.Name)
+    } elseif ([bool]$Result.UpToDate) {
+        Write-BranchOpsLine ("remote branch '{0}' is already up to date at {1}" -f $Result.RemoteName, (Format-BranchOpsShort $Result.NewTip))
+    } else {
+        Write-BranchOpsLine ("pushed local branch '{0}' to remote: {1} -> {2}" -f $Result.Name, (Format-BranchOpsShort $Result.OldRemoteTip), (Format-BranchOpsShort $Result.NewTip))
+    }
+}
+
+function Write-BranchOpsRemoteMergeOutput {
+    param($Result)
+    $merged = @($Result.Merged)
+    $upToDate = @($Result.UpToDate)
+    foreach ($source in $merged) { Write-BranchOpsLine ("source '{0}': merged" -f $source) }
+    foreach ($source in $upToDate) { Write-BranchOpsLine ("source '{0}': already up to date" -f $source) }
+    Write-BranchOpsLine ("merged {0} source(s) into remote branch '{1}' ({2} already up to date)" -f $merged.Count, $Result.Target, $upToDate.Count)
+    if ($merged.Count -gt 0) { Write-BranchOpsLine ('  merged: ' + ($merged -join ' ')) }
+    if ($upToDate.Count -gt 0) { Write-BranchOpsLine ('  already up to date: ' + ($upToDate -join ' ')) }
+    if ($Result.OldRemoteTip -ne $Result.NewRemoteTip) {
+        Write-BranchOpsLine ("remote branch '{0}' updated: {1} -> {2}" -f $Result.Target, (Format-BranchOpsShort $Result.OldRemoteTip), (Format-BranchOpsShort $Result.NewRemoteTip))
+    } else {
+        Write-BranchOpsLine ("remote branch '{0}' is already up to date at {1}" -f $Result.Target, (Format-BranchOpsShort $Result.NewRemoteTip))
+    }
+    Write-BranchOpsLine ("local branch '{0}' now at {1}" -f $Result.LocalName, (Format-BranchOpsShort $Result.LocalTip))
+    Write-BranchOpsLine ("only remote branch '{0}' was pushed (nothing else was changed)." -f $Result.Target)
+}
+
 try {
-    if (@('list', 'create', 'merge') -notcontains $Operation) {
-        throw (New-BranchException -Message ("unknown -Operation: '" + [string]$Operation + "'") -Code 2 -Hints @('Use -Operation list, -Operation create or -Operation merge.'))
+    if (@('list', 'create', 'merge', 'push', 'merge-remote') -notcontains $Operation) {
+        throw (New-BranchException -Message ("unknown -Operation: '" + [string]$Operation + "'") -Code 2 -Hints @('Use -Operation list, create, merge, push or merge-remote.'))
     }
     if (-not $BranchRepoPath) {
         throw (New-BranchException -Message 'BranchRepoPath is empty' -Code 2 -Hints @('Pass -BranchRepoPath <path> (the tool-managed bare local branch repository).'))
@@ -190,6 +232,40 @@ try {
             }
             if (-not $Base) { $Base = '2022' }
             $result = New-LocalBranchWithMerge -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Name $Name -From $Base -Sources @($mergeList)
+            if (-not $Push) {
+                if ($Json) {
+                    $payload = [ordered]@{
+                        operation = 'create'
+                        name = [string]$result.Name
+                        base = [string]$result.Base
+                        base_kind = [string]$result.BaseKind
+                        base_commit = [string]$result.BaseCommit
+                        old_tip = [string]$result.OldTip
+                        tip = [string]$result.Tip
+                        merged = @($result.Merged)
+                        up_to_date = @($result.UpToDate)
+                        warnings = @($result.Warnings)
+                    }
+                    Write-Output ($payload | ConvertTo-Json -Depth 6)
+                } else {
+                    Write-BranchOpsCreateOutput -Result $result
+                }
+                exit 0
+            }
+            # -Push: print the local create output first, then upload.  If the
+            # upload fails the local branch is kept and the remote is unchanged.
+            if (-not $Json) { Write-BranchOpsCreateOutput -Result $result -SkipLocalOnly }
+            try {
+                $pushResult = Push-LocalBranch -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Name $result.Name
+            } catch {
+                $exception = $_.Exception
+                $code = 4
+                try { if ($exception.Data -and $exception.Data.Contains('ExitCode')) { $code = [int]$exception.Data['ExitCode'] } } catch { $code = 4 }
+                Write-Host ("ERROR: local branch '{0}' was created locally, but the push failed; the remote branch was not created/changed" -f $result.Name)
+                Write-Host ('  - ' + [string]$exception.Message)
+                Write-BranchOpsHints -Exception $exception
+                exit $code
+            }
             if ($Json) {
                 $payload = [ordered]@{
                     operation = 'create'
@@ -202,10 +278,19 @@ try {
                     merged = @($result.Merged)
                     up_to_date = @($result.UpToDate)
                     warnings = @($result.Warnings)
+                    push = [ordered]@{
+                        name = [string]$pushResult.Name
+                        remote_name = [string]$pushResult.RemoteName
+                        remote_url = [string]$pushResult.RemoteUrl
+                        created = [bool]$pushResult.Created
+                        up_to_date = [bool]$pushResult.UpToDate
+                        old_remote_tip = [string]$pushResult.OldRemoteTip
+                        new_tip = [string]$pushResult.NewTip
+                    }
                 }
                 Write-Output ($payload | ConvertTo-Json -Depth 6)
             } else {
-                Write-BranchOpsCreateOutput -Result $result
+                Write-BranchOpsPushOutput -Result $pushResult
             }
             exit 0
         }
@@ -229,6 +314,56 @@ try {
                 Write-Output ($payload | ConvertTo-Json -Depth 6)
             } else {
                 Write-BranchOpsMergeOutput -Result $result
+            }
+            exit 0
+        }
+        'push' {
+            if (-not $Name) {
+                throw (New-BranchException -Message 'no local branch was given to upload' -Code 2 -Hints @('Pass -Name <local-branch>.'))
+            }
+            $result = Push-LocalBranch -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Name $Name
+            if ($Json) {
+                $payload = [ordered]@{
+                    operation = 'push'
+                    name = [string]$result.Name
+                    remote_name = [string]$result.RemoteName
+                    remote_url = [string]$result.RemoteUrl
+                    created = [bool]$result.Created
+                    up_to_date = [bool]$result.UpToDate
+                    old_remote_tip = [string]$result.OldRemoteTip
+                    new_tip = [string]$result.NewTip
+                }
+                Write-Output ($payload | ConvertTo-Json -Depth 6)
+            } else {
+                Write-BranchOpsPushOutput -Result $result
+            }
+            exit 0
+        }
+        'merge-remote' {
+            if (-not $Target) {
+                throw (New-BranchException -Message 'no target remote branch was given' -Code 2 -Hints @('Pass -Target <remote-branch>.'))
+            }
+            if ($mergeList.Count -eq 0) {
+                throw (New-BranchException -Message 'no source branch was given to merge' -Code 2 -Hints @('Pass -Merge <remote>[,<remote>...].'))
+            }
+            $result = Merge-RemoteBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl -Target $Target -Sources @($mergeList)
+            if ($Json) {
+                $payload = [ordered]@{
+                    operation = 'merge_remote'
+                    target = [string]$result.Target
+                    remote_url = [string]$result.RemoteUrl
+                    old_remote_tip = [string]$result.OldRemoteTip
+                    new_remote_tip = [string]$result.NewRemoteTip
+                    old_local_tip = [string]$result.OldLocalTip
+                    local_tip = [string]$result.LocalTip
+                    local_name = [string]$result.LocalName
+                    created_local = [bool]$result.CreatedLocal
+                    merged = @($result.Merged)
+                    up_to_date = @($result.UpToDate)
+                }
+                Write-Output ($payload | ConvertTo-Json -Depth 6)
+            } else {
+                Write-BranchOpsRemoteMergeOutput -Result $result
             }
             exit 0
         }

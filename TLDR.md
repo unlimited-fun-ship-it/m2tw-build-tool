@@ -30,16 +30,21 @@ Then open **M2TW Build Manager** from the menu/Desktop (or run
 (see "Both cases" below) — the launcher fetches the source from the private repository.
 Read next: `gui/README.md`, `launcher/VM-SETUP.md`, then `pipeline/RUNBOOK.md`.
 
-**Local branches (Linux, v0.0027; one-step create+merge in v0.0028):** branch
-creation/merging was not in the tool before. The Build Manager's **Branches** tab creates
-a local branch from a local/remote base — optionally auto-merging selected branches into
-the new branch in one step — and auto-merges branches into an existing local branch
-(`--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
+**Local branches (Linux, v0.0027; one-step create+merge in v0.0028; remote writes in
+v0.0029):** branch creation/merging was not in the tool before. The Build Manager's
+**Branches** tab creates a local branch from a local/remote base — optionally
+auto-merging selected branches into the new branch in one step — and auto-merges branches
+into an existing local branch (`--create-branch NAME [--from BASE] [--merge SOURCE ...]`,
 `--merge-into TARGET --merge SOURCE ...`, `--branch-list [--json]` on the command line).
-Everything stays local — nothing is pushed — and a conflict cancels the operation: the
-target is left unchanged, and a failed create+merge creates no branch. Local branches can
-be built like any other branch (`--branch NAME`). Details in `README.md` §"Local
-branches: create and auto-merge".
+Local create/merge never push, and a conflict cancels the operation: the target is left
+unchanged, and a failed create+merge creates no branch. Local branches can be built like
+any other branch (`--branch NAME`). Since v0.0029 the tab can also do **explicit remote
+writes** — upload a local branch, create a remote branch and merge remote branches into a
+remote branch (`--push-branch NAME`, `--create-branch ... --push`,
+`--merge-remote TARGET --merge SOURCE ...`): every write is confirmed, fast-forward only,
+never force-pushed, and only the configured remote repository is used. Details in
+`README.md` §"Local branches: create and auto-merge" and §"Remote branch operations
+(v0.0029)".
 
 ## Windows-only package (no VM, no Linux)
 
@@ -57,10 +62,15 @@ branches: create and auto-merge".
    **Storage** tab = retention; **Games** tab = install a finished build.
 5. **Branches** tab (v0.0028) → create a local branch from a local/remote base (optionally
    auto-merging local/remote branches into it in one step) or merge branches into an
-   existing local branch. Local only — nothing is pushed; a conflict cancels the whole
+   existing local branch. Local create/merge never push; a conflict cancels the whole
    operation (no new branch / target unchanged). Local branches are listed on the Build
    tab and built from the tool-managed branch repository (`BranchRepoPath`, default
    `F:\m2tw-branches`); remote branches remain the default source.
+   Since v0.0029 (manager 1.2.0) the tab also offers **explicit, confirmed remote writes**:
+   push a selected local branch, create a remote branch (create + push), and merge remote
+   branches into a remote branch — fast-forward only, never force-pushed, only the named
+   branch, only the configured remote (`SourceRepoUrl`); a conflict or failed push leaves
+   the remote unchanged and restores/removes the local target.
    Read next: `windows\README.md`, then `pipeline\PROVISION-BUILD.md`.
 
 ## Both cases

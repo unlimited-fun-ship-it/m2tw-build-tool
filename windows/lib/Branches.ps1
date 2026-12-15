@@ -870,3 +870,329 @@ function Merge-BranchesIntoLocal {
     }
     return $result
 }
+
+function Get-BranchGitHintLines {
+    <#
+    .SYNOPSIS
+      First few non-empty lines of git output as 'git said: ...' hint strings.
+    #>
+    param([string]$Text = '', [int]$MaxLines = 8)
+    $hints = @()
+    foreach ($line in @(([string]$Text) -split "`r?`n" | Select-Object -First $MaxLines)) {
+        if ([string]$line -and ([string]$line).Trim()) { $hints += ('git said: ' + ([string]$line).Trim()) }
+    }
+    return @($hints)
+}
+
+function Push-LocalBranch {
+    <#
+    .SYNOPSIS
+      Uploads the local branch Name to the remote branch of the same name on
+      RepoUrl.  Fast-forward only, never force-push:
+        * remote branch missing -> created (this is how a remote branch is made);
+        * remote == local -> up to date (no push needed);
+        * remote tip is an ancestor of local -> fast-forward push;
+        * remote has commits not in local / diverged -> refused (exit 4) and
+          nothing is pushed.
+      Returns {Name, RemoteName, RemoteUrl, Created, UpToDate, OldRemoteTip,
+      NewTip}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    $localSpec = ([string]$Name).Trim()
+    if (-not $localSpec) {
+        throw (New-BranchException -Message 'no local branch was given to upload' -Code 2 -Hints @('Pass -Name <local-branch>.'))
+    }
+    if (-not (Test-BranchNameValid -Name $localSpec)) {
+        throw (New-BranchException -Message ("invalid branch name: $localSpec") -Code 2)
+    }
+    if (-not $RepoUrl) {
+        throw (New-BranchException -Message 'the remote repository URL is empty, so nothing can be uploaded' -Code 4 -Hints @('Set the source repository URL on the Build tab (SourceRepoUrl) first.'))
+    }
+    return (Invoke-WithBranchLock -BranchRepoPath $BranchRepoPath -ScriptBlock {
+            [void](Initialize-BranchRepository -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl)
+            $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+            $match = @($local | Where-Object { [string]::Equals([string]$_.Name, $localSpec, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+            if ($match.Count -eq 0) {
+                throw (New-BranchException -Message ("local branch '$localSpec' does not exist in $BranchRepoPath") -Code 2 -Hints @('Create it first (Branches tab / --create-branch), then upload it.'))
+            }
+            $localName = [string]$match[0].Name
+            $localTip = [string]$match[0].Commit
+            $remote = @(Get-RemoteBranches -GitExe $GitExe -RepoUrl $RepoUrl)
+            $remoteMatch = @($remote | Where-Object { [string]::Equals([string]$_.Name, $localName, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+            $remoteName = $localName
+            $oldRemoteTip = ''
+            $remoteExists = ($remoteMatch.Count -gt 0)
+            if ($remoteExists) {
+                $remoteName = [string]$remoteMatch[0].Name
+                $oldRemoteTip = [string]$remoteMatch[0].Commit
+                if ($oldRemoteTip -eq $localTip) {
+                    return [pscustomobject]@{
+                        Name = $localName; RemoteName = $remoteName; RemoteUrl = $RepoUrl
+                        Created = $false; UpToDate = $true; OldRemoteTip = $oldRemoteTip; NewTip = $localTip
+                    }
+                }
+                $ancestor = Invoke-BranchGit -GitExe $GitExe -Arguments @('merge-base', '--is-ancestor', $oldRemoteTip, $localTip) -WorkingDirectory $BranchRepoPath
+                if ($ancestor.ExitCode -ne 0) {
+                    throw (New-BranchException -Message ("cannot push local branch '$localName': remote branch '$remoteName' has commits that are not in the local branch (or has diverged); nothing was pushed") -Code 4 -Hints @(
+                            "Merge the remote branch into the local branch first (for example merge origin/$remoteName into $localName and upload again).",
+                            'No force-push is ever performed.'
+                        ))
+                }
+            }
+            $push = Invoke-BranchGit -GitExe $GitExe -Arguments @('push', $RepoUrl, ('refs/heads/{0}:refs/heads/{1}' -f $localName, $remoteName)) -WorkingDirectory $BranchRepoPath
+            if ($push.ExitCode -ne 0) {
+                $hints = @(Get-BranchGitHintLines -Text $push.Text)
+                $hints += 'Check write access/credentials (Git Credential Manager or gh auth login) and the network connection.'
+                throw (New-BranchException -Message ("pushing local branch '$localName' failed; the remote branch was not changed") -Code 4 -Hints $hints)
+            }
+            return [pscustomobject]@{
+                Name = $localName; RemoteName = $remoteName; RemoteUrl = $RepoUrl
+                Created = (-not $remoteExists); UpToDate = $false; OldRemoteTip = $oldRemoteTip; NewTip = $localTip
+            }
+        })
+}
+
+function Merge-RemoteBranches {
+    <#
+    .SYNOPSIS
+      Merges remote branch(es) into another REMOTE branch on RepoUrl (auto-merge
+      only, fast-forward allowed, never force-push).  Target and sources are
+      remote branch names (an optional 'origin/' prefix is stripped; a plain
+      name means the remote branch even when a local branch of that name
+      exists).
+
+      A local branch with the target name is kept consistent: absent -> created
+      at the remote tip and kept after success; behind the remote -> fast-
+      forwarded to the remote tip first; ahead/diverged -> refused (exit 2)
+      without touching anything; checked out in a worktree -> refused (exit 2).
+      On a merge conflict or push failure the local target is restored (deleted
+      if it was created) and the remote branch is unchanged.
+
+      Returns {Target, RemoteUrl, OldRemoteTip, NewRemoteTip, OldLocalTip,
+      LocalTip, CreatedLocal, Merged, UpToDate}.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$GitExe,
+        [Parameter(Mandatory = $true)][string]$BranchRepoPath,
+        [string]$RepoUrl = '',
+        [Parameter(Mandatory = $true)][string]$Target,
+        [string[]]$Sources = @()
+    )
+    $targetName = ([string]$Target).Trim()
+    if ($targetName.StartsWith('origin/')) { $targetName = $targetName.Substring(7) }
+    if (-not (Test-BranchNameValid -Name $targetName)) {
+        throw (New-BranchException -Message ("invalid target remote branch name: $targetName") -Code 2)
+    }
+    $sourceList = @()
+    foreach ($item in @($Sources)) {
+        foreach ($part in @(([string]$item) -split ',')) {
+            $trimmed = ([string]$part).Trim()
+            if (-not $trimmed) { continue }
+            if ($trimmed.StartsWith('origin/')) { $trimmed = $trimmed.Substring(7) }
+            if (-not (Test-BranchNameValid -Name $trimmed)) {
+                throw (New-BranchException -Message ("invalid source remote branch name: $trimmed") -Code 2)
+            }
+            $sourceList += $trimmed
+        }
+    }
+    if ($sourceList.Count -eq 0) {
+        throw (New-BranchException -Message 'no source branch was given to merge' -Code 2 -Hints @('Select at least one remote branch to merge.'))
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $unique = @()
+    foreach ($source in $sourceList) {
+        if ([string]::Equals($source, $targetName, [StringComparison]::OrdinalIgnoreCase)) {
+            throw (New-BranchException -Message ("cannot merge remote branch '$targetName' into itself") -Code 2)
+        }
+        if ($seen.Add($source)) { $unique += $source }
+    }
+    if (-not $RepoUrl) {
+        throw (New-BranchException -Message 'the remote repository URL is empty' -Code 4 -Hints @('Set the source repository URL on the Build tab (SourceRepoUrl) first.'))
+    }
+    return (Invoke-WithBranchLock -BranchRepoPath $BranchRepoPath -ScriptBlock {
+            [void](Initialize-BranchRepository -GitExe $GitExe -BranchRepoPath $BranchRepoPath -RepoUrl $RepoUrl)
+            # Resolve the target and every source against the remote's actual
+            # branch names first (case-insensitive; the canonical names are used
+            # for fetching, pushing and messages).  A missing branch fails
+            # before any local branch is touched.
+            $remoteEntries = @(Get-RemoteBranches -GitExe $GitExe -RepoUrl $RepoUrl)
+            $targetEntry = @($remoteEntries | Where-Object { [string]::Equals([string]$_.Name, $targetName, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+            if ($targetEntry.Count -eq 0) {
+                $hints = @('Check the branch name (Refresh branches), the network and the GitHub login.')
+                throw (New-BranchException -Message ("remote branch '$targetName' was not found in $RepoUrl or could not be fetched") -Code 4 -Hints $hints)
+            }
+            $canonicalTarget = [string]$targetEntry[0].Name
+            $resolved = @()
+            $canonicalSources = @()
+            foreach ($source in $unique) {
+                $sourceEntry = @($remoteEntries | Where-Object { [string]::Equals([string]$_.Name, $source, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+                if ($sourceEntry.Count -eq 0) {
+                    $hints = @('Check the branch name (Refresh branches), the network and the GitHub login.')
+                    throw (New-BranchException -Message ("remote branch '$source' was not found in $RepoUrl or could not be fetched") -Code 4 -Hints $hints)
+                }
+                $canonicalSource = [string]$sourceEntry[0].Name
+                if ([string]::Equals($canonicalSource, $canonicalTarget, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw (New-BranchException -Message ("cannot merge remote branch '$canonicalTarget' into itself") -Code 2)
+                }
+                $already = $false
+                foreach ($existingSource in $canonicalSources) {
+                    if ([string]::Equals([string]$existingSource, $canonicalSource, [StringComparison]::OrdinalIgnoreCase)) { $already = $true; break }
+                }
+                if ($already) { continue }
+                $canonicalSources += $canonicalSource
+                $resolved += [pscustomobject]@{ Name = $canonicalSource; Ref = ('refs/remotes/origin/' + $canonicalSource); Commit = [string]$sourceEntry[0].Commit }
+            }
+            # Everything below uses the canonical remote target name.
+            $targetName = $canonicalTarget
+            $fetchTarget = Invoke-BranchGit -GitExe $GitExe -Arguments @('fetch', '--force', '--no-tags', '--quiet', 'origin', ('+refs/heads/{0}:refs/remotes/origin/{0}' -f $targetName)) -WorkingDirectory $BranchRepoPath
+            if ($fetchTarget.ExitCode -ne 0) {
+                $hints = @(Get-BranchGitHintLines -Text $fetchTarget.Text)
+                $hints += 'Check the branch name (Refresh branches), the network and the GitHub login.'
+                throw (New-BranchException -Message ("remote branch '$targetName' was not found in $RepoUrl or could not be fetched") -Code 4 -Hints $hints)
+            }
+            $remoteRev = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', '--quiet', ("refs/remotes/origin/{0}^{{commit}}" -f $targetName)) -WorkingDirectory $BranchRepoPath
+            if ($remoteRev.ExitCode -ne 0 -or -not $remoteRev.Text.Trim()) {
+                throw (New-BranchException -Message ("cannot resolve remote branch '$targetName'") -Code 4)
+            }
+            $remoteTip = $remoteRev.Text.Trim()
+            foreach ($resolvedSource in $resolved) {
+                $sourceName = [string]$resolvedSource.Name
+                $fetch = Invoke-BranchGit -GitExe $GitExe -Arguments @('fetch', '--force', '--no-tags', '--quiet', 'origin', ('+refs/heads/{0}:refs/remotes/origin/{0}' -f $sourceName)) -WorkingDirectory $BranchRepoPath
+                if ($fetch.ExitCode -ne 0) {
+                    $hints = @(Get-BranchGitHintLines -Text $fetch.Text)
+                    $hints += 'Check the branch name (Refresh branches), the network and the GitHub login.'
+                    throw (New-BranchException -Message ("remote branch '$sourceName' was not found in $RepoUrl or could not be fetched") -Code 4 -Hints $hints)
+                }
+                $rev = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', '--quiet', ("refs/remotes/origin/{0}^{{commit}}" -f $sourceName)) -WorkingDirectory $BranchRepoPath
+                if ($rev.ExitCode -ne 0 -or -not $rev.Text.Trim()) {
+                    throw (New-BranchException -Message ("cannot resolve remote branch '$sourceName'") -Code 4)
+                }
+                $resolvedSource.Commit = $rev.Text.Trim()
+            }
+            # Match the local target branch (case-insensitive, like the rest of
+            # the Windows library).
+            $local = @(Get-LocalBranches -GitExe $GitExe -BranchRepoPath $BranchRepoPath)
+            $localMatch = @($local | Where-Object { [string]::Equals([string]$_.Name, $targetName, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+            $targetLocalName = $targetName
+            $createdLocal = $false
+            $oldLocalTip = ''
+            $ffedLocal = $false
+            if ($localMatch.Count -gt 0) {
+                $targetLocalName = [string]$localMatch[0].Name
+                $oldLocalTip = [string]$localMatch[0].Commit
+                $checkedOutAt = Get-BranchWorktreeEntry -GitExe $GitExe -BranchRepoPath $BranchRepoPath -BranchRef ('refs/heads/' + $targetLocalName)
+                if ($checkedOutAt) {
+                    throw (New-BranchException -Message ("local branch '$targetLocalName' is checked out in another worktree: $checkedOutAt") -Code 2 -Hints @(
+                            "Switch that worktree away from '$targetLocalName' or remove it first, then merge again.",
+                            ("Inspect: git -C `"$BranchRepoPath`" worktree list"),
+                            'Nothing was changed.'
+                        ))
+                }
+                if ($oldLocalTip -ne $remoteTip) {
+                    $ancestor = Invoke-BranchGit -GitExe $GitExe -Arguments @('merge-base', '--is-ancestor', $oldLocalTip, $remoteTip) -WorkingDirectory $BranchRepoPath
+                    if ($ancestor.ExitCode -ne 0) {
+                        throw (New-BranchException -Message ("local branch '$targetLocalName' has commits that are not on the remote branch '$targetName' (or has diverged); nothing was changed") -Code 2 -Hints @(
+                                "Upload it first (BranchOps.ps1 -Operation push -Name '$targetLocalName'), or move/delete the local branch.",
+                                'The remote merge uses the remote branch as its base; it never force-pushes.'
+                            ))
+                    }
+                    $ff = Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '-f', $targetLocalName, $remoteTip) -WorkingDirectory $BranchRepoPath
+                    if ($ff.ExitCode -ne 0) {
+                        throw (New-BranchException -Message ("cannot fast-forward local branch '$targetLocalName' to the remote tip") -Code 4 -Hints @(Get-BranchGitHintLines -Text $ff.Text))
+                    }
+                    $ffedLocal = $true
+                }
+            } else {
+                $create = Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '--no-track', $targetLocalName, ('refs/remotes/origin/' + $targetName)) -WorkingDirectory $BranchRepoPath
+                if ($create.ExitCode -ne 0) {
+                    throw (New-BranchException -Message ("cannot create local branch '$targetLocalName' for the remote merge") -Code 4 -Hints @(Get-BranchGitHintLines -Text $create.Text))
+                }
+                $createdLocal = $true
+            }
+            # Rollback for a failed merge/push: remove a just-created local
+            # branch, otherwise restore it to its pre-operation tip (also when
+            # it was only moved by the merge itself, not by the ff above).
+            $restoreLocal = {
+                if ($createdLocal) {
+                    [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '-D', $targetLocalName) -WorkingDirectory $BranchRepoPath)
+                } elseif ($oldLocalTip) {
+                    [void](Invoke-BranchGit -GitExe $GitExe -Arguments @('branch', '-f', $targetLocalName, $oldLocalTip) -WorkingDirectory $BranchRepoPath)
+                }
+            }
+            $ident = Invoke-BranchGit -GitExe $GitExe -Arguments @('var', 'GIT_COMMITTER_IDENT') -WorkingDirectory $BranchRepoPath
+            if ($ident.ExitCode -ne 0) {
+                & $restoreLocal
+                throw (New-BranchException -Message 'git author identity is not configured; a merge that creates a commit needs user.name and user.email' -Code 4 -Hints @("Set them once with: git config --global user.name `"...`" ; git config --global user.email `"...`""))
+            }
+            $origTip = $oldLocalTip
+            if ($createdLocal) { $origTip = $remoteTip }
+            try {
+                $mergeResult = Invoke-BranchMergeLoop -GitExe $GitExe -BranchRepoPath $BranchRepoPath -Target $targetLocalName -ResolvedSources @($resolved) -OrigTip $origTip -DeleteOnFailure:$createdLocal
+            } catch {
+                # Re-word the local merge failure for a remote merge: the
+                # remote branch was never touched.  MergeLoop already removed
+                # the worktree and restored/removed the local target.
+                $mergeException = $_.Exception
+                $mergeHints = @()
+                try {
+                    if ($mergeException.Data -and $mergeException.Data.Contains('Hints')) {
+                        foreach ($hint in @($mergeException.Data['Hints'])) {
+                            if ([string]$hint -match '^git said:') { $mergeHints += [string]$hint }
+                        }
+                    }
+                } catch { }
+                $failedSource = ''
+                $sourceMatch = [regex]::Match([string]$mergeException.Message, "auto-merge failed for source '([^']+)'")
+                if ($sourceMatch.Success) { $failedSource = $sourceMatch.Groups[1].Value }
+                if ($createdLocal) {
+                    $mergeHints += ("The remote branch '$targetName' was NOT changed (nothing was pushed); the new local branch '$targetLocalName' was removed again.")
+                } else {
+                    $localShort = $oldLocalTip
+                    if ($localShort.Length -gt 12) { $localShort = $localShort.Substring(0, 12) }
+                    $mergeHints += ("The remote branch '$targetName' was NOT changed (nothing was pushed); local branch '$targetLocalName' was restored to $localShort.")
+                }
+                if ($failedSource) {
+                    $mergeHints += 'Only clean/auto-merge-able merges are performed; resolve conflicts manually and try again.'
+                    throw (New-BranchException -Message ("auto-merge failed for source '$failedSource' into remote branch '$targetName' (conflict or merge error); NOTHING was pushed") -Code 4 -Hints $mergeHints)
+                }
+                $mergeHints += ('local merge error: ' + [string]$mergeException.Message)
+                throw (New-BranchException -Message ("merging remote branches into remote branch '$targetName' failed; NOTHING was pushed") -Code 4 -Hints $mergeHints)
+            }
+            $newTip = [string]$mergeResult.NewTip
+            $push = Invoke-BranchGit -GitExe $GitExe -Arguments @('push', $RepoUrl, ('refs/heads/{0}:refs/heads/{1}' -f $targetLocalName, $targetName)) -WorkingDirectory $BranchRepoPath
+            if ($push.ExitCode -ne 0) {
+                & $restoreLocal
+                $hints = @(Get-BranchGitHintLines -Text $push.Text)
+                if ($createdLocal) {
+                    $hints += 'The remote branch was not changed (another commit may have landed, or the login/network failed); the new local branch was removed again.'
+                } else {
+                    $hints += 'The remote branch was not changed (another commit may have landed, or the login/network failed); the local branch was restored.'
+                }
+                $hints += 'Run the merge again after checking the remote branch.'
+                throw (New-BranchException -Message ("pushing remote branch '$targetName' failed; the remote branch was not changed") -Code 4 -Hints $hints)
+            }
+            $final = Invoke-BranchGit -GitExe $GitExe -Arguments @('rev-parse', '--verify', ('refs/heads/{0}^{{commit}}' -f $targetLocalName)) -WorkingDirectory $BranchRepoPath
+            if ($final.ExitCode -ne 0 -or $final.Text.Trim() -ne $newTip) {
+                throw (New-BranchException -Message ("local branch '$targetLocalName' does not point at the merged commit after cleanup") -Code 4 -Hints @(
+                        ('expected ' + $newTip), ('found ' + $final.Text.Trim())
+                    ))
+            }
+            return [pscustomobject]@{
+                Target = $targetName
+                RemoteUrl = $RepoUrl
+                OldRemoteTip = $remoteTip
+                NewRemoteTip = $newTip
+                OldLocalTip = $oldLocalTip
+                LocalTip = $newTip
+                LocalName = $targetLocalName
+                CreatedLocal = $createdLocal
+                Merged = @($mergeResult.Merged)
+                UpToDate = @($mergeResult.UpToDate)
+            }
+        })
+}

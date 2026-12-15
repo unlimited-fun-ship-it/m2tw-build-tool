@@ -96,8 +96,12 @@ MAX_RETENTION = 10
 BRANCH_TABLE_HEADERS = ('Branch', 'REX folder', 'M2EX folder')
 #: Branches tab: local branch table (v0.0027), mirrors ``--branch-list --json``.
 LOCAL_BRANCH_HEADERS = ('Name', 'Commit', 'Subject')
-#: Branches tab: read-only "local only" note text (v0.0027).
-LOCAL_ONLY_NOTE = 'Local only — nothing is pushed.'
+#: Branches tab: read-only note about local-only vs explicit remote writes.
+#: v0.0027: local operations never pushed; v0.0029 adds explicit, confirmed
+#: remote writes (create+push, push selected local branch, merge remote branches).
+LOCAL_ONLY_NOTE = (
+    'Local only — nothing is pushed by local create/merge; remote writes are '
+    'separate, explicit and confirmed.')
 #: Build tab tooltip for a branch found in the local branch repository.
 LOCAL_BRANCH_TOOLTIP = (
     'local branch (local branch repository) — built from its local tip; '
@@ -861,7 +865,9 @@ class MainWindow(QMainWindow):
             required_branch_widgets = (
                 'branch_repo_edit', 'refresh_button', 'local_table',
                 'remote_list', 'name_edit', 'base_combo',
-                'create_source_list', 'create_button',
+                'create_source_list', 'create_button', 'push_new_check',
+                'push_button', 'remote_target_combo', 'remote_source_list',
+                'remote_merge_button',
                 'target_combo', 'source_list', 'merge_button', 'log',
                 'status_label', 'source_repo_label', 'branch_repo_label',
                 'note_label')
@@ -1636,9 +1642,17 @@ class BranchesTab(QWidget):
         self._pending_create = ''
         self._pending_create_base = ''
         self._pending_create_sources: list[str] = []
+        self._pending_create_push = False
         self._pending_merge: dict | None = None
+        self._pending_push = ''
+        self._pending_remote_merge: dict | None = None
         self._pending_refresh_note = ''
+        self._pending_refresh_error = ''
         self._status_summary = ''
+        #: Output text of the current streamed operation (used to tell whether
+        #: a create+push failure happened before or after the local branch was
+        #: created; the launcher prints the documented push-failure line).
+        self._run_output = ''
 
         layout = QVBoxLayout(self)
         splitter = QSplitter(Qt.Horizontal)
@@ -1661,9 +1675,12 @@ class BranchesTab(QWidget):
         self.branch_repo_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.note_label = _label(LOCAL_ONLY_NOTE, wrap=True, bold=True)
         self.note_label.setToolTip(
-            'Creating and merging local branches only touches the local branch '
-            'repository on this machine. Nothing is pushed, and no remote '
-            'branch, PR or release is modified.')
+            'Local create and local merge only touch the local branch '
+            'repository on this machine; they never push. Remote writes '
+            'happen only from the explicit, confirmed actions: pushing the '
+            'selected local branch, creating + pushing a new branch, or '
+            'merging remote branches into a remote branch. No force push, no '
+            'tags/PRs/releases.')
         repo_row = QHBoxLayout()
         repo_row.addWidget(_label('M2TW_BRANCH_REPO'))
         self.branch_repo_edit = QLineEdit()
@@ -1681,8 +1698,10 @@ class BranchesTab(QWidget):
         info_layout.addLayout(repo_row)
         info_layout.addWidget(_muted(
             'Leave M2TW_BRANCH_REPO empty to use the launcher default. The '
-            'remote source repository is only read (listed, fetched as a '
-            'base/source); local branches exist only on this machine.'))
+            'remote source repository is read for listing/fetching and written '
+            'only by the explicit, confirmed remote actions below (fast-forward '
+            'only, no force). Local branches live in the local branch '
+            'repository on this machine.'))
         content_layout.addWidget(info_box)
 
         refresh_row = QHBoxLayout()
@@ -1705,19 +1724,40 @@ class BranchesTab(QWidget):
         local_layout = QVBoxLayout(local_box)
         self.local_table = _table(LOCAL_BRANCH_HEADERS, stretch_columns=(0, 2))
         self.local_table.setMinimumHeight(110)
+        self.local_table.setToolTip(
+            'Select a local branch row to push it to the remote (creates the '
+            'remote branch if missing; fast-forward only, no force).')
+        self.local_table.itemSelectionChanged.connect(self._local_selection_changed)
         local_layout.addWidget(self.local_table, 1)
         self.local_empty_label = _muted(
             'No local branches yet — create one below (or press "Refresh branches").')
         local_layout.addWidget(self.local_empty_label)
+        push_row = QHBoxLayout()
+        self.push_button = _button(
+            'Push selected local branch to remote', self.push_selected_branch,
+            'Push the selected local branch to the remote (launcher '
+            '--push-branch NAME; fast-forward only, creates the remote branch '
+            'if missing, no force)')
+        self.push_button.setEnabled(False)
+        push_row.addWidget(self.push_button)
+        push_row.addStretch(1)
+        local_layout.addLayout(push_row)
+        local_layout.addWidget(_muted(
+            'Pushing uploads the selected local branch to the remote branch of '
+            'the same name: the remote branch is created if missing, otherwise '
+            'it is fast-forwarded only when the local branch is ahead. No '
+            'force; a diverged remote branch is refused and nothing is pushed. '
+            'You will be asked to confirm the remote URL and branch first.'))
         content_layout.addWidget(local_box, 1)
 
-        remote_box = QGroupBox('Remote branches (source repository, read-only)')
+        remote_box = QGroupBox('Remote branches (source repository)')
         remote_layout = QVBoxLayout(remote_box)
         self.remote_list = QListWidget()
         self.remote_list.setMinimumHeight(90)
         self.remote_list.setToolTip(
-            'Branches on the source repository (read-only). Remote branches '
-            'are only listed and fetched as a base/source; nothing is pushed.')
+            'Branches on the source repository. They are listed and fetched as '
+            'bases/sources; remote branches are written only by the explicit, '
+            'confirmed remote actions below (fast-forward only, no force).')
         remote_layout.addWidget(self.remote_list, 1)
         self.remote_status = _muted('')
         self.remote_status.setWordWrap(True)
@@ -1754,8 +1794,21 @@ class BranchesTab(QWidget):
             'all unticked to only create the branch. Auto-merge only: a '
             'conflict removes the new branch again and nothing is changed.')
         create_layout.addWidget(self.create_source_list, 1)
+        self.push_new_check = QCheckBox(
+            'Also push the new branch to the remote (create remote branch)')
+        self.push_new_check.setToolTip(
+            'When ticked, the new branch is pushed to the remote after the '
+            'local create(+merge) succeeds, creating remote branch NAME '
+            '(launcher --create-branch ... --push). Fast-forward only, no '
+            'force; the remote branch NAME must not already exist. You will be '
+            'asked to confirm the remote URL and new branch first. If the push '
+            'fails, the local branch is kept and the remote branch is not '
+            'created.')
+        create_layout.addWidget(self.push_new_check)
         create_layout.addWidget(_muted(
-            'Creates a local branch only — nothing is pushed. The base '
+            'Creates a local branch; nothing is pushed unless "Also push the '
+            'new branch to the remote" is ticked (then the remote branch of '
+            'the same name is created; fast-forward only, no force). The base '
             'defaults to 2022, or the first checked branch on the Build tab '
             'when 2022 is not available. Ticked branches are merged into the '
             'new branch in the same step (auto-merge only: a conflict or merge '
@@ -1764,7 +1817,7 @@ class BranchesTab(QWidget):
         self.create_button = _button(
             'Create local branch', self.create_branch,
             'launcher/m2tw-latest-build --create-branch NAME --from BASE '
-            '[--merge SOURCE ...]')
+            '[--merge SOURCE ...] [--push]')
         create_row.addWidget(self.create_button)
         create_row.addStretch(1)
         create_layout.addLayout(create_row)
@@ -1805,9 +1858,54 @@ class BranchesTab(QWidget):
         merge_layout.addLayout(merge_row)
         content_layout.addWidget(merge_box)
 
+        remote_merge_box = QGroupBox(
+            'Merge remote branches into a remote branch (push on success)')
+        remote_merge_layout = QVBoxLayout(remote_merge_box)
+        remote_merge_form = QFormLayout()
+        self.remote_target_combo = _combo(
+            [], tooltip='Target: an existing REMOTE branch (launcher '
+                        '--merge-remote TARGET)')
+        self.remote_target_combo.setToolTip(
+            'Target of the remote merge: remote branches only (plain names; '
+            'launcher --merge-remote TARGET). The target must exist on the '
+            'remote.')
+        self.remote_target_combo.currentIndexChanged.connect(
+            self._remote_target_changed)
+        remote_merge_form.addRow('Target remote branch', self.remote_target_combo)
+        remote_merge_layout.addLayout(remote_merge_form)
+        remote_merge_layout.addWidget(_muted(
+            'Remote source branches to merge into the remote target (remote '
+            'branches only; the target itself is excluded):'))
+        self.remote_source_list = QListWidget()
+        self.remote_source_list.setMinimumHeight(90)
+        self.remote_source_list.setToolTip(
+            'Remote source branches (launcher --merge-remote TARGET --merge '
+            'SOURCE ...). Can be empty or one/more; the target is excluded.')
+        remote_merge_layout.addWidget(self.remote_source_list, 1)
+        self.remote_merge_note = _muted(
+            'Auto-merge only: a conflict (or any other merge failure) cancels '
+            'the whole merge, restores the local target branch and leaves the '
+            'remote branch unchanged. Only the target remote branch is pushed, '
+            'and only on success. No force push; nothing else on the remote is '
+            'changed. A local branch named like the target is created or '
+            'fast-forwarded as part of the merge, or the merge is refused if '
+            'it has unpushed commits. You will be asked to confirm the remote '
+            'URL, target and sources first.')
+        remote_merge_layout.addWidget(self.remote_merge_note)
+        remote_merge_row = QHBoxLayout()
+        self.remote_merge_button = _button(
+            'Merge remote branches', self.merge_remote_branches,
+            'launcher/m2tw-latest-build --merge-remote TARGET --merge '
+            'SOURCE [...] (no force; remote updated only on success)')
+        remote_merge_row.addWidget(self.remote_merge_button)
+        remote_merge_row.addStretch(1)
+        remote_merge_layout.addLayout(remote_merge_row)
+        content_layout.addWidget(remote_merge_box)
+
         # Keep wrapped labels readable: the scroll area gives way on short
         # windows instead of squashing the boxes.
-        for box in (info_box, local_box, remote_box, create_box, merge_box):
+        for box in (info_box, local_box, remote_box, create_box, merge_box,
+                    remote_merge_box):
             box.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
 
         left_scroll = QScrollArea()
@@ -1849,7 +1947,9 @@ class BranchesTab(QWidget):
         self._remote = []
         self._remote_error = ''
         self._pending_refresh_note = ''
+        self._pending_refresh_error = ''
         self._status_summary = ''
+        self.push_new_check.setChecked(False)
         self._reset_tables()
         self._update_info_labels()
         self._set_status('Branches not loaded yet — press "Refresh branches".')
@@ -1915,6 +2015,32 @@ class BranchesTab(QWidget):
             self.merge_button.setToolTip(
                 'Create a local branch first: merging only targets an existing '
                 'local branch.')
+        selected_local = self.selected_local_branch()
+        self.push_button.setEnabled(not busy and bool(selected_local))
+        if selected_local:
+            self.push_button.setToolTip(
+                'launcher/m2tw-latest-build --push-branch %s (fast-forward '
+                'only; creates the remote branch if missing; no force)'
+                % selected_local)
+        else:
+            self.push_button.setToolTip(
+                'Select a local branch in the table first; pushing uploads it '
+                'to the remote branch of the same name (fast-forward only, no '
+                'force).')
+        has_remote_target = self.remote_target_combo.count() > 0
+        self.remote_merge_button.setEnabled(not busy and has_remote_target)
+        if has_remote_target:
+            self.remote_merge_button.setToolTip(
+                'launcher/m2tw-latest-build --merge-remote TARGET --merge '
+                'SOURCE [...] (fast-forward only; remote updated only on '
+                'success; no force)')
+        else:
+            self.remote_merge_button.setToolTip(
+                'Refresh branches first: remote branches are required for a '
+                'remote merge.')
+
+    def _local_selection_changed(self, *_args) -> None:
+        self._update_action_buttons()
 
     def _set_busy(self, busy: bool, kind: str = '', message: str = '') -> None:
         self._busy = bool(busy)
@@ -1925,7 +2051,20 @@ class BranchesTab(QWidget):
 
     # -- log --------------------------------------------------------------
     def append_log(self, text: str) -> None:
+        if text:
+            # Keep the tail of the current operation's output: the create+push
+            # failure path distinguishes "local branch not created" from
+            # "local branch created, push failed" from the launcher's output.
+            self._run_output = (self._run_output + text)[-65536:]
         self.log.append(text)
+
+    def _create_push_failed(self) -> bool:
+        """True when the streamed launcher output reports a push failure
+        after the new local branch was created (v0.0029 contract wording)."""
+        output = self._run_output or ''
+        return ('was created locally, but the push failed' in output
+                or ('push failed' in output
+                    and 'remote branch was not changed' in output))
 
     def log_line(self, text: str = '') -> None:
         self.log.line(text)
@@ -1943,6 +2082,8 @@ class BranchesTab(QWidget):
             self.create_source_list.clear()
             self.target_combo.clear()
             self.source_list.clear()
+            self.remote_target_combo.clear()
+            self.remote_source_list.clear()
         finally:
             self._syncing = False
         self.local_empty_label.setVisible(True)
@@ -1951,6 +2092,7 @@ class BranchesTab(QWidget):
         self._update_action_buttons()
 
     def _fill_local_table(self) -> None:
+        selected = self.selected_local_branch()
         self.local_table.setRowCount(0)
         for entry in self._local:
             row = self.local_table.rowCount()
@@ -1962,6 +2104,21 @@ class BranchesTab(QWidget):
                 row, 1, _make_item(short, tooltip=entry.get('commit') or ''))
             self.local_table.setItem(row, 2,
                                      _make_item(entry.get('subject') or ''))
+        # Keep the selected branch across refreshes; default to the first row
+        # so "Push selected local branch to remote" is usable with one click.
+        target_row = -1
+        for row in range(self.local_table.rowCount()):
+            item = self.local_table.item(row, 0)
+            if item is not None and item.text() == selected:
+                target_row = row
+                break
+        if target_row < 0 and self.local_table.rowCount():
+            target_row = 0
+        if target_row >= 0:
+            self.local_table.selectRow(target_row)
+        else:
+            self.local_table.clearSelection()
+            self._update_action_buttons()
 
     def _fill_remote_list(self) -> None:
         self.remote_list.clear()
@@ -1975,6 +2132,22 @@ class BranchesTab(QWidget):
                 tooltip += ' at %s' % entry['commit']
             item.setToolTip(tooltip)
             self.remote_list.addItem(item)
+
+    def selected_local_branch(self) -> str:
+        """Name of the local branch row selected in the local table, or ''."""
+        selection = self.local_table.selectionModel()
+        if selection is None:
+            return ''
+        rows = selection.selectedRows()
+        if not rows:
+            return ''
+        item = self.local_table.item(rows[0].row(), 0)
+        return item.text().strip() if item is not None else ''
+
+    def _remote_url(self) -> str:
+        """The remote URL a remote write goes to (Build tab / M2TW_REPO_URL)."""
+        return (self.win.build_tab.repo_value()
+                or paths.repo_url(self.win.cfg.values))
 
     def _current_base(self) -> str:
         data = self.base_combo.currentData()
@@ -2162,6 +2335,86 @@ class BranchesTab(QWidget):
         return [str(self.base_combo.itemData(index))
                 for index in range(self.base_combo.count())]
 
+    # -- remote-merge (v0.0029) ------------------------------------------
+    def _rebuild_remote_merge_forms(self) -> None:
+        """Populate the remote-merge target/source lists from the catalog.
+
+        Remote names are plain (the launcher treats plain names as remote for
+        ``--merge-remote``); the target is excluded from the sources and both
+        the target and the ticked sources are preserved across refreshes.
+        """
+        previous_target = (str(self.remote_target_combo.currentData() or '')
+                           if self.remote_target_combo.count() else '')
+        previous_sources = set(self._selected_remote_sources())
+        remote_names = [entry['name'] for entry in self._remote]
+        self._syncing = True
+        try:
+            self.remote_target_combo.clear()
+            for name in remote_names:
+                self.remote_target_combo.addItem('%s  (remote)' % name, name)
+            if previous_target:
+                index = self.remote_target_combo.findData(previous_target)
+                if index >= 0:
+                    self.remote_target_combo.setCurrentIndex(index)
+        finally:
+            self._syncing = False
+        self._rebuild_remote_sources(keep_checked=previous_sources)
+        self._update_action_buttons()
+
+    def _rebuild_remote_sources(self, keep_checked=None) -> None:
+        target = (str(self.remote_target_combo.currentData() or '')
+                  if self.remote_target_combo.count() else '')
+        keep = (set(keep_checked) if keep_checked is not None
+                else set(self._selected_remote_sources()))
+        entries: list[tuple[str, str, bool]] = []
+        if target:
+            for entry in self._remote:
+                name = entry['name']
+                if name == target:
+                    continue
+                entries.append((name, '%s  (remote)' % name, name in keep))
+        self._syncing = True
+        try:
+            self.remote_source_list.clear()
+            for ref, label, checked in entries:
+                item = QListWidgetItem(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                item.setData(Qt.UserRole, ref)
+                self.remote_source_list.addItem(item)
+        finally:
+            self._syncing = False
+
+    def _selected_remote_sources(self) -> list[str]:
+        sources: list[str] = []
+        for row in range(self.remote_source_list.count()):
+            item = self.remote_source_list.item(row)
+            if item.checkState() != Qt.Checked:
+                continue
+            ref = item.data(Qt.UserRole) or item.text()
+            if ref and ref not in sources:
+                sources.append(ref)
+        return sources
+
+    def remote_target_refs(self) -> list[str]:
+        """Remote-merge target names currently offered (tests/diagnostics)."""
+        return [str(self.remote_target_combo.itemData(index))
+                for index in range(self.remote_target_combo.count())]
+
+    def remote_source_refs(self) -> list[str]:
+        """Remote-merge source names currently offered (tests/diagnostics)."""
+        refs: list[str] = []
+        for row in range(self.remote_source_list.count()):
+            item = self.remote_source_list.item(row)
+            refs.append(item.data(Qt.UserRole) or item.text())
+        return refs
+
+    def _remote_target_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        self._rebuild_remote_sources()
+        self._update_action_buttons()
+
     # -- refresh ----------------------------------------------------------
     def refresh_branches(self) -> None:
         if self._busy:
@@ -2170,6 +2423,7 @@ class BranchesTab(QWidget):
         argv = paths.script_argv(launcher)
         if argv is None:
             self._pending_refresh_note = ''
+            self._pending_refresh_error = ''
             self._report_missing_launcher(launcher)
             return
         # Save the managed block first: the launcher sources M2TW_CONFIG_FILE
@@ -2177,6 +2431,7 @@ class BranchesTab(QWidget):
         # the settings file for --branch-list to see it.
         if not self.win.save_settings(quiet=True):
             self._pending_refresh_note = ''
+            self._pending_refresh_error = ''
             self._set_status('Branch refresh cancelled: could not save the '
                              'settings file.', error=True)
             return
@@ -2191,7 +2446,9 @@ class BranchesTab(QWidget):
     def _on_refresh_done(self, result: runner.CommandResult) -> None:
         self._refresh_call = None
         note = self._pending_refresh_note
+        error_note = self._pending_refresh_error
         self._pending_refresh_note = ''
+        self._pending_refresh_error = ''
         self._set_busy(False)
         if not result.ok:
             self.log_line('[gui] branch list failed: %s' % result.describe())
@@ -2216,7 +2473,12 @@ class BranchesTab(QWidget):
                              'usable JSON — see the log.', error=True)
             return
         self._apply_branch_list(payload)
-        if note:
+        if error_note:
+            # A follow-up refresh after a partial success (create+push: the
+            # local branch exists but the push failed) must keep the error
+            # status visible instead of replacing it with the normal summary.
+            self._set_status(error_note, error=True)
+        elif note:
             self._set_status(note + ' ' + self._status_summary)
 
     def _apply_branch_list(self, payload: dict) -> None:
@@ -2232,6 +2494,7 @@ class BranchesTab(QWidget):
             self._rebuild_base_combo()
             self._rebuild_create_sources()
             self._rebuild_merge_forms()
+            self._rebuild_remote_merge_forms()
         finally:
             self._syncing = False
         self._update_info_labels()
@@ -2299,12 +2562,45 @@ class BranchesTab(QWidget):
         if argv is None:
             self._report_missing_launcher(launcher)
             return
+        push = self.push_new_check.isChecked()
+        if push:
+            url = self._remote_url()
+            merge_text = ((' (merging %s)' % ', '.join(sources))
+                          if sources else '')
+            if not self.win.confirm(
+                    'Create remote branch?',
+                    "Create local branch '%s' from %s%s and push it to the "
+                    'remote to create remote branch %s?\n\n'
+                    'Remote repository: %s\nNew remote branch: %s'
+                    % (name, base, merge_text, name, url, name),
+                    detail=(
+                        'This pushes the new local branch to %s to create the '
+                        'new remote branch %s.\n'
+                        'Fast-forward only: no force push; only the new remote '
+                        'branch %s is written and nothing else on the remote is '
+                        'modified.\n'
+                        'If the push fails, the new local branch is kept and '
+                        'the remote branch is NOT created.\n\n'
+                        'Launcher command:\n  launcher/m2tw-latest-build '
+                        '--create-branch %s --from %s%s --push'
+                        % (url, name, name, name, base,
+                           ''.join(' --merge %s' % source
+                                   for source in sources)))):
+                self.log_line('[gui] create remote branch cancelled by the '
+                              'user — nothing was created and nothing was '
+                              'pushed.')
+                self._set_status('Create cancelled — nothing was created and '
+                                 'nothing was pushed.')
+                return
         if not self.win.save_settings(quiet=True):
             return
         args = list(argv) + ['--create-branch', name, '--from', base]
         for source in sources:
             args.extend(['--merge', source])
+        if push:
+            args.append('--push')
         env = self.win.launch_env()
+        self._run_output = ''
         self.log_line('')
         self.log_line('=' * 78)
         self.log_line('[gui] create local branch: %s'
@@ -2313,14 +2609,20 @@ class BranchesTab(QWidget):
             self.log_line('[gui] merge sources: %s (auto-merge only; a conflict '
                           'removes the new branch again and nothing is changed)'
                           % ', '.join(sources))
+        if push:
+            self.log_line('[gui] push requested: the new branch will be pushed '
+                          'to %s to create remote branch %s (fast-forward only, '
+                          'no force).' % (self._remote_url(), name))
         self.log_line('=' * 78)
         self._pending_create = name
         self._pending_create_base = base
         self._pending_create_sources = list(sources)
+        self._pending_create_push = bool(push)
         merge_note = (' and merging %d source(s)' % len(sources)) if sources else ''
+        push_note = ' and pushing it to the remote' if push else ''
         self._set_busy(True, 'create',
-                       'Creating local branch %s from %s%s ...'
-                       % (name, base, merge_note))
+                       'Creating local branch %s from %s%s%s ...'
+                       % (name, base, merge_note, push_note))
         self._runner = self.win.start_stream(
             args, env, self.append_log, self._on_create_finished,
             self._on_stream_failed)
@@ -2330,13 +2632,27 @@ class BranchesTab(QWidget):
         name = self._pending_create
         base = self._pending_create_base
         sources = list(self._pending_create_sources)
+        push = bool(self._pending_create_push)
         self._pending_create = ''
         self._pending_create_base = ''
         self._pending_create_sources = []
+        self._pending_create_push = False
+        push_failed = bool(push and exit_code != 0 and self._create_push_failed())
         self._set_busy(False)
+        if push:
+            # The push is a one-shot action: do not leave it ticked for the
+            # next create (a retry must be deliberate).
+            self.push_new_check.setChecked(False)
         self.log_line('')
         if exit_code == 0:
-            if sources:
+            if push:
+                self.log_line('[gui] local branch %s created%s and pushed to '
+                              'the remote (remote branch %s created); adding it '
+                              'to the Build tab branch list and refreshing.'
+                              % (name, (' with %d merge source(s)'
+                                        % len(sources)) if sources else '',
+                                 name))
+            elif sources:
                 self.log_line('[gui] local branch %s created with %d merge '
                               'source(s); adding it to the Build tab branch '
                               'list and refreshing.' % (name, len(sources)))
@@ -2351,10 +2667,47 @@ class BranchesTab(QWidget):
                 note += ' (merge sources: %s)' % ', '.join(sources)
             if not added:
                 note += ' (it was already in the Build branch list)'
-            self._pending_refresh_note = note + '.'
+            if push:
+                note += ('; pushed to the remote (remote branch %s created).'
+                         % name)
+            else:
+                note += '.'
+            self._pending_refresh_note = note
             self.refresh_branches()
             return
-        if sources:
+        if push_failed:
+            # Local create(+merge) succeeded, then the push failed: the local
+            # branch exists and is kept, the remote branch was NOT created.
+            self.log_line('[gui] local branch %s was created locally, but the '
+                          'push failed — remote branch %s was not created; '
+                          'refreshing the branch lists.' % (name, name))
+            added = self.win.build_tab.add_branch_selection(name, checked=True)
+            self.name_edit.clear()
+            self._clear_create_sources()
+            self._pending_refresh_note = ''
+            self._pending_refresh_error = (
+                'Create push failed (exit %d) — local branch %s was created '
+                'locally, but the push failed; remote branch %s was not created '
+                '(the remote branch was not changed). The new local branch is '
+                'in the Build tab branch list.%s See the log.'
+                % (exit_code, name, name,
+                   '' if added else ' It was already in that list.'))
+            self.refresh_branches()
+            return
+        if push:
+            self.log_line('[gui] create failed with exit code %d — no local '
+                          'branch was created and nothing was pushed.'
+                          % exit_code)
+            if sources:
+                message = ('Create failed (exit %d) — no local branch was '
+                           'created and nothing was pushed (a failed '
+                           'create+merge removes the new branch again); nothing '
+                           'was changed. See the log.' % exit_code)
+            else:
+                message = ('Create failed (exit %d) — no local branch was '
+                           'created and nothing was pushed; nothing was '
+                           'changed. See the log.' % exit_code)
+        elif sources:
             self.log_line('[gui] create+merge failed with exit code %d — no new '
                           'local branch was kept; nothing was changed.'
                           % exit_code)
@@ -2432,6 +2785,190 @@ class BranchesTab(QWidget):
                       'whole merge')
         self._set_status('Merge failed (exit %d): %s. Local branch %s is '
                          'unchanged. See the log.' % (exit_code, reason, target),
+                         error=True)
+
+    # -- push selected local branch (v0.0029) -----------------------------
+    def push_selected_branch(self) -> None:
+        if self._busy:
+            return
+        name = self.selected_local_branch()
+        if not name:
+            self._report_error('Select a local branch in the table first '
+                               '(push cancelled; nothing was pushed).')
+            return
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._report_missing_launcher(launcher)
+            return
+        url = self._remote_url()
+        if not self.win.confirm(
+                'Push local branch to remote?',
+                "Push local branch '%s' to the remote?\n\n"
+                'Remote repository: %s\nRemote branch: %s (same name)\n\n'
+                'Fast-forward only: the remote branch is created if it is '
+                'missing; an existing remote branch is only updated when your '
+                'local branch is ahead. No force push. If the remote branch '
+                'has commits that are not in your local branch, the push is '
+                'refused and nothing is pushed.' % (name, url, name),
+                detail=(
+                    'Launcher command:\n  launcher/m2tw-latest-build '
+                    '--push-branch %s\n'
+                    'Only remote branch %s on %s is written; local branch %s '
+                    'is not changed.' % (name, name, url, name))):
+            self.log_line('[gui] push of local branch %s cancelled by the user '
+                          '— nothing was pushed.' % name)
+            self._set_status('Push cancelled — nothing was pushed.')
+            return
+        if not self.win.save_settings(quiet=True):
+            return
+        args = list(argv) + ['--push-branch', name]
+        env = self.win.launch_env()
+        self._run_output = ''
+        self.log_line('')
+        self.log_line('=' * 78)
+        self.log_line('[gui] push local branch: %s' % runner.describe_argv(args))
+        self.log_line('=' * 78)
+        self._pending_push = name
+        self._set_busy(True, 'push',
+                       'Pushing local branch %s to the remote (fast-forward '
+                       'only) ...' % name)
+        self._runner = self.win.start_stream(
+            args, env, self.append_log, self._on_push_finished,
+            self._on_stream_failed)
+
+    def _on_push_finished(self, exit_code: int) -> None:
+        self._runner = None
+        name = self._pending_push
+        self._pending_push = ''
+        self._set_busy(False)
+        self.log_line('')
+        if exit_code == 0:
+            self.log_line('[gui] push finished: local branch %s -> remote '
+                          'branch %s.' % (name, name))
+            self._pending_refresh_note = ('Pushed local branch %s to the '
+                                          'remote.' % name)
+            self.refresh_branches()
+            return
+        self.log_line('[gui] push failed with exit code %d — the remote branch '
+                      '%s was not changed and local branch %s is unchanged.'
+                      % (exit_code, name, name))
+        if exit_code == 75:
+            reason = ('the branch repository is busy (another branch operation '
+                      'holds the lock)')
+        elif exit_code == 2:
+            reason = ('the launcher refused the request (e.g. the local branch '
+                      'is missing or the name is invalid)')
+        else:
+            reason = ('fast-forward only: the remote branch was not changed '
+                      '(the remote branch has commits not in the local branch, '
+                      'or the push was rejected / network or auth failed)')
+        self._set_status('Push failed (exit %d): %s. The remote branch %s was '
+                         'not changed and local branch %s is unchanged. See the '
+                         'log.' % (exit_code, reason, name, name), error=True)
+
+    # -- merge remote branches into a remote branch (v0.0029) -------------
+    def merge_remote_branches(self) -> None:
+        if self._busy:
+            return
+        target = (str(self.remote_target_combo.currentData() or '')
+                  if self.remote_target_combo.count() else '')
+        if not target:
+            self._report_error('No remote branch to merge into — press '
+                               '"Refresh branches" first (nothing was pushed).')
+            return
+        sources = self._selected_remote_sources()
+        if not sources:
+            self._report_error('Tick at least one remote source branch to merge '
+                               'into %s (merge cancelled; nothing was pushed).'
+                               % target)
+            return
+        launcher = self.win.tools['launcher']
+        argv = paths.script_argv(launcher)
+        if argv is None:
+            self._report_missing_launcher(launcher)
+            return
+        url = self._remote_url()
+        if not self.win.confirm(
+                'Merge remote branches?',
+                "Merge remote branch(es) %s into remote branch '%s'?\n\n"
+                'Remote repository: %s\nTarget remote branch: %s\n'
+                'Source remote branches: %s\n\n'
+                'Auto-merge only: a conflict or any other merge failure cancels '
+                'the whole merge and the remote branch is not changed; the '
+                'remote branch is updated only on success. No force push. A '
+                'local branch named %s is created or fast-forwarded as part of '
+                'the merge, or the merge is refused if it has unpushed commits.'
+                % (', '.join(sources), target, url, target,
+                   ', '.join(sources), target),
+                detail=(
+                    'Launcher command:\n  launcher/m2tw-latest-build '
+                    '--merge-remote %s%s\n'
+                    'Only remote branch %s on %s is pushed, and only on '
+                    'success; nothing else on the remote is changed.'
+                    % (target,
+                       ''.join(' --merge %s' % source for source in sources),
+                       target, url))):
+            self.log_line('[gui] remote merge cancelled by the user — nothing '
+                          'was pushed; remote branch %s is unchanged.' % target)
+            self._set_status('Remote merge cancelled — nothing was pushed; '
+                             'remote branch %s is unchanged.' % target)
+            return
+        if not self.win.save_settings(quiet=True):
+            return
+        args = list(argv) + ['--merge-remote', target]
+        for source in sources:
+            args.extend(['--merge', source])
+        env = self.win.launch_env()
+        self._run_output = ''
+        self.log_line('')
+        self.log_line('=' * 78)
+        self.log_line('[gui] remote merge: %s' % runner.describe_argv(args))
+        self.log_line('=' * 78)
+        self._pending_remote_merge = {'target': target, 'sources': list(sources)}
+        self._set_busy(True, 'merge-remote',
+                       'Merging remote %s into remote branch %s (auto-merge '
+                       'only; nothing is pushed until the merge succeeds) ...'
+                       % (', '.join(sources), target))
+        self._runner = self.win.start_stream(
+            args, env, self.append_log, self._on_remote_merge_finished,
+            self._on_stream_failed)
+
+    def _on_remote_merge_finished(self, exit_code: int) -> None:
+        self._runner = None
+        pending = self._pending_remote_merge or {}
+        self._pending_remote_merge = None
+        target = str(pending.get('target') or '')
+        sources = list(pending.get('sources') or ())
+        self._set_busy(False)
+        self.log_line('')
+        if exit_code == 0:
+            self.log_line('[gui] remote merge finished: %s -> remote branch %s; '
+                          'only remote branch %s was pushed.'
+                          % (', '.join(sources), target, target))
+            self._pending_refresh_note = (
+                'Merged remote %s into remote branch %s.'
+                % (', '.join(sources), target))
+            self.refresh_branches()
+            return
+        self.log_line('[gui] remote merge failed with exit code %d — remote '
+                      'branch %s was not changed (nothing was pushed); local '
+                      'branch %s was restored to its previous tip (or left '
+                      'absent).' % (exit_code, target, target))
+        if exit_code == 75:
+            reason = ('the branch repository is busy (another branch operation '
+                      'holds the lock)')
+        elif exit_code == 2:
+            reason = ('the launcher refused the request (e.g. local target '
+                      'has unpushed commits or is checked out, or an invalid '
+                      'request)')
+        else:
+            reason = ('auto-merge only: a conflict, fetch error or push failure '
+                      'cancels the whole merge')
+        self._set_status('Remote merge failed (exit %d): %s. The remote branch '
+                         '%s is unchanged (nothing was pushed); local branch %s '
+                         'was restored to its previous tip (or left absent). '
+                         'See the log.' % (exit_code, reason, target, target),
                          error=True)
 
 
