@@ -23,7 +23,7 @@ user-chosen draft JSON file; it does not modify engine or game files.)
 | Surface | What it shows |
 | --- | --- |
 | Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.7)` |
-| Initial status bar | the same tool version + GUI version + settings file |
+| Initial status bar | the same tool version + GUI version (settings filename and controls sit in the status strip) |
 | About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, and the `git describe --tags` refresh as a fallback |
 | GitHub tab | header with the tool version plus a `Tool version` row |
 | `--version` | both versions on stdout, e.g. `python3 -m gui.m2tw_build_manager --version` or `gui/m2tw-build-manager --version` |
@@ -45,7 +45,12 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 ```
 
 Full screen can be toggled with **F11** or the **Full screen** button in the
-bottom bar.
+status strip.
+
+The main window uses edge-to-edge tab content. The settings filename, dirty
+indicator, and fullscreen/save/reload controls live in the bottom status strip;
+the Modding (beta) page removes its outer padding so its designer runs close to
+the window edges.
 
 ## Tabs
 

@@ -20,6 +20,7 @@ from PyQt5.QtWidgets import (
     QCompleter,
     QCheckBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -178,6 +179,8 @@ class ModdingTab(QWidget):
     # -- UI construction -------------------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(2)
 
         title = QLabel("Modding — design new events from the engine's vocabulary")
         title.setStyleSheet("font-size: 15pt; font-weight: 600;")
@@ -215,6 +218,7 @@ class ModdingTab(QWidget):
         splitter.addWidget(self._build_browser())
         builder_scroll = QScrollArea()
         builder_scroll.setWidgetResizable(True)
+        builder_scroll.setFrameShape(QFrame.NoFrame)
         builder_scroll.setWidget(self._build_builder())
         splitter.addWidget(builder_scroll)
         splitter.setStretchFactor(0, 1)
@@ -235,6 +239,7 @@ class ModdingTab(QWidget):
     def _build_browser(self) -> QWidget:
         box = QGroupBox("Engine vocabulary")
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(4, 4, 4, 4)
 
         self.vocab_tabs = QTabWidget()
 
@@ -285,6 +290,7 @@ class ModdingTab(QWidget):
     def _build_builder(self) -> QWidget:
         box = QGroupBox("Design a new event")
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(4, 4, 4, 4)
 
         label = QLabel("Name the new event")
         label.setStyleSheet("font-weight: 600;")

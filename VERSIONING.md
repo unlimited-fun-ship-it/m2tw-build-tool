@@ -938,6 +938,11 @@ drift without changing anything.
   the wheel scrolls the designer); REX's port label no longer says Rome Remastered;
   checking the counter marker auto-suggests a snake_case counter name.
   Linux GUI smoke tests: 45 pass.
+- `v0.0030.0005` (2026-12-18; working version, not tagged or released): trial
+  edge-to-edge Modding layout (page margins removed, no builder frame, smaller group-box
+  padding) and footer controls moved into the bottom status strip (settings filename,
+  dirty state, fullscreen, save, reload); startup status message shortened so it does not
+  collide at 1250 px. Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
