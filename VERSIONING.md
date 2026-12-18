@@ -3,8 +3,10 @@
 This directory is the build tool's **own local-only git repository**. It exists
 so that every version of the build tool can be inspected, compared, or restored.
 
-- There is **no remote**. Nothing is pushed to GitHub or anywhere else unless the
-  user explicitly asks.
+- The public repository is
+  <https://github.com/unlimited-fun-ship-it/m2tw-build-tool>. Pushing happens only
+  when the user explicitly asks; GitHub releases and annotated tags are separate
+  and are not created until requested.
 - The **m2tw game source** and the **built REX/M2EX packages are not part of this
   repository** (they are build inputs/outputs and are ignored, see below).
 - The live one-click shortcuts and the live launcher point into this repository,
@@ -81,10 +83,13 @@ drift without changing anything.
 
 - Every change to the tool is committed, **one commit per change**, with a clear
   one-line message.
-- Every version that works gets an **annotated tag**, in order: `v0.0001`, `v0.0002`, ...
-  so any version can be inspected or restored. Version numbers are expressed as `v0.NNNN`:
-  the integer version divided by 10000, so the former `v5` is now `v0.0005` and the next
-  versions continue `v0.0006`, `v0.0007`, ...
+- Releases are tagged only when the user asks for one; pushing to `main` is not itself
+  a release or tag.
+- Version numbers are expressed as `v0.NNNN`, the integer version divided by 10000
+  (so the former `v5` is now `v0.0005` and the next versions continue `v0.0006`,
+  `v0.0007`, ...). Working versions may add a fourth, zero-padded component
+  `v0.NNNN.PPPP` (for example `v0.0030.0001`) until a release tag is chosen; the update
+  checker compares the first three numeric groups, so the third group acts as the patch.
 - `v0.0001` is the initial import of the working tool (2026-11-03). The last known-good
   build of that version: `Release` / target `all`, upstream commit
   `cb3481129e14`, run `20261103T081617Z-b86a78` (built 2026-11-03, both packages
@@ -911,7 +916,14 @@ drift without changing anything.
 - v0.0002-v0.0012 do not change build outputs; the v0.0001 record above remains the last full
   REX+M2EX build verification of the early pipeline. v0.0013 was separately verified end to end
   by the real Release/all build listed above (run `20261111T234813Z-245544`).
-- Keep the repo local; do not add a remote or push unless the user asks.
+- `v0.0030.0001` (2026-12-18; working version, not tagged or released): adds the
+  prototype **Modding** tab to the Linux GUI: generated engine event/condition vocabulary,
+  derived-event drafts, and per-event native-event trigger sources (script-fired,
+  state-evaluated, both, or advanced generated native hook with vetted engine templates).
+  Native-event code generation, branch creation and build integration remain future work.
+  Linux GUI smoke tests: 45 pass.
+- Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
+  user asks. Pushing to `main` is separate and only when requested.
 
 Inspect versions:
 

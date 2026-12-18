@@ -2,7 +2,8 @@
 
 PyQt5 configuration front-end for the REX/M2EX build tool.  It edits the
 launcher settings file and drives the existing command line tools; it never
-builds, installs or deletes anything by itself.
+builds, installs or deletes anything by itself.  (The Modding tab can save a
+user-chosen draft JSON file; it does not modify engine or game files.)
 
 - Launcher: `gui/m2tw-build-manager` (resolves its own real path, so the
   installed `~/.local/bin/m2tw-build-manager` symlink and the desktop shortcut
@@ -55,6 +56,39 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
+| Modding | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
+
+### Modding tab (prototype)
+
+The Modding tab reads `m2tw_build_manager/modding_vocab.json`, generated from
+the engine source by `tools/gen_modding_vocab.py`:
+
+```bash
+python3 tools/gen_modding_vocab.py --repo /path/to/m2tw --ref origin/2022
+```
+
+The left side lists real engine trigger events and script conditions with a
+plain label plus the technical token, a description, the event's available
+context, and a condition's requirements/parameters/example. The right side lets
+you choose the event type:
+
+- **Brand-new native event** — no base event. The **Trigger source** selector
+  offers:
+  - **Script-fired** — an explicit script call such as `fire_event <name>`;
+  - **State-evaluated** — a generic engine evaluator checks the condition rows
+    in the chosen scope;
+  - **Both (script + state)** — both emission paths share the event; the
+    once/every-time policy belongs to the automatic path;
+  - **Generated native hook (advanced)** — choose from a small list of vetted
+    engine hook templates (faction/character/settlement turn start, building
+    completed). The UI shows a warning that this needs generated C++ and a
+    rebuild per event.
+- **Derived from an existing engine event** — pick a base event, conditions,
+  and an every-time/once policy.
+
+Both modes save a JSON draft only. Native-event generation, branch creation,
+compilation and engine loading remain future work; the tab never edits game or
+engine files itself.
 
 ### Changing the source repository
 
@@ -736,7 +770,7 @@ The smoke test (45 checks) covers the launcher-env round-trip, JSON fixtures,
 the **installed-symlink and desktop-`Exec=`** launch paths, the space-budget
 fixtures and both insufficient-space guards (with fake CLI scripts), the
 **version surfaces** (window title, status bar, About, GitHub header,
-`--version`), the eight-tab contract, the `github.py` pure helpers
+`--version`), the nine-tab contract, the `github.py` pure helpers
 (auth-status/version/credential-helper parsing, `git ls-remote` error
 classification, no token material), and the v0.0016 GUI-only sign-in:
 `github_auth.py` token validation against a loopback mock GitHub server

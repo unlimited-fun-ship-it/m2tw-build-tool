@@ -792,8 +792,8 @@ switch it to another branch, or merge into a different local branch.
 
 ### GUI: Branches tab
 
-The Linux M2TW Build Manager (GUI 1.7 in v0.0030) has **8 tabs**: Build, **Branches**,
-Storage, Games, Headless Tests, Dependencies, About, GitHub. The **Branches** tab sits
+The Linux M2TW Build Manager (GUI 1.7 in v0.0030) has **9 tabs**: Build, **Branches**,
+Storage, Games, Headless Tests, Dependencies, About, GitHub, **Modding**. The **Branches** tab sits
 right after Build and is a thin front-end over the launcher:
 
 - It shows the source repository URL, the local branch repository path
@@ -1240,8 +1240,8 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   disk space), installing VirtualBox, the assisted/guided Windows VM setup, provisioning and
   verification. The helper is [launcher/m2tw-vm-setup.sh](launcher/m2tw-vm-setup.sh);
   `m2tw-latest-build --vm-check` / `--vm-setup` wrap it.
-- **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - **8 tabs** (Build, Branches,
-  Storage, Games, Headless Tests, Dependencies, About, GitHub): local branch create +
+- **M2TW Build Manager GUI:** [gui/README.md](gui/README.md) - **9 tabs** (Build, Branches,
+  Storage, Games, Headless Tests, Dependencies, About, GitHub, Modding): local branch create +
   auto-merge (**Branches** tab, v0.0027; optional merge sources on create, GUI 1.5),
   confirmed remote writes (push local branch, create remote branch, merge remote
   branches; GUI 1.6) and branch descriptions with PR info and edit-note buttons (GUI 1.7),

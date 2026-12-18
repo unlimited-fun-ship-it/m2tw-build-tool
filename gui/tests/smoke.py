@@ -9,8 +9,9 @@ What it checks (deliberately light — exhaustive testing is out of scope):
     parse into the objects the tabs use;
   * the Steam safety helpers refuse Steam libraries and unsafe roots;
   * the main window constructs offscreen (inert: no subprocesses are started),
-    has the eight contract tabs (Build, Branches, Storage, Games, Headless
-    Tests, Dependencies, About, GitHub), and saves/reloads its settings;
+     has the nine contract tabs (Build, Branches, Storage, Games, Headless
+     Tests, Dependencies, About, GitHub, Modding), and saves/reloads its
+     settings;
   * version surfaces: the tool version (root ``VERSION`` file) appears in the
     window title, the initial status bar, the About tab and the GitHub tab
     header, and ``--version`` prints both the GUI and the tool version;
@@ -1966,7 +1967,7 @@ def test_storage_fixtures():
     _expect(env['ARTIFACTS_ROOT'] == str(root), 'cleanup env ARTIFACTS_ROOT mismatch')
 
 
-@_check('main window constructs offscreen (inert) with all eight tabs')
+@_check('main window constructs offscreen (inert) with all nine tabs')
 def test_window_offscreen():
     from PyQt5.QtWidgets import QApplication
 
@@ -1989,7 +1990,8 @@ def test_window_offscreen():
         _expect(problems == [], 'self_check problems: %r' % (problems,))
         titles = [main.tabs.tabText(i) for i in range(main.tabs.count())]
         _expect(titles == ['Build', 'Branches', 'Storage', 'Games',
-                           'Headless Tests', 'Dependencies', 'About', 'GitHub'],
+                           'Headless Tests', 'Dependencies', 'About', 'GitHub',
+                           'Modding'],
                 'tab titles mismatch: %r' % titles)
         _expect(main.tabs.count() == len(window_module.TAB_TITLES),
                 'tab count does not match TAB_TITLES')
@@ -1997,6 +1999,50 @@ def test_window_offscreen():
                 'Headless Tests tab widget is missing')
         _expect(main.game_tests_tab in main.tab_widgets,
                 'Headless Tests tab is not in tab_widgets')
+        _expect(hasattr(main, 'modding_tab'), 'Modding tab widget is missing')
+        _expect(main.modding_tab in main.tab_widgets,
+                'Modding tab is not in tab_widgets')
+        # Modding prototype: driven by generated vocabulary, not a live parser.
+        modding = main.modding_tab
+        _expect(modding.current_port_key() == 'm2ex',
+                'Modding tab should open on M2EX: %r' % modding.current_port_key())
+        _expect(len(modding._current_events) > 100 and
+                len(modding._current_conditions) > 100,
+                'Modding vocabulary was not loaded')
+        _expect(modding.kind_combo.currentData() == 'native',
+                'Modding tab should default to a new native event')
+        for source in ('script', 'state', 'both', 'native_hook'):
+            _expect(modding.trigger_source_combo.findData(source) >= 0,
+                    'Modding trigger source missing: %r' % source)
+        modding.name_edit.setText('AlienInvasionStarts')
+        modding.trigger_source_combo.setCurrentIndex(
+            modding.trigger_source_combo.findData('state')
+        )
+        modding.add_condition_button.click()
+        row = modding._condition_rows[0]
+        row['combo'].setCurrentIndex(row['combo'].findData('EventCounter'))
+        row['args'].setText('alien_invasion >= 1')
+        app.processEvents()
+        _expect(modding.save_button.isEnabled(),
+                'valid native state-evaluated draft should be saveable')
+        _expect('AlienInvasionStarts' in modding.preview.toPlainText(),
+                'Modding preview does not show the draft name')
+        _expect('Event Counter' in modding.preview.toPlainText(),
+                'State-evaluated preview does not show its condition')
+        modding.trigger_source_combo.setCurrentIndex(
+            modding.trigger_source_combo.findData('native_hook')
+        )
+        app.processEvents()
+        _expect(not modding.hook_warning_label.isHidden(),
+                'Generated-hook warning should be shown')
+        _expect(not modding.hook_template_combo.isHidden(),
+                'Generated-hook template list should be shown')
+        _expect('Generated native hook' in modding.preview.toPlainText(),
+                'Generated-hook trigger source missing from preview')
+        modding.name_edit.setText('FactionTurnStart')
+        app.processEvents()
+        _expect(not modding.save_button.isEnabled(),
+                'an existing engine event name must not be accepted for a derivative')
         # v0.0027: the Branches tab sits immediately after Build.
         _expect(hasattr(main, 'branches_tab'),
                 'Branches tab widget is missing')

@@ -1,4 +1,4 @@
-"""The M2TW Build Manager main window and its eight tabs.
+"""The M2TW Build Manager main window and its nine tabs.
 
 Tabs (fixed contract):
   1. Build         branch checkboxes + refresh (local branch repo via
@@ -24,6 +24,9 @@ Tabs (fixed contract):
   8. GitHub        repository/branch, gh sign-in status, git credential helper,
                    repository access check and a purely in-window sign-in
                    (personal access token; optional browser device flow)
+  9. Modding       plain-language engine event/condition browser and a draft
+                   derived-event designer (prototype; saved definitions are not
+                   loaded by the engine yet)
 
 The window only reads/writes the launcher env file.  All actions are delegated
 to the fixed-contract command line tools, with ``M2TW_DEPS_SH`` /
@@ -65,9 +68,10 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 
 from . import (__app_name__, __version__, config, deps, games, github,
                github_auth, paths, runner, space, storage, updates)
+from .modding import ModdingTab
 
 TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
-              'Dependencies', 'About', 'GitHub')
+              'Dependencies', 'About', 'GitHub', 'Modding')
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
@@ -393,9 +397,10 @@ class MainWindow(QMainWindow):
         self.deps_tab = DependenciesTab(self)
         self.about_tab = AboutTab(self)
         self.github_tab = GitHubTab(self)
+        self.modding_tab = ModdingTab(self)
         self.tab_widgets = (self.build_tab, self.branches_tab, self.storage_tab,
                             self.games_tab, self.game_tests_tab, self.deps_tab,
-                            self.about_tab, self.github_tab)
+                            self.about_tab, self.github_tab, self.modding_tab)
         for title, widget in zip(TAB_TITLES, self.tab_widgets):
             self.tabs.addTab(widget, title)
         self.tabs.currentChanged.connect(self._on_tab_changed)
