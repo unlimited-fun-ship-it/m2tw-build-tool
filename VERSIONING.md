@@ -1028,7 +1028,7 @@ drift without changing anything.
   `gui/m2tw-modding` wrapper, optional `~/.local/bin/m2tw-modding` install link,
   `docs/modding-cli.md`, `AGENTS.md`, and CLI smoke coverage. Linux GUI smoke tests:
   54 pass.
-- `v0.0030.0023` (2026-12-18; working version, not tagged or released): makes the
+- `v0.0030.0023` (2026-12-18; released as GitHub release `v0.0030.0023`): makes the
   agent CLI workflow safe-by-default. JSON is now the default for `m2tw-modding`
   commands (`--text` opts into human output); validation always runs before
   render/insert/deploy/apply writes; adds the one-shot `apply` command that
