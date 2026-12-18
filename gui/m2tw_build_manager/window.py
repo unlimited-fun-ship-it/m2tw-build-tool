@@ -55,7 +55,7 @@ from pathlib import Path
 
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer, QUrl, Qt, pyqtSignal
-from PyQt5.QtGui import (QDesktopServices, QFont, QFontDatabase, QIcon,
+from PyQt5.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
                          QKeySequence, QStandardItem, QStandardItemModel,
                          QTextCursor)
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
@@ -5137,6 +5137,9 @@ class DependenciesTab(QWidget):
 # ---------------------------------------------------------------------------
 # Tab 7: About
 # ---------------------------------------------------------------------------
+_UPDATE_AVAILABLE_TAB_COLOR = '#c62828'
+
+
 class AboutTab(QWidget):
     update_result = pyqtSignal(object)
 
@@ -5310,16 +5313,29 @@ class AboutTab(QWidget):
         self._update_busy = False
         self.update_button.setEnabled(True)
         if not result.ok:
+            self._set_update_tab_highlight(False)
             self.update_label.setText('Update check: %s' % result.message())
             return
         if result.newer:
+            self._set_update_tab_highlight(True)
             self.update_label.setText(
                 'Update available: <b>%s</b> (you have %s) — '
                 '<a href="%s">open the release page</a>'
                 % (result.latest, result.current, result.url))
         else:
+            self._set_update_tab_highlight(False)
             self.update_label.setText(
                 'Up to date: %s (latest %s)' % (result.current, result.latest))
+
+    def _set_update_tab_highlight(self, available: bool) -> None:
+        tabs = getattr(self.win, 'tabs', None)
+        if tabs is None:
+            return
+        index = tabs.indexOf(self)
+        if index < 0:
+            return
+        tabs.tabBar().setTabTextColor(
+            index, QColor(_UPDATE_AVAILABLE_TAB_COLOR) if available else QColor())
 
     def refresh(self) -> None:
         self.refresh_static()

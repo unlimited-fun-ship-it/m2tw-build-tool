@@ -2361,6 +2361,59 @@ def test_window_inert_without_version():
         paths.subprocess.run = saved_run
 
 
+@_check('About tab: tab label turns red only for a newer release')
+def test_about_update_tab_red():
+    current = _repo_version()
+    work = _temp_dir('about-update-button')
+    config_file = _copy_fixture_env(work / 'm2tw-latest-build.env')
+    app = _app()
+    from gui.m2tw_build_manager import window as window_module
+    from gui.m2tw_build_manager.updates import UpdateResult
+
+    main = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        about = main.about_tab
+        tabs = main.tabs
+        about_index = tabs.indexOf(about)
+        _expect(about_index >= 0, 'About tab is not in the tab bar')
+        newer = UpdateResult(
+            current, latest='v9.9.9', url='https://example.invalid/release')
+        about._on_update_result(newer)
+        color = tabs.tabBar().tabTextColor(about_index)
+        _expect(
+            color.isValid() and color.name().lower() == '#c62828',
+            'About tab label should be red when an update is available: %r'
+            % color.name())
+        _expect(
+            'Update available' in about.update_label.text(),
+            'update label should report the available release: %r'
+            % about.update_label.text())
+
+        about._on_update_result(
+            UpdateResult(current, latest=current,
+                         url='https://example.invalid/release'))
+        _expect(
+            not tabs.tabBar().tabTextColor(about_index).isValid(),
+            'About tab label should clear its red color when up to date')
+        _expect(
+            'Up to date' in about.update_label.text(),
+            'update label should report up to date: %r'
+            % about.update_label.text())
+
+        about._on_update_result(UpdateResult(current, error='offline'))
+        _expect(
+            not tabs.tabBar().tabTextColor(about_index).isValid(),
+            'About tab label should clear its red color after a failed check')
+        _expect(
+            'Update check:' in about.update_label.text(),
+            'update label should report the check failure: %r'
+            % about.update_label.text())
+    finally:
+        main.close()
+        main.deleteLater()
+        app.processEvents()
+
+
 @_check('GitHub tab: in-window sign-in, displays, offline handlers')
 def test_github_tab_ui():
     repo_version = _repo_version()
