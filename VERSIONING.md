@@ -986,6 +986,11 @@ drift without changing anything.
   `FactionType`, `I_EventCounter`, and other conditions parse correctly instead of being shifted
   to their argument token. This fixes the engine log errors emitted from `faction.cpp` at the
   FactionTurnStart hook. Linux GUI smoke tests: 47 pass.
+- `v0.0030.0015` (2026-12-18; working version, not tagged or released): adds **Both games**
+  to Modding-tab branch insertion. One commit now patches both the REX and M2EX source trees
+  and both generated event-export tables; selected conditions are checked against both
+  vocabularies and missing ones are refused before anything is written. Linux GUI smoke tests:
+  48 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

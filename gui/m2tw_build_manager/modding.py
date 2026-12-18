@@ -178,6 +178,7 @@ class _BranchInsertThread(QThread):
         branch: str,
         remote_only: bool,
         source_url: str,
+        ports: list[str] | tuple[str, ...],
         parent=None,
     ):
         super().__init__(parent)
@@ -186,6 +187,7 @@ class _BranchInsertThread(QThread):
         self._branch = branch
         self._remote_only = remote_only
         self._source_url = source_url
+        self._ports = list(ports)
 
     def run(self) -> None:
         try:
@@ -195,6 +197,7 @@ class _BranchInsertThread(QThread):
                 self._branch,
                 remote_only=self._remote_only,
                 source_url=self._source_url,
+                ports=self._ports,
             )
         except Exception as exc:  # surface git/source errors in the GUI thread
             self.failed.emit(str(exc))
@@ -295,6 +298,12 @@ class ModdingTab(QWidget):
         self.branch_refresh_button = QPushButton("Refresh branches")
         self.branch_refresh_button.clicked.connect(self._refresh_branches)
         branch_row.addWidget(self.branch_refresh_button)
+        self.both_games_checkbox = QCheckBox("Both games")
+        self.both_games_checkbox.setToolTip(
+            "Insert this event into both REX and M2EX source trees in the same branch."
+        )
+        self.both_games_checkbox.toggled.connect(self._on_branch_changed)
+        branch_row.addWidget(self.both_games_checkbox)
         self.branch_note_label = QLabel()
         self.branch_note_label.setWordWrap(True)
         self.branch_note_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -401,6 +410,42 @@ class ModdingTab(QWidget):
             self.branch_note_label.setText(
                 "Local branch %s: inserting commits the generated event here." % name
             )
+        if self.both_games_checkbox.isChecked():
+            self.branch_note_label.setText(
+                self.branch_note_label.text()
+                + " Both games (REX and M2EX) will be modified."
+            )
+
+    def _insertion_ports(self) -> list[str]:
+        primary = self.current_port_key()
+        if not primary:
+            return []
+        ports = [primary]
+        if self.both_games_checkbox.isChecked():
+            for key in ("rex", "m2ex"):
+                if key not in ports:
+                    ports.append(key)
+        return ports
+
+    def _conditions_missing_from_ports(self, ports: list[str]) -> list[str]:
+        conditions = (
+            self._collect_conditions() if self._conditions_apply() else []
+        )
+        selected = {
+            str(condition.get("condition", ""))
+            for condition in conditions
+            if condition.get("condition")
+        }
+        missing: list[str] = []
+        for port in ports:
+            entry = self._ports.get(port, {})
+            available = {
+                str(condition.get("name", ""))
+                for condition in entry.get("conditions", [])
+            }
+            for name in sorted(selected - available):
+                missing.append("%s (not in %s)" % (name, entry.get("label", port)))
+        return missing
 
     def _refresh_branches(self) -> None:
         tab = self._branches_tab()
@@ -1579,6 +1624,24 @@ class ModdingTab(QWidget):
             source_url = build_tab.repo_value() if build_tab is not None else ""
         repo_path = Path(branch_repo)
         repo_missing = not repo_path.is_dir()
+        ports = self._insertion_ports()
+        if len(ports) > 1:
+            missing_conditions = self._conditions_missing_from_ports(ports)
+            if missing_conditions:
+                QMessageBox.warning(
+                    self,
+                    "Condition unavailable in both games",
+                    "The following selected conditions are not available in every "
+                    "chosen game:\n\n%s\n\nChoose conditions common to REX and M2EX, "
+                    "or insert into one game only."
+                    % "\n".join(missing_conditions),
+                )
+                return
+        target_games = (
+            "both games (REX and M2EX)"
+            if len(ports) > 1
+            else "the selected game"
+        )
         if remote_only:
             outcome = (
                 "create a local copy of remote branch %s and commit the generated "
@@ -1593,10 +1656,11 @@ class ModdingTab(QWidget):
         answer = QMessageBox.question(
             self,
             "Insert generated event into branch",
-            "This will %s in:\n\n%s\n\n"
+            "This will %s for %s in:\n\n%s\n\n"
             "The event class, trigger registration, hook call, conditions, actions "
             "and event-export table entry will be inserted and committed. Nothing "
-            "will be pushed or compiled.\n\nContinue?" % (outcome, branch_repo),
+            "will be pushed or compiled.\n\nContinue?"
+            % (outcome, target_games, branch_repo),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -1609,6 +1673,7 @@ class ModdingTab(QWidget):
             branch,
             remote_only,
             source_url,
+            ports,
             self,
         )
         thread.succeeded.connect(self._on_branch_insert_succeeded)
@@ -1617,7 +1682,12 @@ class ModdingTab(QWidget):
         self._branch_insert_thread = thread
         self._set_branch_insert_busy(True)
         self.branch_note_label.setText(
-            "Inserting %s into %s…" % (self._branch_insert_event, branch)
+            "Inserting %s into %s%s…"
+            % (
+                self._branch_insert_event,
+                branch,
+                " (both games)" if len(ports) > 1 else "",
+            )
         )
         self.status_label.setText(
             "Inserting %s into branch %s%s…"
@@ -1635,11 +1705,17 @@ class ModdingTab(QWidget):
         self.apply_source_button.setEnabled(not busy)
         self.branch_combo.setEnabled(not busy)
         self.branch_refresh_button.setEnabled(not busy)
+        self.both_games_checkbox.setEnabled(not busy)
 
     def _on_branch_insert_succeeded(self, result) -> None:
         self._set_branch_insert_busy(False)
         self._on_branch_changed()
         files = "\n".join(str(path) for path in result.files)
+        port_note = (
+            " in both games (REX + M2EX)"
+            if len(result.ports) > 1
+            else ""
+        )
         self.status_label.setText(
             "Committed %s to branch %s (%s)."
             % (self._branch_insert_event, result.branch, result.commit[:10])
@@ -1647,7 +1723,7 @@ class ModdingTab(QWidget):
         QMessageBox.information(
             self,
             "Generated event committed",
-            "Committed %s to branch %s as %s%s.\n\n%s\n\n"
+            "Committed %s to branch %s as %s%s%s.\n\n%s\n\n"
             "Build this branch from the Build tab to compile it. Use the Branches "
             "tab to push it when ready."
             % (
@@ -1655,6 +1731,7 @@ class ModdingTab(QWidget):
                 result.branch,
                 result.commit[:10],
                 " (created from the remote branch)" if result.created_local else "",
+                port_note,
                 files,
             ),
         )

@@ -106,6 +106,7 @@ class BranchPatchResult:
     commit: str
     files: tuple[Path, ...]
     export_file: Path
+    ports: tuple[str, ...]
     created_local: bool
     used_existing_worktree: bool
 
@@ -771,6 +772,7 @@ def apply_event_to_branch(
     *,
     remote_only: bool = False,
     source_url: str = "",
+    ports: list[str] | tuple[str, ...] | None = None,
 ) -> BranchPatchResult:
     """Patch a local branch (or create it from a remote-only branch) and commit.
 
@@ -782,6 +784,15 @@ def apply_event_to_branch(
     """
     repo = Path(branch_repo)
     branch = str(branch).strip()
+    selected_ports = tuple(
+        dict.fromkeys(
+            str(port)
+            for port in (ports if ports is not None else [draft.get("port", "")])
+            if port
+        )
+    )
+    if not selected_ports:
+        raise EventSourceError("choose at least one game port")
     _ensure_branch_repo(repo, source_url)
     if not branch or _git(
         repo, "check-ref-format", "--branch", branch, check=False
@@ -824,10 +835,17 @@ def apply_event_to_branch(
             _git(repo, "worktree", "add", "--quiet", str(worktree), branch)
             worktree_created = True
 
-        source_result = apply_event_to_source(draft, worktree)
-        relative_files = tuple(
-            path.relative_to(worktree) for path in source_result.files
-        )
+        source_results = [
+            apply_event_to_source(dict(draft, port=port), worktree)
+            for port in selected_ports
+        ]
+        relative_files_list: list[Path] = []
+        for source_result in source_results:
+            for path in source_result.files:
+                relative = path.relative_to(worktree)
+                if relative not in relative_files_list:
+                    relative_files_list.append(relative)
+        relative_files = tuple(relative_files_list)
         _git(
             worktree,
             "add",
@@ -852,7 +870,8 @@ def apply_event_to_branch(
             branch=branch,
             commit=commit,
             files=relative_files,
-            export_file=source_result.export_file.relative_to(worktree),
+            export_file=source_results[0].export_file.relative_to(worktree),
+            ports=selected_ports,
             created_local=created_local,
             used_existing_worktree=existing is not None,
         )

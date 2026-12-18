@@ -116,7 +116,10 @@ for branches that are not checked out. The chosen
 conditions are compiled into a guard around the hook block and the chosen actions
 are inserted alongside the firing call. The operation runs in a background thread
 so a remote fetch or slow checkout does not freeze the window; it does not push
-or compile the branch.
+or compile the branch. With **Both games** checked, the same insertion is applied
+to both the REX and M2EX source trees and both export tables in one commit;
+conditions that are not present in both games are refused with a list before
+anything is written.
 
 The **DO — when this event fires** block lets you add multiple actions. Current
 actions are **Set event counter**, **Increment event counter**, **Set script

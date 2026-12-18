@@ -6314,11 +6314,129 @@ def test_modding_branch_insertion():
                 'local branch should win over its remote duplicate')
         _expect(win.modding_tab.branch_combo.currentData() == ('local', '2022'),
                 'Modding branch picker did not select a branch')
+        _expect(win.modding_tab.both_games_checkbox.text() == 'Both games',
+                'Modding tab is missing the Both games insertion option')
     finally:
         win.close()
         win.deleteLater()
         app = _app()
         app.processEvents()
+
+
+@_check('Modding both-games insertion: one commit patches REX and M2EX')
+def test_modding_both_games_insertion():
+    from gui.m2tw_build_manager.event_source import apply_event_to_branch
+
+    def git(*args):
+        result = subprocess.run(
+            ['git', *args], capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                'git %s failed: %s'
+                % (' '.join(args), result.stderr or result.stdout)
+            )
+        return result.stdout
+
+    root = _temp_dir('modding-both-games')
+    seed = root / 'seed'
+    generated = seed / 'src' / 'game' / 'scripting' / 'generated'
+    generated.mkdir(parents=True)
+    for portdir, export_name in (
+        ('game', 'event_exports_m2.h'),
+        ('game_rtw', 'event_exports_rtw.h'),
+    ):
+        game = seed / 'src' / portdir
+        game.mkdir(parents=True, exist_ok=True)
+        (game / 'campaign_triggers.h').write_text(
+            '#ifndef TEST_CAMPAIGN_TRIGGERS_H\n'
+            '#define TEST_CAMPAIGN_TRIGGERS_H\n'
+            'class ET_FACTION_TURN_START {};\n'
+            '#endif\n',
+            encoding='utf-8',
+        )
+        (game / 'campaign_triggers.cpp').write_text(
+            '#include "campaign_triggers.h"\n'
+            'DEFINE_TRIGGER_DATA(ET_FACTION_TURN_START, "FactionTurnStart")\n',
+            encoding='utf-8',
+        )
+        (game / 'faction.cpp').write_text(
+            '#include "pch.h"\n'
+            'void FACTION::begin_turn() {\n'
+            '    EVENT_TRIGGER::process_triggers(ET_FACTION_TURN_START(*this));\n'
+            '}\n',
+            encoding='utf-8',
+        )
+        (generated / export_name).write_text(
+            'namespace Scripting::EventExportsTest {\n'
+            '    inline constexpr Entry kTokens[1] = {\n'
+            '        { "FactionTurnStart", 0 },\n'
+            '    };\n'
+            '    inline constexpr std::size_t kTokenCount = 1;\n'
+            '}\n',
+            encoding='utf-8',
+        )
+    git('-C', str(seed), 'init', '-q', '-b', '2022')
+    git('-C', str(seed), 'config', 'user.name', 'Test')
+    git('-C', str(seed), 'config', 'user.email', 'test@example.invalid')
+    git('-C', str(seed), 'config', 'commit.gpgsign', 'false')
+    git('-C', str(seed), 'add', '.')
+    git('-C', str(seed), 'commit', '-q', '-m', 'seed')
+
+    branch_repo = root / 'branch-repo.git'
+    git('clone', '-q', '--bare', str(seed), str(branch_repo))
+    git('-C', str(branch_repo), 'config', 'user.name', 'Test')
+    git('-C', str(branch_repo), 'config', 'user.email', 'test@example.invalid')
+    git('-C', str(branch_repo), 'config', 'commit.gpgsign', 'false')
+
+    draft = {
+        'kind': 'native',
+        'trigger_source': 'native_hook',
+        'hook_template': 'faction_turn_start',
+        'name': 'DualGameEvent',
+        'port': 'rex',
+        'conditions': [
+            {'condition': 'FactionIsLocal', 'arguments': ''},
+            {
+                'condition': 'I_EventCounter',
+                'arguments': 'dual_game_event < 1',
+            },
+        ],
+        'condition_mode': 'all',
+        'once': False,
+        'actions': [
+            {
+                'action': 'set_event_counter',
+                'counter': 'dual_game_event',
+                'value': 1,
+            }
+        ],
+    }
+    result = apply_event_to_branch(
+        draft, branch_repo, '2022', ports=('rex', 'm2ex')
+    )
+    _expect(result.ports == ('rex', 'm2ex'),
+            'both-games insertion returned the wrong port list')
+    changed = {path.as_posix() for path in result.files}
+    for expected in (
+        'src/game/campaign_triggers.h',
+        'src/game/faction.cpp',
+        'src/game_rtw/campaign_triggers.h',
+        'src/game_rtw/faction.cpp',
+        'src/game/scripting/generated/event_exports_m2.h',
+        'src/game/scripting/generated/event_exports_rtw.h',
+    ):
+        _expect(expected in changed,
+                'both-games insertion missed %s' % expected)
+    for path in ('src/game/campaign_triggers.h', 'src/game_rtw/campaign_triggers.h'):
+        _expect(
+            'ET_DUAL_GAME_EVENT' in git(
+                '-C', str(branch_repo), 'show', '2022:' + path
+            ),
+            'both-games commit is missing the event in %s' % path,
+        )
+    _expect(result.commit,
+            'both-games insertion did not create a commit')
 
 
 # ---------------------------------------------------------------------------
