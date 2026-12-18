@@ -1,75 +1,55 @@
-# Agent guide: M2TW Build Tool
+# M2TW Build Tool — agent quickstart
 
-This repository contains the build tool for the REX/M2EX engine, not the engine
-source itself. The engine source lives in the branch repository and is built
-through `m2tw-latest-build`.
+Use `m2tw-modding` for engine modding. Do not read engine source first.
+If the installed command is missing, use `./gui/m2tw-modding` instead.
 
-## Modding engine events without reading the engine
-
-Use the headless Modding CLI. It wraps the same event/hook/action engine as the
-Modding tab and needs no PyQt or GUI session.
+## Workflow
 
 ```bash
-./gui/m2tw-modding --help
-./gui/m2tw-modding catalog hooks
-./gui/m2tw-modding catalog actions
-./gui/m2tw-modding catalog events --port rex --search <term>
-./gui/m2tw-modding catalog conditions --port rex --context faction --search <term>
+# discover only what you need
+m2tw-modding catalog hooks
+m2tw-modding catalog actions
+m2tw-modding catalog conditions --port rex --context faction --search TERM
+m2tw-modding catalog events --port rex --search TERM
 ```
 
-Installing the tool links it as `m2tw-modding` in `~/.local/bin`. The full
-contract, draft schema, output limitations, and examples are in
-[docs/modding-cli.md](docs/modding-cli.md). Read that first; it is deliberately
-much smaller than the engine source.
+Write a draft JSON (inline example):
 
-Typical workflow:
+```json
+{"name":"MyFactionEvent","port":"rex","kind":"native","trigger_source":"state","context":"faction","conditions":["FactionIsLocal"],"actions":[{"action":"set_event_counter","counter":"my_flag","value":1}]}
+```
+
+Then use the one-shot command:
 
 ```bash
-./gui/m2tw-modding validate event.json --port both
-./gui/m2tw-modding apply event.json --mod-root /path/to/mod --no-check
-./gui/m2tw-modding insert event.json --branch my-feature --ports both
-m2tw-latest-build --create-branch my-feature --from origin/2022   # if needed
-m2tw-latest-build --branch my-feature
+m2tw-modding apply event.json --mod-root /path/to/mod   # validate, generate, deploy, check
+m2tw-modding apply event.json                            # preview only; no writes
 ```
 
-JSON is the default for all commands; errors come back as structured
-`ok` / `errors` / `warnings` fields with stable exit codes. Pass `--text` only
-when a human needs readable prose. Validation runs automatically before
-`render`, `insert`, `deploy`, and `apply`; nothing is written if it fails.
+For a native hook, insert it into a branch:
 
-`apply` is the one-shot path: validate, generate, write into `--mod-root`, then
-run a short headless smoke check when headless testing is enabled for that game.
-Without `--mod-root` it previews only. Use `--no-check` when no game/test
-environment is available. `--check menu|campaign|battle|all` runs an explicit
-installed-game smoke case; it is not proof that a specific script branch ran.
+```bash
+m2tw-modding insert event.json --branch BRANCH --ports both
+m2tw-latest-build --create-branch BRANCH --from origin/2022
+m2tw-latest-build --branch BRANCH
+```
 
-Do not start by reading engine trigger files for an ordinary new event. Choose a
-reviewed hook from `catalog hooks`, reuse a curated action from
-`catalog actions`, and validate. Read the tutorials under
-[docs/engine-modding-tutorials/](docs/engine-modding-tutorials/README.md) when
-you need a new hook, condition, script command, or plugin behavior beyond the
-curated set.
+## Defaults and errors
 
-## Important limits
+- JSON is the default output; use `--text` only for humans.
+- Validation always runs before a write. Failure changes nothing.
+- `apply` exit codes: `0` ok/skipped, `1` headless check failed, `2` validation, `3` write.
+- `apply` runs a short headless check only when headless tests are enabled; otherwise it reports `skipped` with a reason. Use `--no-check` to skip, `--check menu|campaign|battle|all` to force one.
+- `apply`/`render`/`deploy` need one port (`rex` or `m2ex`); `validate`/`insert` accept `both`.
 
-- `native_hook` is the only mode that generates engine C++ and requires a
-  rebuild. `script`, `state`, `both`, and `derived` are campaign-script/plugin
-  outputs built on an event-counter carrier, not new native event tokens.
-- Campaign output cannot express OR condition groups; plugin conditions must be
-  context-free. Direct money/trait/ancillary actions are C++-only.
-- `insert` commits to a local branch but never pushes. It needs an existing
-  local branch, or `--remote-only` with a branch already present in the branch
-  repository.
-- Prefer `m2tw-modding apply ... --mod-root` over separate render/deploy calls;
-  omit `--mod-root` or use `render` when you want a preview. Deploy creates
-  backups under `.m2tw-build-manager/backups/`.
+## Limits
 
-## Other agent notes
+- Only `native_hook` writes engine C++ and needs a rebuild. `script`, `state`, `both`, and `derived` produce campaign-script/plugin output via an event-counter carrier; they are not new native event tokens.
+- Campaign output cannot express OR conditions. Plugin conditions must be context-free. Direct money/trait/ancillary actions are C++ only.
+- `insert` commits locally and never pushes.
 
-- `git status` should be clean before starting engine-branch work.
-- Builds are long. Use the established launcher commands; do not start a
-  replacement web server or modify the DSH installation for tool work.
-- Never commit credentials, local state such as `state/installs.json`, or
-  personal paths. Run `share_audit` before commits, pushes, and releases.
-- Documentation: [README.md](README.md), [gui/README.md](gui/README.md), and
-  [docs/engine-modding-tutorials/README.md](docs/engine-modding-tutorials/README.md).
+## Need more
+
+Read [docs/modding-cli.md](docs/modding-cli.md) only if the short flow is
+insufficient. Deeper engine changes are covered in
+[docs/engine-modding-tutorials/](docs/engine-modding-tutorials/README.md).

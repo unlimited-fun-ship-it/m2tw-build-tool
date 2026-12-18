@@ -23,6 +23,9 @@ python3 -m gui.m2tw_build_manager.modding_cli --help
 `launcher/install.sh` installs the optional `~/.local/bin/m2tw-modding` link
 when `gui/m2tw-modding` exists.
 
+For a token-lean quickstart aimed at small-context agents, see
+[AGENTS.md](../AGENTS.md).
+
 ## Fast path for an agent
 
 The point of the catalog is to avoid reading the engine source for routine

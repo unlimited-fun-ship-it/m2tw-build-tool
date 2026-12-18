@@ -1037,6 +1037,11 @@ drift without changing anything.
   enabled for that game. Adds explicit `--check menu|campaign|battle|all` and
   `--no-check`, with check skip/error reasons reported in JSON. Linux GUI smoke
   tests: 54 pass.
+- `v0.0030.0024` (2026-12-18; working version, not tagged or released): condenses
+  the root `AGENTS.md` into a ~270-word token-lean quickstart for small-context
+  agents, with one draft JSON example, the catalog/apply/insert workflow,
+  defaults, exit codes, and limits; detailed reference remains in
+  `docs/modding-cli.md`.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
