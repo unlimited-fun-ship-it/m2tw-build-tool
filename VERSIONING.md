@@ -977,6 +977,10 @@ drift without changing anything.
   branch insertion when the local branch repository does not exist yet. The tool now creates
   the bare branch repository and configures its `origin` from the source repository URL before
   fetching the selected remote branch. Linux GUI smoke tests: 47 pass.
+- `v0.0030.0013` (2026-12-18; working version, not tagged or released): branch insertion now
+  runs in a background `QThread` with disabled controls and a status message, so a remote fetch
+  no longer freezes the window. Git commands have timeouts and disabled terminal prompts; queued
+  capture callbacks are guarded against a deleted window. Linux GUI smoke tests: 47 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

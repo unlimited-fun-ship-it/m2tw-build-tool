@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QComboBox,
     QCompleter,
@@ -39,7 +39,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .event_source import EventSourceError, apply_event_to_branch
+from .event_source import apply_event_to_branch
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COUNTER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -165,6 +165,43 @@ class _WheelGuardSpinBox(QSpinBox):
             event.ignore()
 
 
+class _BranchInsertThread(QThread):
+    """Apply and commit an event without blocking the GUI's event loop."""
+
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        repo_path: Path,
+        branch: str,
+        remote_only: bool,
+        source_url: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._payload = payload
+        self._repo_path = repo_path
+        self._branch = branch
+        self._remote_only = remote_only
+        self._source_url = source_url
+
+    def run(self) -> None:
+        try:
+            result = apply_event_to_branch(
+                self._payload,
+                self._repo_path,
+                self._branch,
+                remote_only=self._remote_only,
+                source_url=self._source_url,
+            )
+        except Exception as exc:  # surface git/source errors in the GUI thread
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
 def load_vocabulary(path: Path | None = None) -> dict[str, Any]:
     """Load the generated vocabulary, returning a usable empty structure on failure."""
     vocab_path = path or _VOCAB_PATH
@@ -194,6 +231,8 @@ class ModdingTab(QWidget):
         super().__init__(parent)
         self.win = parent
         self._branch_catalog_loaded = False
+        self._branch_insert_thread: _BranchInsertThread | None = None
+        self._branch_insert_event = ""
         self.vocab = load_vocabulary()
         self._ports: dict[str, dict[str, Any]] = {
             p.get("key"): p for p in self.vocab.get("ports", []) if p.get("key")
@@ -1508,6 +1547,8 @@ class ModdingTab(QWidget):
         }
 
     def _insert_into_branch(self) -> None:
+        if self._branch_insert_thread is not None:
+            return
         payload = self._source_patch_payload()
         if payload is None:
             return
@@ -1561,28 +1602,48 @@ class ModdingTab(QWidget):
         )
         if answer != QMessageBox.Yes:
             return
-        try:
-            result = apply_event_to_branch(
-                payload,
-                repo_path,
+        self._branch_insert_event = str(payload.get("name", "event"))
+        thread = _BranchInsertThread(
+            payload,
+            repo_path,
+            branch,
+            remote_only,
+            source_url,
+            self,
+        )
+        thread.succeeded.connect(self._on_branch_insert_succeeded)
+        thread.failed.connect(self._on_branch_insert_failed)
+        thread.finished.connect(self._on_branch_insert_finished)
+        self._branch_insert_thread = thread
+        self._set_branch_insert_busy(True)
+        self.branch_note_label.setText(
+            "Inserting %s into %s…" % (self._branch_insert_event, branch)
+        )
+        self.status_label.setText(
+            "Inserting %s into branch %s%s…"
+            % (
+                self._branch_insert_event,
                 branch,
-                remote_only=remote_only,
-                source_url=source_url,
+                " (fetching remote branch; this may take a moment)"
+                if remote_only
+                else "",
             )
-        except EventSourceError as exc:
-            QMessageBox.warning(self, "Could not insert event into branch", str(exc))
-            return
-        except OSError as exc:
-            QMessageBox.warning(self, "Could not write source files", str(exc))
-            return
+        )
+        thread.start()
+
+    def _set_branch_insert_busy(self, busy: bool) -> None:
+        self.apply_source_button.setEnabled(not busy)
+        self.branch_combo.setEnabled(not busy)
+        self.branch_refresh_button.setEnabled(not busy)
+
+    def _on_branch_insert_succeeded(self, result) -> None:
+        self._set_branch_insert_busy(False)
+        self._on_branch_changed()
         files = "\n".join(str(path) for path in result.files)
         self.status_label.setText(
             "Committed %s to branch %s (%s)."
-            % (payload["name"], result.branch, result.commit[:10])
+            % (self._branch_insert_event, result.branch, result.commit[:10])
         )
-        if result.created_local and not getattr(self.win, "testing", False):
-            if tab is not None:
-                tab.refresh_branches()
         QMessageBox.information(
             self,
             "Generated event committed",
@@ -1590,13 +1651,30 @@ class ModdingTab(QWidget):
             "Build this branch from the Build tab to compile it. Use the Branches "
             "tab to push it when ready."
             % (
-                payload["name"],
+                self._branch_insert_event,
                 result.branch,
                 result.commit[:10],
                 " (created from the remote branch)" if result.created_local else "",
                 files,
             ),
         )
+        if result.created_local and not getattr(self.win, "testing", False):
+            tab = self._branches_tab()
+            if tab is not None:
+                tab.refresh_branches()
+
+    def _on_branch_insert_failed(self, message: str) -> None:
+        self._set_branch_insert_busy(False)
+        self._on_branch_changed()
+        self.status_label.setText("Could not insert event into branch.")
+        QMessageBox.warning(self, "Could not insert event into branch", message)
+
+    def _on_branch_insert_finished(self) -> None:
+        thread = self._branch_insert_thread
+        if thread is not None:
+            self._branch_insert_thread = None
+            thread.deleteLater()
+        self._set_branch_insert_busy(False)
 
     def _update_preview(self, *_args) -> None:
         if self._updating:

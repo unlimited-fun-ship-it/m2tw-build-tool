@@ -582,16 +582,26 @@ def _git(
     *args: str,
     check: bool = True,
     env: dict[str, str] | None = None,
+    timeout: float = 60.0,
 ) -> subprocess.CompletedProcess[str]:
     try:
+        run_env = dict(env if env is not None else os.environ)
+        run_env.setdefault("GIT_TERMINAL_PROMPT", "0")
         proc = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             text=True,
-            env=env,
+            stdin=subprocess.DEVNULL,
+            env=run_env,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise EventSourceError("git is not installed or not on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise EventSourceError(
+            "git %s timed out after %.0f seconds"
+            % (" ".join(args[:2]), timeout)
+        ) from exc
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         if not detail:
@@ -647,6 +657,7 @@ def _fetch_remote_branch(repo: Path, branch: str) -> None:
         "refs/heads/%s:refs/heads/%s" % (branch, branch),
         check=False,
         env=env,
+        timeout=180.0,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
@@ -701,13 +712,22 @@ def _initialize_bare_repo(repo: Path) -> None:
             % repo.parent
         ) from exc
     try:
+        env = os.environ.copy()
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
         result = subprocess.run(
             ["git", "init", "--bare", "--quiet", str(repo)],
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=60.0,
         )
     except FileNotFoundError as exc:
         raise EventSourceError("git is not installed or not on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise EventSourceError(
+            "creating the local branch repository timed out"
+        ) from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         raise EventSourceError(

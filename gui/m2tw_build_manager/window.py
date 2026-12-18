@@ -53,6 +53,7 @@ import time
 import traceback
 from pathlib import Path
 
+from PyQt5 import sip
 from PyQt5.QtCore import QTimer, QUrl, Qt, pyqtSignal
 from PyQt5.QtGui import (QDesktopServices, QFont, QFontDatabase, QIcon,
                          QKeySequence, QStandardItem, QStandardItemModel,
@@ -347,6 +348,7 @@ class MainWindow(QMainWindow):
         self.games_bridge = games.GamesBridge(self.tools['install'])
         self._loading = True
         self._dirty = False
+        self._closing = False
         self._streams: list[runner.StreamingRunner] = []
         self._calls: list[runner.AsyncCall] = []
         # Test hooks: when testing, dialogs never open; they are recorded here
@@ -734,12 +736,15 @@ class MainWindow(QMainWindow):
         self._calls.append(call)
 
         def _completed(result) -> None:
+            if self._closing or sip.isdeleted(self):
+                return
             try:
                 on_done(result)
             finally:
                 if call in self._calls:
                     self._calls.remove(call)
-                call.deleteLater()
+                if not sip.isdeleted(call):
+                    call.deleteLater()
 
         call.completed.connect(_completed)
         self.statusBar().showMessage('Running: %s' % runner.describe_argv(argv), 4000)
@@ -832,6 +837,7 @@ class MainWindow(QMainWindow):
 
     # -- closing ----------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._closing = True
         if not self.testing:
             if self.has_running_streams():
                 if not self.confirm('A command is still running',

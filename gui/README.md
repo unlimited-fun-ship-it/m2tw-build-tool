@@ -114,7 +114,9 @@ missing local branch repository is created as a bare repository and its origin
 is configured from the source repository URL. A temporary git worktree is used
 for branches that are not checked out. The chosen
 conditions are compiled into a guard around the hook block and the chosen actions
-are inserted alongside the firing call. It does not push or compile the branch.
+are inserted alongside the firing call. The operation runs in a background thread
+so a remote fetch or slow checkout does not freeze the window; it does not push
+or compile the branch.
 
 The **DO — when this event fires** block lets you add multiple actions. Current
 actions are **Set event counter**, **Increment event counter**, **Set script
