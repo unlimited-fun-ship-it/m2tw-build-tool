@@ -943,6 +943,10 @@ drift without changing anything.
   padding) and footer controls moved into the bottom status strip (settings filename,
   dirty state, fullscreen, save, reload); startup status message shortened so it does not
   collide at 1250 px. Linux GUI smoke tests: 45 pass.
+- `v0.0030.0006` (2026-12-18; working version, not tagged or released): restores the
+  footer controls to a separate bottom bar and gives the Modding (beta) tab 6 px of
+  internal edge padding, while keeping the tab bar flush to the top-left. Linux GUI
+  smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

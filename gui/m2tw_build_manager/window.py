@@ -407,7 +407,9 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
-        self.config_label = QLabel('Settings file: %s' % self.config_path.name)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(4, 2, 4, 2)
+        self.config_label = QLabel('Settings file: %s' % self.config_path)
         self.config_label.setToolTip(str(self.config_path))
         self.config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.config_label.setStyleSheet('color: #555555;')
@@ -419,11 +421,12 @@ class MainWindow(QMainWindow):
             'Full screen', self.toggle_fullscreen,
             'Toggle full screen (F11)')
         self.dirty_label = QLabel('')
-        self.statusBar().addPermanentWidget(self.config_label)
-        self.statusBar().addPermanentWidget(self.dirty_label)
-        self.statusBar().addPermanentWidget(self.fullscreen_button)
-        self.statusBar().addPermanentWidget(self.save_button)
-        self.statusBar().addPermanentWidget(self.reload_button)
+        bottom.addWidget(self.config_label, 1)
+        bottom.addWidget(self.dirty_label)
+        bottom.addWidget(self.fullscreen_button)
+        bottom.addWidget(self.save_button)
+        bottom.addWidget(self.reload_button)
+        layout.addLayout(bottom)
         self.setCentralWidget(central)
 
         self._save_shortcut = QShortcut(QKeySequence('Ctrl+S'), self)
@@ -431,7 +434,8 @@ class MainWindow(QMainWindow):
         self._fullscreen_shortcut = QShortcut(QKeySequence('F11'), self)
         self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.statusBar().showMessage(
-            '%s (GUI %s) ready' % (self.tool_version, __version__), 5000)
+            '%s %s (GUI %s) ready — settings file: %s'
+            % (__app_name__, self.tool_version, __version__, self.config_path), 5000)
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -455,7 +459,7 @@ class MainWindow(QMainWindow):
             self.deps_tab.load(self.cfg)
             self.about_tab.refresh_static()
             self.github_tab.load(self.cfg)
-            self.config_label.setText('Settings file: %s' % self.config_path.name)
+            self.config_label.setText('Settings file: %s' % self.config_path)
             self.config_label.setToolTip(str(self.config_path))
         finally:
             self._loading = previous

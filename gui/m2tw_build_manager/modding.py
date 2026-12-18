@@ -179,8 +179,8 @@ class ModdingTab(QWidget):
     # -- UI construction -------------------------------------------------
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(2)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(4)
 
         title = QLabel("Modding — design new events from the engine's vocabulary")
         title.setStyleSheet("font-size: 15pt; font-weight: 600;")
