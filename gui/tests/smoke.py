@@ -2008,6 +2008,11 @@ def test_window_offscreen():
                 'Full screen button label mismatch')
         _expect(hasattr(main, 'toggle_fullscreen'),
                 'Full screen toggle method is missing')
+        margins = main.centralWidget().layout().contentsMargins()
+        _expect(margins.left() == 0 and margins.top() == 0,
+                'main content margins should reach the window edge')
+        _expect(main.tabs.documentMode(),
+                'tab bar should be in document mode for a flush top-left edge')
         # Modding prototype: driven by generated vocabulary, not a live parser.
         modding = main.modding_tab
         _expect(modding.current_port_key() == 'm2ex',
@@ -2045,6 +2050,13 @@ def test_window_offscreen():
                 'Generated-hook template list should be shown')
         _expect('Generated native hook' in modding.preview.toPlainText(),
                 'Generated-hook trigger source missing from preview')
+        modding.counter_checkbox.setChecked(True)
+        modding.counter_edit.setText('alien_invasion_happened')
+        app.processEvents()
+        _expect('Event counter marker' in modding.preview.toPlainText(),
+                'event-counter marker missing from preview')
+        _expect(modding.save_button.isEnabled(),
+                'counter-marked draft should be saveable')
         modding.cpp_checkbox.setChecked(True)
         app.processEvents()
         _expect('class ET_ALIEN_INVASION_STARTS' in modding.preview.toPlainText(),
@@ -2052,6 +2064,9 @@ def test_window_offscreen():
         _expect('DEFINE_TRIGGER_DATA(ET_ALIEN_INVASION_STARTS' in
                 modding.preview.toPlainText(),
                 'C++ preview should show the generated trigger registration')
+        _expect('event_manager.event_counter_set(RESOURCE_ID("alien_invasion_happened"), 1);' in
+                modding.preview.toPlainText(),
+                'C++ preview should show the event-counter marker write')
         modding.cpp_checkbox.setChecked(False)
         app.processEvents()
         modding.name_edit.setText('FactionTurnStart')

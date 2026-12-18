@@ -95,6 +95,12 @@ a draft C++ skeleton: the event class and context, `DEFINE_EVENT_DOCUMENTATION_D
 emitter, state evaluator, or native-hook insertion call). It is a preview only;
 the generated code is not compiled by the engine yet.
 
+The optional **Set an event counter to 1 when this event fires** checkbox adds
+an event-counter marker. A missing event counter reads as 0, so the marker starts
+at 0 and becomes 1 when the event fires. The C++ preview includes the matching
+`event_manager.event_counter_set(RESOURCE_ID("..."), 1)` write, and the saved
+draft records it under `marker_counter`.
+
 Both modes save a JSON draft only. Native-event generation, branch creation,
 compilation and engine loading remain future work; the tab never edits game or
 engine files itself.

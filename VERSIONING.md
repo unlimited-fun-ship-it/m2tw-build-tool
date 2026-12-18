@@ -927,6 +927,11 @@ drift without changing anything.
   and a **Show generated C++** switch to the Modding preview. The preview shows a draft
   event class/trigger registration and the selected script/state/native-hook firing paths.
   Still preview-only; no generated code is compiled yet. Linux GUI smoke tests: 45 pass.
+- `v0.0030.0003` (2026-12-18; working version, not tagged or released): adds an optional
+  event-counter marker to the Modding designer (0 until the event fires, then 1, using
+  `event_manager.event_counter_set` in the C++ preview), removes the main window's outer
+  spacing so the tab bar starts at the top-left, and enables document-mode tabs.
+  Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

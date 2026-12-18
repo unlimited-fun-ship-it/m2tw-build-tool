@@ -385,10 +385,11 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(self)
         layout = QVBoxLayout(central)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
         self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
         self.build_tab = BuildTab(self)
         self.branches_tab = BranchesTab(self)
         self.storage_tab = StorageTab(self)
@@ -407,6 +408,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tabs, 1)
 
         bottom = QHBoxLayout()
+        bottom.setContentsMargins(4, 2, 4, 2)
         self.config_label = QLabel('Settings file: %s' % self.config_path)
         self.config_label.setToolTip(str(self.config_path))
         self.config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
