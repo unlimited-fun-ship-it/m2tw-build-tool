@@ -994,6 +994,10 @@ drift without changing anything.
 - `v0.0030.0016` (2026-12-18; working version, not tagged or released): the **About** tab
   label in the top tab bar turns red when the update checker finds a newer release and clears
   the highlight when up to date or when the check fails. Linux GUI smoke tests: 49 pass.
+- `v0.0030.0017` (2026-12-18; working version, not tagged or released): the entire
+  **About** tab section (background with a white label) turns red when a newer release is
+  available, instead of only coloring the tab text; the highlight clears on up-to-date or
+  failed checks. Linux GUI smoke tests: 49 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

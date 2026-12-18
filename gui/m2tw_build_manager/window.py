@@ -56,7 +56,7 @@ from pathlib import Path
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer, QUrl, Qt, pyqtSignal
 from PyQt5.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
-                         QKeySequence, QStandardItem, QStandardItemModel,
+                         QKeySequence, QPainter, QStandardItem, QStandardItemModel,
                          QTextCursor)
 from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
                              QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
@@ -64,7 +64,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QListWidget, QListWidgetItem, QMainWindow,
                              QMessageBox, QPlainTextEdit, QProgressBar,
                              QPushButton, QScrollArea, QShortcut, QSizePolicy,
-                             QSpinBox, QSplitter, QTabWidget, QTableWidget,
+                             QSpinBox, QSplitter, QTabBar, QTabWidget, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import (__app_name__, __version__, config, deps, games, github,
@@ -73,6 +73,7 @@ from .modding import ModdingTab
 
 TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
               'Dependencies', 'About', 'GitHub', 'Modding (beta)')
+_UPDATE_AVAILABLE_TAB_COLOR = '#c62828'
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
@@ -335,6 +336,42 @@ class LogPane(QPlainTextEdit):
 # ---------------------------------------------------------------------------
 # main window
 # ---------------------------------------------------------------------------
+class _UpdateAlertTabBar(QTabBar):
+    """Tab bar that can paint one tab section red for an update alert."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._alert_index = -1
+
+    def alertIndex(self) -> int:
+        return self._alert_index
+
+    def setAlertIndex(self, index: int) -> None:
+        index = int(index)
+        if index < 0 or index >= self.count():
+            index = -1
+        if index == self._alert_index:
+            return
+        self._alert_index = index
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt API name
+        super().paintEvent(event)
+        index = self._alert_index
+        if index < 0 or index >= self.count():
+            return
+        rect = self.tabRect(index)
+        if not rect.isValid():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(_UPDATE_AVAILABLE_TAB_COLOR))
+        painter.drawRoundedRect(rect.adjusted(1, 2, -1, -1), 3, 3)
+        painter.setPen(QColor('#ffffff'))
+        painter.drawText(rect, Qt.AlignCenter, self.tabText(index))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config_path, repo=None, testing: bool = False, parent=None):
         super().__init__(parent)
@@ -391,6 +428,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
 
         self.tabs = QTabWidget(self)
+        self.tabs.setTabBar(_UpdateAlertTabBar(self.tabs))
         self.tabs.setDocumentMode(True)
         self.build_tab = BuildTab(self)
         self.branches_tab = BranchesTab(self)
@@ -5137,9 +5175,6 @@ class DependenciesTab(QWidget):
 # ---------------------------------------------------------------------------
 # Tab 7: About
 # ---------------------------------------------------------------------------
-_UPDATE_AVAILABLE_TAB_COLOR = '#c62828'
-
-
 class AboutTab(QWidget):
     update_result = pyqtSignal(object)
 
@@ -5334,8 +5369,13 @@ class AboutTab(QWidget):
         index = tabs.indexOf(self)
         if index < 0:
             return
-        tabs.tabBar().setTabTextColor(
-            index, QColor(_UPDATE_AVAILABLE_TAB_COLOR) if available else QColor())
+        tab_bar = tabs.tabBar()
+        if hasattr(tab_bar, 'setAlertIndex'):
+            tab_bar.setAlertIndex(index if available else -1)
+        else:  # pragma: no cover - compatibility with a plain QTabBar
+            tab_bar.setTabTextColor(
+                index,
+                QColor(_UPDATE_AVAILABLE_TAB_COLOR) if available else QColor())
 
     def refresh(self) -> None:
         self.refresh_static()

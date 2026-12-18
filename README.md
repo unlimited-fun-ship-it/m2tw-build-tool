@@ -1332,7 +1332,7 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
 The Build Manager can check GitHub for a newer build-tool release:
 
 - **About tab → “Check for updates”** (also checked once when the tab is first
-  opened); the result links to the release page, and the **About** tab label
+  opened); the result links to the release page, and the **About** tab section
   turns red when a newer release is available.
 - **CLI:** `m2tw-build-manager --check-updates` prints the result and exits
   (exit 0 when the check succeeded, even if an update is available).

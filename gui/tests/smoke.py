@@ -2374,16 +2374,16 @@ def test_about_update_tab_red():
     try:
         about = main.about_tab
         tabs = main.tabs
+        tab_bar = tabs.tabBar()
         about_index = tabs.indexOf(about)
         _expect(about_index >= 0, 'About tab is not in the tab bar')
         newer = UpdateResult(
             current, latest='v9.9.9', url='https://example.invalid/release')
         about._on_update_result(newer)
-        color = tabs.tabBar().tabTextColor(about_index)
         _expect(
-            color.isValid() and color.name().lower() == '#c62828',
-            'About tab label should be red when an update is available: %r'
-            % color.name())
+            tab_bar.alertIndex() == about_index,
+            'About tab section should be highlighted when an update is available: %r'
+            % tab_bar.alertIndex())
         _expect(
             'Update available' in about.update_label.text(),
             'update label should report the available release: %r'
@@ -2393,8 +2393,9 @@ def test_about_update_tab_red():
             UpdateResult(current, latest=current,
                          url='https://example.invalid/release'))
         _expect(
-            not tabs.tabBar().tabTextColor(about_index).isValid(),
-            'About tab label should clear its red color when up to date')
+            tab_bar.alertIndex() == -1,
+            'About tab highlight should clear when up to date: %r'
+            % tab_bar.alertIndex())
         _expect(
             'Up to date' in about.update_label.text(),
             'update label should report up to date: %r'
@@ -2402,8 +2403,9 @@ def test_about_update_tab_red():
 
         about._on_update_result(UpdateResult(current, error='offline'))
         _expect(
-            not tabs.tabBar().tabTextColor(about_index).isValid(),
-            'About tab label should clear its red color after a failed check')
+            tab_bar.alertIndex() == -1,
+            'About tab highlight should clear after a failed check: %r'
+            % tab_bar.alertIndex())
         _expect(
             'Update check:' in about.update_label.text(),
             'update label should report the check failure: %r'
