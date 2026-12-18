@@ -25,7 +25,7 @@ code into a chosen local branch; it does not push or compile it.)
 | --- | --- |
 | Window title | `M2TW Build Manager <tool version> — REX/M2EX build tool (GUI 1.7)` |
 | Initial status bar | the same tool version + GUI version + settings file; the strip auto-hides when empty |
-| About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, the `git describe --tags` refresh as a fallback, and a red **About** tab section when a newer release is found |
+| About tab | title with the tool version, a first-class `Tool version: … (from …)` row labelling the source, the `git describe --tags` refresh as a fallback, and a soft-red **About** tab section when a newer release is found |
 | GitHub tab | header with the tool version plus a `Tool version` row |
 | `--version` | both versions on stdout, e.g. `python3 -m gui.m2tw_build_manager --version` or `gui/m2tw-build-manager --version` |
 

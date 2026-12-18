@@ -73,7 +73,8 @@ from .modding import ModdingTab
 
 TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
               'Dependencies', 'About', 'GitHub', 'Modding (beta)')
-_UPDATE_AVAILABLE_TAB_COLOR = '#c62828'
+_UPDATE_AVAILABLE_TAB_COLOR = '#f5c2c7'
+_UPDATE_AVAILABLE_TAB_TEXT_COLOR = '#842029'
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
@@ -337,7 +338,7 @@ class LogPane(QPlainTextEdit):
 # main window
 # ---------------------------------------------------------------------------
 class _UpdateAlertTabBar(QTabBar):
-    """Tab bar that can paint one tab section red for an update alert."""
+    """Tab bar that can paint one tab section with a soft red update alert."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -368,7 +369,7 @@ class _UpdateAlertTabBar(QTabBar):
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(_UPDATE_AVAILABLE_TAB_COLOR))
         painter.drawRoundedRect(rect.adjusted(1, 2, -1, -1), 3, 3)
-        painter.setPen(QColor('#ffffff'))
+        painter.setPen(QColor(_UPDATE_AVAILABLE_TAB_TEXT_COLOR))
         painter.drawText(rect, Qt.AlignCenter, self.tabText(index))
 
 
@@ -5375,7 +5376,7 @@ class AboutTab(QWidget):
         else:  # pragma: no cover - compatibility with a plain QTabBar
             tab_bar.setTabTextColor(
                 index,
-                QColor(_UPDATE_AVAILABLE_TAB_COLOR) if available else QColor())
+                QColor(_UPDATE_AVAILABLE_TAB_TEXT_COLOR) if available else QColor())
 
     def refresh(self) -> None:
         self.refresh_static()

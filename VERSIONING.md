@@ -998,6 +998,9 @@ drift without changing anything.
   **About** tab section (background with a white label) turns red when a newer release is
   available, instead of only coloring the tab text; the highlight clears on up-to-date or
   failed checks. Linux GUI smoke tests: 49 pass.
+- `v0.0030.0018` (2026-12-18; working version, not tagged or released): the **About** tab
+  update highlight is now a lighter semi-red (`#f5c2c7`) background with dark red text
+  instead of the stronger red fill. Linux GUI smoke tests: 49 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
