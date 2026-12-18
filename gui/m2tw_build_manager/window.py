@@ -73,8 +73,8 @@ from .modding import ModdingTab
 
 TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
               'Dependencies', 'About', 'GitHub', 'Modding (beta)')
-_UPDATE_AVAILABLE_TAB_COLOR = '#f5c2c7'
-_UPDATE_AVAILABLE_TAB_TEXT_COLOR = '#842029'
+_UPDATE_AVAILABLE_TAB_COLOR = '#f0b1b6'
+_UPDATE_AVAILABLE_TAB_TEXT_COLOR = '#300000'
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
