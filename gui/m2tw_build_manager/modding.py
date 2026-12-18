@@ -32,6 +32,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -169,7 +170,7 @@ class ModdingTab(QWidget):
         self._event_by_name: dict[str, dict[str, Any]] = {}
         self._condition_by_name: dict[str, dict[str, Any]] = {}
         self._condition_rows: list[dict[str, Any]] = []
-        self._counter_auto_name: str | None = None
+        self._action_rows: list[dict[str, Any]] = []
         self._updating = False
         self._build_ui()
         self._populate_ports()
@@ -399,29 +400,26 @@ class ModdingTab(QWidget):
         fire_layout.addWidget(self.fire_combo)
         layout.addWidget(self.fire_section)
 
-        self.counter_checkbox = QCheckBox(
-            "Set an event counter to 1 when this event fires"
+        self.actions_box = QGroupBox("DO — when this event fires")
+        actions_layout = QVBoxLayout(self.actions_box)
+        self.actions_container = QWidget()
+        self.actions_rows_layout = QVBoxLayout(self.actions_container)
+        self.actions_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.actions_rows_layout.setSpacing(8)
+        actions_layout.addWidget(self.actions_container)
+        self.add_action_button = QPushButton("+ Add action")
+        self.add_action_button.clicked.connect(self._add_action_row)
+        actions_layout.addWidget(self.add_action_button)
+        action_hint = QLabel(
+            "Actions run when the event fires. Event counters are global and start "
+            "at 0 (a missing counter reads as 0); read them with EventCounter / "
+            "I_EventCounter. I_CompareCounter reads a different (script) counter."
         )
-        self.counter_checkbox.toggled.connect(self._on_counter_toggled)
-        layout.addWidget(self.counter_checkbox)
-        counter_label = QLabel("Counter name")
-        counter_label.setStyleSheet("font-weight: 600;")
-        layout.addWidget(counter_label)
-        self.counter_edit = QLineEdit()
-        self.counter_edit.setPlaceholderText("e.g. alien_invasion_happened")
-        self.counter_edit.setEnabled(False)
-        self.counter_edit.textChanged.connect(self._update_preview)
-        layout.addWidget(self.counter_edit)
-        counter_hint = QLabel(
-            "Optional event-counter marker. A missing event counter reads as 0, "
-            "so it starts at 0; it becomes 1 when the event fires. Read it with "
-            "EventCounter / I_EventCounter or set_event_counter. "
-            "I_CompareCounter reads a different (script) counter."
-        )
-        counter_hint.setWordWrap(True)
-        counter_hint.setTextFormat(Qt.PlainText)
-        counter_hint.setStyleSheet("color: #666;")
-        layout.addWidget(counter_hint)
+        action_hint.setWordWrap(True)
+        action_hint.setTextFormat(Qt.PlainText)
+        action_hint.setStyleSheet("color: #666;")
+        actions_layout.addWidget(action_hint)
+        layout.addWidget(self.actions_box)
 
         preview_header = QHBoxLayout()
         self.preview_label = QLabel("Draft preview (plain language)")
@@ -747,12 +745,6 @@ class ModdingTab(QWidget):
         self._update_hook_detail()
         self._update_preview()
 
-    def _on_counter_toggled(self, checked: bool) -> None:
-        self.counter_edit.setEnabled(bool(checked))
-        if checked:
-            self._sync_counter_suggestion()
-        self._update_preview()
-
     def _suggest_counter_name(self) -> str:
         name = self.name_edit.text().strip()
         if not name or not _NAME_RE.match(name):
@@ -761,24 +753,58 @@ class ModdingTab(QWidget):
         stem = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", stem)
         return stem.lower()
 
-    def _sync_counter_suggestion(self) -> None:
-        if not self.counter_checkbox.isChecked():
-            return
-        suggestion = self._suggest_counter_name()
-        if not suggestion:
-            return
-        current = self.counter_edit.text().strip()
-        if not current or current == self._counter_auto_name:
-            self.counter_edit.blockSignals(True)
-            self.counter_edit.setText(suggestion)
-            self.counter_edit.blockSignals(False)
-            self._counter_auto_name = suggestion
-
     def _on_name_changed(self, *_args) -> None:
         if self._updating:
             return
-        self._sync_counter_suggestion()
         self._update_preview()
+
+    def _add_action_row(self) -> None:
+        row = QWidget()
+        row.setMinimumHeight(34)
+        row.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        combo = _WheelGuardCombo()
+        combo.addItem("Set event counter", "set_event_counter")
+        combo.addItem("Increment event counter", "increment_event_counter")
+        counter = QLineEdit()
+        counter.setPlaceholderText("counter name")
+        counter.setText(self._suggest_counter_name())
+        value = QSpinBox()
+        value.setRange(-2147483647, 2147483647)
+        value.setValue(1)
+        value.setMinimumWidth(90)
+        remove = QPushButton("Remove")
+        remove.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        layout.addWidget(combo, 2)
+        layout.addWidget(counter, 2)
+        layout.addWidget(value, 1)
+        layout.addWidget(remove)
+        record = {
+            "widget": row,
+            "combo": combo,
+            "counter": counter,
+            "value": value,
+        }
+        self._action_rows.append(record)
+        self.actions_rows_layout.addWidget(row)
+        combo.currentIndexChanged.connect(self._update_preview)
+        counter.textChanged.connect(self._update_preview)
+        value.valueChanged.connect(self._update_preview)
+        remove.clicked.connect(
+            lambda _checked=False, current=record: self._remove_action_row(current)
+        )
+        self._update_preview()
+
+    def _remove_action_row(self, record: dict[str, Any], update: bool = True) -> None:
+        if record not in self._action_rows:
+            return
+        self._action_rows.remove(record)
+        self.actions_rows_layout.removeWidget(record["widget"])
+        record["widget"].setParent(None)
+        record["widget"].deleteLater()
+        if update:
+            self._update_preview()
 
     def _add_condition_row(self) -> None:
         row = QWidget()
@@ -882,6 +908,66 @@ class ModdingTab(QWidget):
                 names.append(name)
         return names
 
+    def _collect_actions(self) -> list[dict[str, Any]]:
+        actions: list[dict[str, Any]] = []
+        for record in self._action_rows:
+            counter = record["counter"].text().strip()
+            if not counter or not _COUNTER_NAME_RE.match(counter):
+                continue
+            actions.append(
+                {
+                    "action": str(record["combo"].currentData() or "set_event_counter"),
+                    "counter": counter,
+                    "value": int(record["value"].value()),
+                }
+            )
+        return actions
+
+    def _action_summaries(self) -> tuple[list[str], list[str]]:
+        lines: list[str] = []
+        problems: list[str] = []
+        for index, record in enumerate(self._action_rows, 1):
+            counter = record["counter"].text().strip()
+            action = str(record["combo"].currentData() or "set_event_counter")
+            value = int(record["value"].value())
+            if not counter or not _COUNTER_NAME_RE.match(counter):
+                problems.append(
+                    "action %d needs a counter name made of letters, digits, and underscores"
+                    % index
+                )
+                lines.append("%d. (counter name missing)" % index)
+                continue
+            if action == "increment_event_counter":
+                lines.append(
+                    "%d. Increment event counter %s by %d" % (index, counter, value)
+                )
+            else:
+                lines.append("%d. Set event counter %s to %d" % (index, counter, value))
+        return lines, problems
+
+    def _action_cpp(self, record: dict[str, Any]) -> str:
+        action = str(record["combo"].currentData() or "set_event_counter")
+        counter = record["counter"].text().strip()
+        value = int(record["value"].value())
+        function = (
+            "event_counter_inc"
+            if action == "increment_event_counter"
+            else "event_counter_set"
+        )
+        return "event_manager.%s(RESOURCE_ID(%s), %d);" % (
+            function,
+            json.dumps(counter),
+            value,
+        )
+
+    def _actions_code_lines(self, indent: str = "") -> list[str]:
+        lines: list[str] = []
+        for record in self._action_rows:
+            counter = record["counter"].text().strip()
+            if counter and _COUNTER_NAME_RE.match(counter):
+                lines.append(indent + self._action_cpp(record))
+        return lines
+
     def _event_class_name(self, name: str) -> str:
         if not name or not _NAME_RE.match(name):
             return "ET_UNNAMED_EVENT"
@@ -932,26 +1018,21 @@ class ModdingTab(QWidget):
         base_entry, base_name = self._selected_base_event()
         conditions_apply = self._conditions_apply()
         once = bool(self.fire_combo.currentData())
-        counter_enabled = self.counter_checkbox.isChecked()
-        counter_name = self.counter_edit.text().strip()
-        counter_set = 'event_manager.event_counter_set(RESOURCE_ID(%s), 1);' % json.dumps(
-            counter_name
-        )
+        action_lines, _action_problems = self._action_summaries()
+        has_actions = bool(self._action_rows)
 
         lines = [
             "// DRAFT generated C++ preview — not compiled by the engine yet.",
             "// Event: %s" % identifier,
         ]
-        if counter_enabled:
-            lines += [
-                "// Marker counter: %s (starts at 0; set to 1 when this event fires)"
-                % (counter_name or "(not named)"),
-                '// Requires: #include "event_manager.h"',
-            ]
+        if has_actions:
+            lines.append("// Actions when this event fires:")
+            lines += ["//   " + line for line in action_lines]
+            lines.append('// Requires: #include "event_manager.h"')
             if "I_CompareCounter" in self._selected_condition_names():
                 lines.append(
-                    "// WARNING: I_CompareCounter reads a script counter, not this "
-                    "event counter marker; use I_EventCounter / EventCounter."
+                    "// WARNING: I_CompareCounter reads a script counter, not the "
+                    "event counters these actions write; use I_EventCounter."
                 )
         if native:
             lines.append("// Event type: brand-new native event")
@@ -990,8 +1071,10 @@ class ModdingTab(QWidget):
                 "// The future derived-event layer hooks base event '%s'" % (base_name or "?"),
                 "// and evaluates the conditions above before firing the derived event.",
             ]
-            if counter_enabled:
-                lines += ["// When it fires:", "//   " + counter_set]
+            action_code = self._actions_code_lines()
+            if action_code:
+                lines.append("// When it fires, run:")
+                lines += ["//   " + code for code in action_code]
             return "\n".join(lines)
 
         lines += [
@@ -1028,8 +1111,7 @@ class ModdingTab(QWidget):
                     "    EVENT_TRIGGER::process_triggers(%s(%s));"
                     % (class_name, self._scope_argument(context)),
                 ]
-                if counter_enabled:
-                    lines.append("    " + counter_set)
+                lines += self._actions_code_lines("    ")
                 lines += [
                     "}",
                 ]
@@ -1038,8 +1120,7 @@ class ModdingTab(QWidget):
                     "void fire_%s() {" % function_stem,
                     "    EVENT_TRIGGER::process_triggers(%s());" % class_name,
                 ]
-                if counter_enabled:
-                    lines.append("    " + counter_set)
+                lines += self._actions_code_lines("    ")
                 lines += [
                     "}",
                 ]
@@ -1055,8 +1136,7 @@ class ModdingTab(QWidget):
                 "        EVENT_TRIGGER::process_triggers(%s(%s));"
                 % (class_name, argument),
             ]
-            if counter_enabled:
-                lines.append("        " + counter_set)
+            lines += self._actions_code_lines("        ")
             lines += [
                 "    }",
                 "}",
@@ -1070,13 +1150,14 @@ class ModdingTab(QWidget):
                 "// Native hook template: %s" % hook[1],
                 "// Insert at: %s" % hook[3],
             ]
-            if counter_enabled:
+            action_code = self._actions_code_lines()
+            if action_code:
                 lines += [
                     "{",
                     "    EVENT_TRIGGER::process_triggers(%s(%s));" % (class_name, expression),
-                    "    " + counter_set,
-                    "}",
                 ]
+                lines += self._actions_code_lines("    ")
+                lines.append("}")
             else:
                 lines.append(
                     "EVENT_TRIGGER::process_triggers(%s(%s));"
@@ -1097,13 +1178,10 @@ class ModdingTab(QWidget):
             self._condition_summaries() if conditions_apply else ([], [])
         )
         once = bool(self.fire_combo.currentData())
-        counter_enabled = self.counter_checkbox.isChecked()
-        counter_name = self.counter_edit.text().strip()
-        counter_problem = counter_enabled and (
-            not counter_name or not _COUNTER_NAME_RE.match(counter_name)
-        )
-        counter_condition_warning = (
-            counter_enabled and "I_CompareCounter" in self._selected_condition_names()
+        action_lines, action_problems = self._action_summaries()
+        action_condition_warning = (
+            bool(self._action_rows)
+            and "I_CompareCounter" in self._selected_condition_names()
         )
         hook_entry = self._hook_entry() if native and source == "native_hook" else None
 
@@ -1120,10 +1198,7 @@ class ModdingTab(QWidget):
         else:
             if not base_entry:
                 problems.append("choose a base event")
-        if counter_problem:
-            problems.append(
-                "the event counter needs a name made of letters, digits, and underscores"
-            )
+        problems += action_problems
 
         if conditions_apply:
             if len(self._condition_rows) == 0:
@@ -1174,15 +1249,15 @@ class ModdingTab(QWidget):
                 lines.append(
                     "The once policy applies only to the automatic (state) path."
                 )
-            if counter_enabled:
-                lines.append(
-                    "Event counter marker: %s (starts at 0, becomes 1 when this event fires)"
-                    % (counter_name or "(not named)")
-                )
-            if counter_condition_warning:
+            if self._action_rows:
+                lines.append("Actions when this event fires:")
+                lines += ["  " + line for line in action_lines]
+            else:
+                lines.append("Actions when this event fires: none")
+            if action_condition_warning:
                 lines.append(
                     "Note: I_CompareCounter reads a script counter, not this event counter "
-                    "marker; use I_EventCounter / EventCounter to read the marker."
+                    "written by the actions; use I_EventCounter / EventCounter."
                 )
             lines += [
                 "",
@@ -1213,15 +1288,15 @@ class ModdingTab(QWidget):
             ]
             if base_entry and base_entry.get("exports"):
                 lines.append("Base event context: %s" % ", ".join(base_entry["exports"]))
-            if counter_enabled:
-                lines.append(
-                    "Event counter marker: %s (starts at 0, becomes 1 when this event fires)"
-                    % (counter_name or "(not named)")
-                )
-            if counter_condition_warning:
+            if self._action_rows:
+                lines.append("Actions when this event fires:")
+                lines += ["  " + line for line in action_lines]
+            else:
+                lines.append("Actions when this event fires: none")
+            if action_condition_warning:
                 lines.append(
                     "Note: I_CompareCounter reads a script counter, not this event counter "
-                    "marker; use I_EventCounter / EventCounter to read the marker."
+                    "written by the actions; use I_EventCounter / EventCounter."
                 )
             lines += [
                 "",
@@ -1262,8 +1337,7 @@ class ModdingTab(QWidget):
         _condition_lines, condition_problems = (
             self._condition_summaries() if conditions_apply else ([], [])
         )
-        counter_enabled = self.counter_checkbox.isChecked()
-        counter_name = self.counter_edit.text().strip()
+        _action_lines, action_problems = self._action_summaries()
         hook_entry = self._hook_entry() if native and source == "native_hook" else None
         incomplete = (
             not name
@@ -1271,10 +1345,7 @@ class ModdingTab(QWidget):
             or (not native and not base_entry)
             or (native and source == "native_hook" and not hook_entry)
             or (conditions_apply and condition_problems)
-            or (
-                counter_enabled
-                and (not counter_name or not _COUNTER_NAME_RE.match(counter_name))
-            )
+            or action_problems
         )
         if incomplete:
             QMessageBox.warning(
@@ -1291,11 +1362,7 @@ class ModdingTab(QWidget):
             )
             return
         conditions = self._collect_conditions() if conditions_apply else []
-        marker_counter = (
-            {"name": counter_name, "initial": 0, "when_fired": 1}
-            if counter_enabled
-            else None
-        )
+        actions = self._collect_actions()
         if native:
             trigger_sources = {
                 "script": ["script"],
@@ -1320,7 +1387,7 @@ class ModdingTab(QWidget):
                 "once": bool(self.fire_combo.currentData())
                 if conditions_apply
                 else False,
-                "marker_counter": marker_counter,
+                "actions": actions,
                 "note": "Draft only; native-event generation is not yet implemented in the engine.",
             }
             if source == "native_hook" and hook_entry:
@@ -1336,7 +1403,7 @@ class ModdingTab(QWidget):
                 "base_event": base_name,
                 "conditions": conditions,
                 "once": bool(self.fire_combo.currentData()),
-                "marker_counter": marker_counter,
+                "actions": actions,
                 "note": "Draft only; derived-event support is not yet implemented in the engine.",
             }
             dialog_title = "Save derived-event draft"

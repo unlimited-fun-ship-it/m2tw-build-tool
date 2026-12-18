@@ -951,6 +951,11 @@ drift without changing anything.
   vertical margin is removed, and the QStatusBar auto-hides whenever it has no message so
   the bottom footer is only as tall as needed. The GUI smoke test now covers window layouts
   at 960×640, 1024×768, 1366×768, 1920×1080 and 2560×1440. Linux GUI smoke tests: 45 pass.
+- `v0.0030.0008` (2026-12-18; working version, not tagged or released): replaces the
+  single event-counter marker with a block-style **DO — when this event fires** action
+  list. Supported action blocks: Set event counter and Increment event counter (counter
+  name + integer value). The C++ preview emits the matching
+  `event_manager.event_counter_set/inc` calls. Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

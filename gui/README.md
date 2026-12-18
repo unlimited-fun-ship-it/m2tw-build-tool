@@ -101,16 +101,18 @@ a draft C++ skeleton: the event class and context, `DEFINE_EVENT_DOCUMENTATION_D
 emitter, state evaluator, or native-hook insertion call). It is a preview only;
 the generated code is not compiled by the engine yet.
 
-The optional **Set an event counter to 1 when this event fires** checkbox adds
-an event-counter marker. A missing event counter reads as 0, so the marker starts
-at 0 and becomes 1 when the event fires. The C++ preview includes the matching
-`event_manager.event_counter_set(RESOURCE_ID("..."), 1)` write, and the saved
-draft records it under `marker_counter`.
+The **DO — when this event fires** block lets you add multiple actions. Current
+actions are **Set event counter** and **Increment event counter**, with a counter
+name and integer value. Event counters are global; missing counters read as 0.
+The C++ preview includes the corresponding calls:
+`event_manager.event_counter_set(RESOURCE_ID("..."), value)` and
+`event_manager.event_counter_inc(RESOURCE_ID("..."), value)`; the saved draft
+records them under `actions`.
 
 Condition rows are shown in full in the scrollable designer (there is no nested
 conditions scroll area). Mouse-wheel input changes a dropdown only after that
 dropdown has been clicked/focused; otherwise the wheel scrolls the designer.
-Checking the counter marker suggests a snake_case name from the event name; the
+Adding an action suggests a snake_case counter name from the event name; the
 field remains editable.
 
 Both modes save a JSON draft only. Native-event generation, branch creation,

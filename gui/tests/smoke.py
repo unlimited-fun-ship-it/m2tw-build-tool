@@ -2082,16 +2082,27 @@ def test_window_offscreen():
                 'Generated-hook template list should be shown')
         _expect('Generated native hook' in modding.preview.toPlainText(),
                 'Generated-hook trigger source missing from preview')
-        modding.counter_checkbox.setChecked(True)
+        modding.add_action_button.click()
+        action = modding._action_rows[0]
+        _expect(action['counter'].text() == 'alien_invasion_starts',
+                'action counter name should auto-suggest from the event name')
+        action['counter'].setText('alien_invasion_happened')
+        modding.add_action_button.click()
+        increment = modding._action_rows[1]
+        increment['combo'].setCurrentIndex(
+            increment['combo'].findData('increment_event_counter')
+        )
+        increment['counter'].setText('alien_invasion_count')
+        increment['value'].setValue(2)
         app.processEvents()
-        _expect(modding.counter_edit.text() == 'alien_invasion_starts',
-                'counter name should auto-suggest from the event name')
-        modding.counter_edit.setText('alien_invasion_happened')
-        app.processEvents()
-        _expect('Event counter marker' in modding.preview.toPlainText(),
-                'event-counter marker missing from preview')
+        _expect('Set event counter alien_invasion_happened to 1' in
+                modding.preview.toPlainText(),
+                'set-counter action missing from preview')
+        _expect('Increment event counter alien_invasion_count by 2' in
+                modding.preview.toPlainText(),
+                'increment-counter action missing from preview')
         _expect(modding.save_button.isEnabled(),
-                'counter-marked draft should be saveable')
+                'action-marked draft should be saveable')
         modding.cpp_checkbox.setChecked(True)
         app.processEvents()
         _expect('class ET_ALIEN_INVASION_STARTS' in modding.preview.toPlainText(),
@@ -2102,6 +2113,9 @@ def test_window_offscreen():
         _expect('event_manager.event_counter_set(RESOURCE_ID("alien_invasion_happened"), 1);' in
                 modding.preview.toPlainText(),
                 'C++ preview should show the event-counter marker write')
+        _expect('event_manager.event_counter_inc(RESOURCE_ID("alien_invasion_count"), 2);' in
+                modding.preview.toPlainText(),
+                'C++ preview should show the counter increment action')
         modding.cpp_checkbox.setChecked(False)
         app.processEvents()
         modding.name_edit.setText('FactionTurnStart')
