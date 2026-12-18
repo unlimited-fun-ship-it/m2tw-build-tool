@@ -2094,6 +2094,16 @@ def test_window_offscreen():
         )
         increment['counter'].setText('alien_invasion_count')
         increment['value'].setValue(2)
+        modding.add_action_button.click()
+        script_action = modding._action_rows[2]
+        script_action['combo'].setCurrentIndex(
+            script_action['combo'].findData('increment_script_counter')
+        )
+        script_action['counter'].setText('alien_invasion_script')
+        script_action['value'].setValue(3)
+        modding.condition_mode_combo.setCurrentIndex(
+            modding.condition_mode_combo.findData('any')
+        )
         app.processEvents()
         _expect('Set event counter alien_invasion_happened to 1' in
                 modding.preview.toPlainText(),
@@ -2101,6 +2111,11 @@ def test_window_offscreen():
         _expect('Increment event counter alien_invasion_count by 2' in
                 modding.preview.toPlainText(),
                 'increment-counter action missing from preview')
+        _expect('Increment script counter alien_invasion_script by 3' in
+                modding.preview.toPlainText(),
+                'increment-script-counter action missing from preview')
+        _expect('at least one must be true' in modding.preview.toPlainText(),
+                'condition match mode missing from preview')
         _expect(modding.save_button.isEnabled(),
                 'action-marked draft should be saveable')
         modding.cpp_checkbox.setChecked(True)
@@ -2116,6 +2131,15 @@ def test_window_offscreen():
         _expect('event_manager.event_counter_inc(RESOURCE_ID("alien_invasion_count"), 2);' in
                 modding.preview.toPlainText(),
                 'C++ preview should show the counter increment action')
+        generated = modding._generated_cpp_file()
+        _expect('#include "triggers.h"' in generated,
+                'generated C++ missing triggers include')
+        _expect('#include "event_manager.h"' in generated,
+                'generated C++ missing event_manager include')
+        _expect('#include "script.h"' in generated,
+                'generated C++ missing script include')
+        _expect('SCRIPT::counter_set("alien_invasion_script"' in generated,
+                'generated C++ missing script-counter action')
         modding.cpp_checkbox.setChecked(False)
         app.processEvents()
         modding.name_edit.setText('FactionTurnStart')

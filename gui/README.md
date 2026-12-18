@@ -65,7 +65,7 @@ designer extends close to the window edges.
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
-| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. **Show generated C++** switches the preview to a draft C++ skeleton (event class, trigger registration, firing paths). The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
+| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. Add AND/OR conditions and a **DO** action list (set/increment event or script counters). **Show generated C++** switches to the C++ skeleton, and **Generate C++ file…** writes a header-included `.generated.cpp`. A JSON draft is also saved; hook/project integration and compilation are still future work — see [Modding tab (prototype)](#modding-tab-prototype) |
 
 ### Modding tab (prototype)
 
@@ -98,26 +98,31 @@ you choose the event type:
 The **Show generated C++** checkbox switches the preview from plain language to
 a draft C++ skeleton: the event class and context, `DEFINE_EVENT_DOCUMENTATION_DEMON`
 / `DEFINE_TRIGGER_DATA` registration, and the selected firing paths (script
-emitter, state evaluator, or native-hook insertion call). It is a preview only;
-the generated code is not compiled by the engine yet.
+emitter, state evaluator, or native-hook insertion call). **Generate C++ file…**
+writes that skeleton, plus the needed `#include` lines, to a `.generated.cpp`
+file. It still needs hook/project integration and is not compiled by the engine yet.
 
 The **DO — when this event fires** block lets you add multiple actions. Current
-actions are **Set event counter** and **Increment event counter**, with a counter
-name and integer value. Event counters are global; missing counters read as 0.
-The C++ preview includes the corresponding calls:
+actions are **Set event counter**, **Increment event counter**, **Set script
+counter**, and **Increment script counter**, each with a counter name and integer
+value. Event counters are global; missing counters read as 0. The C++ preview
+includes the corresponding calls:
 `event_manager.event_counter_set(RESOURCE_ID("..."), value)` and
-`event_manager.event_counter_inc(RESOURCE_ID("..."), value)`; the saved draft
-records them under `actions`.
+`event_manager.event_counter_inc(RESOURCE_ID("..."), value)`, or
+`SCRIPT::counter_set(...)` for script counters; the saved draft records them
+under `actions`.
 
 Condition rows are shown in full in the scrollable designer (there is no nested
-conditions scroll area). Mouse-wheel input changes a dropdown only after that
-dropdown has been clicked/focused; otherwise the wheel scrolls the designer.
-Adding an action suggests a snake_case counter name from the event name; the
-field remains editable.
+conditions scroll area), and conditions can be combined with **All (AND)** or
+**At least one (OR)**. Mouse-wheel input changes a dropdown, scrolls a list or
+text view, or changes a number only after that control has been clicked/focused;
+otherwise the wheel continues scrolling the designer. Adding an action suggests
+a snake_case counter name from the event name; the field remains editable.
 
-Both modes save a JSON draft only. Native-event generation, branch creation,
-compilation and engine loading remain future work; the tab never edits game or
-engine files itself.
+Both modes save a JSON draft; native events can also export a real
+`.generated.cpp`. Branch creation, hook/project integration, compilation and
+engine loading remain future work; the tab never edits game or engine files
+itself.
 
 ### Changing the source repository
 

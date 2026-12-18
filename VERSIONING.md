@@ -956,6 +956,11 @@ drift without changing anything.
   list. Supported action blocks: Set event counter and Increment event counter (counter
   name + integer value). The C++ preview emits the matching
   `event_manager.event_counter_set/inc` calls. Linux GUI smoke tests: 45 pass.
+- `v0.0030.0009` (2026-12-18; working version, not tagged or released): adds script-counter
+  actions, condition AND/OR match mode, focus-gated wheel handling for every nested scrollable
+  (lists, text views, spin boxes, combos), and a **Generate C++ file…** button that writes a
+  header-included `.generated.cpp`. Branch/hook integration and actual compilation remain
+  future work. Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

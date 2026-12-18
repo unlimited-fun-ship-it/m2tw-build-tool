@@ -133,6 +133,36 @@ class _WheelGuardCombo(QComboBox):
             event.ignore()
 
 
+class _WheelGuardPlainTextEdit(QPlainTextEdit):
+    """Only scroll the text with the wheel after the user has clicked/focused it."""
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class _WheelGuardListWidget(QListWidget):
+    """Only scroll the list with the wheel after the user has clicked/focused it."""
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class _WheelGuardSpinBox(QSpinBox):
+    """Only change the number with the wheel after the user has clicked/focused it."""
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
 def load_vocabulary(path: Path | None = None) -> dict[str, Any]:
     """Load the generated vocabulary, returning a usable empty structure on failure."""
     vocab_path = path or _VOCAB_PATH
@@ -252,7 +282,7 @@ class ModdingTab(QWidget):
             lambda text: self._filter_list(self.event_list, text)
         )
         events_layout.addWidget(self.event_filter)
-        self.event_list = QListWidget()
+        self.event_list = _WheelGuardListWidget()
         self.event_list.setAlternatingRowColors(True)
         self.event_list.currentItemChanged.connect(self._on_event_item_changed)
         events_layout.addWidget(self.event_list, 1)
@@ -270,7 +300,7 @@ class ModdingTab(QWidget):
             lambda text: self._filter_list(self.condition_list, text)
         )
         conditions_layout.addWidget(self.condition_filter)
-        self.condition_list = QListWidget()
+        self.condition_list = _WheelGuardListWidget()
         self.condition_list.setAlternatingRowColors(True)
         self.condition_list.currentItemChanged.connect(self._on_condition_item_changed)
         conditions_layout.addWidget(self.condition_list, 1)
@@ -282,7 +312,7 @@ class ModdingTab(QWidget):
         return box
 
     def _detail_view(self) -> QPlainTextEdit:
-        view = QPlainTextEdit()
+        view = _WheelGuardPlainTextEdit()
         view.setReadOnly(True)
         view.setMinimumHeight(130)
         view.setPlaceholderText("Select an item to see its description and details.")
@@ -374,8 +404,16 @@ class ModdingTab(QWidget):
         native_layout.addWidget(self.hook_template_detail)
         layout.addWidget(self.native_section)
 
-        conditions_box = QGroupBox("Conditions (all must be true)")
+        conditions_box = QGroupBox("Conditions")
         conditions_layout = QVBoxLayout(conditions_box)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Match:"))
+        self.condition_mode_combo = _WheelGuardCombo()
+        self.condition_mode_combo.addItem("All must be true (AND)", "all")
+        self.condition_mode_combo.addItem("At least one must be true (OR)", "any")
+        self.condition_mode_combo.currentIndexChanged.connect(self._update_preview)
+        mode_row.addWidget(self.condition_mode_combo, 1)
+        conditions_layout.addLayout(mode_row)
         self.conditions_container = QWidget()
         self.conditions_rows_layout = QVBoxLayout(self.conditions_container)
         self.conditions_rows_layout.setContentsMargins(0, 0, 0, 0)
@@ -430,7 +468,7 @@ class ModdingTab(QWidget):
         self.cpp_checkbox.toggled.connect(self._update_preview)
         preview_header.addWidget(self.cpp_checkbox)
         layout.addLayout(preview_header)
-        self.preview = QPlainTextEdit()
+        self.preview = _WheelGuardPlainTextEdit()
         self.preview.setReadOnly(True)
         self.preview.setMinimumHeight(170)
         self.preview.setPlaceholderText(
@@ -442,6 +480,9 @@ class ModdingTab(QWidget):
         self.copy_button = QPushButton("Copy preview")
         self.copy_button.clicked.connect(self._copy_preview)
         buttons.addWidget(self.copy_button)
+        self.generate_button = QPushButton("Generate C++ file…")
+        self.generate_button.clicked.connect(self._generate_cpp_file)
+        buttons.addWidget(self.generate_button)
         self.save_button = QPushButton("Save draft JSON…")
         self.save_button.clicked.connect(self._save_draft)
         buttons.addWidget(self.save_button)
@@ -767,10 +808,12 @@ class ModdingTab(QWidget):
         combo = _WheelGuardCombo()
         combo.addItem("Set event counter", "set_event_counter")
         combo.addItem("Increment event counter", "increment_event_counter")
+        combo.addItem("Set script counter", "set_script_counter")
+        combo.addItem("Increment script counter", "increment_script_counter")
         counter = QLineEdit()
         counter.setPlaceholderText("counter name")
         counter.setText(self._suggest_counter_name())
-        value = QSpinBox()
+        value = _WheelGuardSpinBox()
         value.setRange(-2147483647, 2147483647)
         value.setValue(1)
         value.setMinimumWidth(90)
@@ -908,6 +951,16 @@ class ModdingTab(QWidget):
                 names.append(name)
         return names
 
+    def _condition_mode(self) -> str:
+        return str(self.condition_mode_combo.currentData() or "all")
+
+    def _condition_mode_label(self) -> str:
+        return (
+            "at least one must be true"
+            if self._condition_mode() == "any"
+            else "all must be true"
+        )
+
     def _collect_actions(self) -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
         for record in self._action_rows:
@@ -941,6 +994,14 @@ class ModdingTab(QWidget):
                 lines.append(
                     "%d. Increment event counter %s by %d" % (index, counter, value)
                 )
+            elif action == "set_script_counter":
+                lines.append(
+                    "%d. Set script counter %s to %d" % (index, counter, value)
+                )
+            elif action == "increment_script_counter":
+                lines.append(
+                    "%d. Increment script counter %s by %d" % (index, counter, value)
+                )
             else:
                 lines.append("%d. Set event counter %s to %d" % (index, counter, value))
         return lines, problems
@@ -949,16 +1010,61 @@ class ModdingTab(QWidget):
         action = str(record["combo"].currentData() or "set_event_counter")
         counter = record["counter"].text().strip()
         value = int(record["value"].value())
-        function = (
-            "event_counter_inc"
-            if action == "increment_event_counter"
-            else "event_counter_set"
-        )
-        return "event_manager.%s(RESOURCE_ID(%s), %d);" % (
-            function,
-            json.dumps(counter),
+        quoted = json.dumps(counter)
+        if action == "increment_event_counter":
+            return "event_manager.event_counter_inc(RESOURCE_ID(%s), %d);" % (
+                quoted,
+                value,
+            )
+        if action == "set_script_counter":
+            return "SCRIPT::counter_set(%s, %d);" % (quoted, value)
+        if action == "increment_script_counter":
+            return (
+                "{ const int32* current = SCRIPT::counter_get(%s); "
+                "SCRIPT::counter_set(%s, current != nullptr ? *current + %d : %d); }"
+                % (quoted, quoted, value, value)
+            )
+        return "event_manager.event_counter_set(RESOURCE_ID(%s), %d);" % (
+            quoted,
             value,
         )
+
+    def _action_kinds(self) -> set[str]:
+        return {
+            str(record["combo"].currentData() or "set_event_counter")
+            for record in self._action_rows
+        }
+
+    def _action_includes(self) -> list[str]:
+        kinds = self._action_kinds()
+        includes: list[str] = []
+        if kinds & {"set_script_counter", "increment_script_counter"}:
+            includes.append('#include "script.h"')
+        if kinds & {"set_event_counter", "increment_event_counter"}:
+            includes.append('#include "event_manager.h"')
+        return includes
+
+    def _counter_condition_warnings(self) -> list[str]:
+        selected = set(self._selected_condition_names())
+        kinds = self._action_kinds()
+        warnings: list[str] = []
+        if (
+            kinds & {"set_event_counter", "increment_event_counter"}
+            and "I_CompareCounter" in selected
+        ):
+            warnings.append(
+                "Note: I_CompareCounter reads a script counter, not the event "
+                "counters written by the actions; use I_EventCounter / EventCounter."
+            )
+        if (
+            kinds & {"set_script_counter", "increment_script_counter"}
+            and selected & {"EventCounter", "I_EventCounter"}
+        ):
+            warnings.append(
+                "Note: EventCounter / I_EventCounter read event counters, not the "
+                "script counters written by the actions; use I_CompareCounter."
+            )
+        return warnings
 
     def _actions_code_lines(self, indent: str = "") -> list[str]:
         lines: list[str] = []
@@ -1028,12 +1134,11 @@ class ModdingTab(QWidget):
         if has_actions:
             lines.append("// Actions when this event fires:")
             lines += ["//   " + line for line in action_lines]
-            lines.append('// Requires: #include "event_manager.h"')
-            if "I_CompareCounter" in self._selected_condition_names():
-                lines.append(
-                    "// WARNING: I_CompareCounter reads a script counter, not the "
-                    "event counters these actions write; use I_EventCounter."
-                )
+            lines += ["// Requires: " + include for include in self._action_includes()]
+            lines += [
+                "// WARNING: " + warning
+                for warning in self._counter_condition_warnings()
+            ]
         if native:
             lines.append("// Event type: brand-new native event")
             lines.append(
@@ -1051,7 +1156,7 @@ class ModdingTab(QWidget):
         elif native:
             lines.append("// Event context: %s" % context.capitalize())
         if conditions_apply:
-            lines.append("// Conditions (all must be true):")
+            lines.append("// Conditions (%s):" % self._condition_mode_label())
             lines += self._condition_code_comments()
             lines.append(
                 "// Automatic firing: %s"
@@ -1166,6 +1271,65 @@ class ModdingTab(QWidget):
 
         return "\n".join(lines)
 
+    def _generated_cpp_file(self) -> str:
+        """Complete C++ file text, including the headers needed by the skeleton."""
+        headers = ["triggers.h"]
+        context_headers = {
+            "faction": "faction.h",
+            "settlement": "settlement.h",
+            "character": "character_record.h",
+        }
+        context_header = context_headers.get(self._preview_context())
+        if context_header:
+            headers.append(context_header)
+        for include in self._action_includes():
+            header = include.split('"')[1]
+            if header not in headers:
+                headers.append(header)
+        lines = [
+            "// Generated by M2TW Build Manager — Modding (beta).",
+            "// Event: %s" % (self.name_edit.text().strip() or "(unnamed event)"),
+            "// Port: %s" % self.current_port_key(),
+            "// Generated C++ still needs project/hook integration before it affects the game.",
+            "",
+        ]
+        lines += ['#include "%s"' % header for header in headers]
+        lines += ["", self._generated_cpp_preview(), ""]
+        return "\n".join(lines)
+
+    def _generate_cpp_file(self) -> None:
+        if not self._is_native():
+            QMessageBox.information(
+                self,
+                "Native events only",
+                "Derived events are data-defined drafts; C++ file export is available for brand-new native events.",
+            )
+            return
+        if not self.save_button.isEnabled():
+            QMessageBox.warning(
+                self,
+                "Draft is incomplete",
+                "Complete the event name, hook/source selection, conditions and actions before generating a C++ file.",
+            )
+            return
+        name = self.name_edit.text().strip()
+        path, _filter = QFileDialog.getSaveFileName(
+            self,
+            "Generate C++ file",
+            name + ".generated.cpp",
+            "C++ files (*.cpp);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(self._generated_cpp_file(), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not write C++ file", str(exc))
+            return
+        self.status_label.setText(
+            "Wrote generated C++ to %s (still needs project/hook integration)." % path
+        )
+
     def _update_preview(self, *_args) -> None:
         if self._updating:
             return
@@ -1179,10 +1343,7 @@ class ModdingTab(QWidget):
         )
         once = bool(self.fire_combo.currentData())
         action_lines, action_problems = self._action_summaries()
-        action_condition_warning = (
-            bool(self._action_rows)
-            and "I_CompareCounter" in self._selected_condition_names()
-        )
+        counter_warnings = self._counter_condition_warnings()
         hook_entry = self._hook_entry() if native and source == "native_hook" else None
 
         problems = list(condition_problems) if conditions_apply else []
@@ -1232,7 +1393,7 @@ class ModdingTab(QWidget):
                 ]
             if conditions_apply:
                 lines += [
-                    "Conditions (all must be true):",
+                    "Conditions (%s):" % self._condition_mode_label(),
                     conditions_text,
                     "Automatic firing: %s"
                     % (
@@ -1254,11 +1415,7 @@ class ModdingTab(QWidget):
                 lines += ["  " + line for line in action_lines]
             else:
                 lines.append("Actions when this event fires: none")
-            if action_condition_warning:
-                lines.append(
-                    "Note: I_CompareCounter reads a script counter, not this event counter "
-                    "written by the actions; use I_EventCounter / EventCounter."
-                )
+            lines += counter_warnings
             lines += [
                 "",
                 "DRAFT ONLY — native event generation is not wired into the engine yet.",
@@ -1277,7 +1434,7 @@ class ModdingTab(QWidget):
                     (base_entry or {}).get("label", "(not selected)"),
                     base_name or "?",
                 ),
-                "Conditions (all must be true):",
+                "Conditions (%s):" % self._condition_mode_label(),
                 derived_conditions_text,
                 "Fires: %s"
                 % (
@@ -1293,11 +1450,7 @@ class ModdingTab(QWidget):
                 lines += ["  " + line for line in action_lines]
             else:
                 lines.append("Actions when this event fires: none")
-            if action_condition_warning:
-                lines.append(
-                    "Note: I_CompareCounter reads a script counter, not this event counter "
-                    "written by the actions; use I_EventCounter / EventCounter."
-                )
+            lines += counter_warnings
             lines += [
                 "",
                 "DRAFT ONLY — derived events are not yet a feature of the engine.",
@@ -1384,6 +1537,7 @@ class ModdingTab(QWidget):
                 "trigger_sources": trigger_sources,
                 "context": context,
                 "conditions": conditions,
+                "condition_mode": self._condition_mode(),
                 "once": bool(self.fire_combo.currentData())
                 if conditions_apply
                 else False,
@@ -1402,6 +1556,7 @@ class ModdingTab(QWidget):
                 "name": name,
                 "base_event": base_name,
                 "conditions": conditions,
+                "condition_mode": self._condition_mode(),
                 "once": bool(self.fire_combo.currentData()),
                 "actions": actions,
                 "note": "Draft only; derived-event support is not yet implemented in the engine.",
