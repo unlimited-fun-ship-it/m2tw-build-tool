@@ -408,7 +408,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.tabs, 1)
 
         bottom = QHBoxLayout()
-        bottom.setContentsMargins(4, 2, 4, 2)
+        bottom.setContentsMargins(4, 0, 4, 0)
         self.config_label = QLabel('Settings file: %s' % self.config_path)
         self.config_label.setToolTip(str(self.config_path))
         self.config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -433,9 +433,13 @@ class MainWindow(QMainWindow):
         self._save_shortcut.activated.connect(self.save_settings)
         self._fullscreen_shortcut = QShortcut(QKeySequence('F11'), self)
         self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+        self.statusBar().messageChanged.connect(self._on_status_message_changed)
         self.statusBar().showMessage(
             '%s %s (GUI %s) ready — settings file: %s'
             % (__app_name__, self.tool_version, __version__, self.config_path), 5000)
+
+    def _on_status_message_changed(self, message: str) -> None:
+        self.statusBar().setVisible(bool(message))
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():

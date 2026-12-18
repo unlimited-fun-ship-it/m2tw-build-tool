@@ -2008,6 +2008,35 @@ def test_window_offscreen():
                 'Full screen button label mismatch')
         _expect(hasattr(main, 'toggle_fullscreen'),
                 'Full screen toggle method is missing')
+        from PyQt5.QtCore import QPoint
+
+        main.show()
+        app.processEvents()
+        for width, height in ((960, 640), (1024, 768), (1366, 768),
+                              (1920, 1080), (2560, 1440)):
+            main.resize(width, height)
+            app.processEvents()
+            _expect(main.tabs.mapTo(main, QPoint(0, 0)) == QPoint(0, 0),
+                    'tabs should start at the window top-left at %dx%d'
+                    % (width, height))
+            for widget, name in (
+                (main.fullscreen_button, 'Full screen'),
+                (main.save_button, 'Save settings'),
+                (main.reload_button, 'Reload'),
+            ):
+                top_left = widget.mapTo(main, widget.rect().topLeft())
+                bottom_right = widget.mapTo(main, widget.rect().bottomRight())
+                _expect(main.rect().contains(top_left) and
+                        main.rect().contains(bottom_right),
+                        '%s outside window at %dx%d' % (name, width, height))
+        main.hide()
+        status_message = main.statusBar().currentMessage()
+        main._on_status_message_changed('')
+        _expect(main.statusBar().isHidden(),
+                'empty status strip should collapse')
+        main._on_status_message_changed(status_message)
+        _expect(not main.statusBar().isHidden(),
+                'status strip should return for a message')
         margins = main.centralWidget().layout().contentsMargins()
         _expect(margins.left() == 0 and margins.top() == 0,
                 'main content margins should reach the window edge')

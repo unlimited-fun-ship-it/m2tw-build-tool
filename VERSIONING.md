@@ -947,6 +947,10 @@ drift without changing anything.
   footer controls to a separate bottom bar and gives the Modding (beta) tab 6 px of
   internal edge padding, while keeping the tab bar flush to the top-left. Linux GUI
   smoke tests: 45 pass.
+- `v0.0030.0007` (2026-12-18; working version, not tagged or released): the footer bar's
+  vertical margin is removed, and the QStatusBar auto-hides whenever it has no message so
+  the bottom footer is only as tall as needed. The GUI smoke test now covers window layouts
+  at 960×640, 1024×768, 1366×768, 1920×1080 and 2560×1440. Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
