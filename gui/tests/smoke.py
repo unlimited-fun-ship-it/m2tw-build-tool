@@ -6263,15 +6263,32 @@ def test_modding_branch_insertion():
     # branch repository's origin and commits there.
     git('-C', str(seed), 'branch', 'beta')
     remote_draft = dict(draft, name='RemoteBranchEvent')
+    fresh_repo = root / 'fresh-branch-repo.git'
     remote_result = apply_event_to_branch(
-        remote_draft, branch_repo, 'beta', remote_only=True
+        remote_draft,
+        fresh_repo,
+        'beta',
+        remote_only=True,
+        source_url=str(seed),
     )
     _expect(remote_result.created_local,
             'remote-only branch should report creating a local branch')
     _expect(
-        git('-C', str(branch_repo), 'log', '-1', '--format=%s', 'beta').strip()
+        git('-C', str(fresh_repo), 'log', '-1', '--format=%s', 'beta').strip()
         == 'Generate native event RemoteBranchEvent',
         'remote-only branch was not fetched and committed locally',
+    )
+    _expect(
+        git('-C', str(fresh_repo), 'remote', 'get-url', 'origin').strip()
+        == str(seed),
+        'new local branch repository origin was not configured',
+    )
+    _expect(
+        git('-C', str(fresh_repo), 'worktree', 'list', '--porcelain').count(
+            'worktree '
+        )
+        == 1,
+        'temporary worktree was not cleaned up after the remote-only commit',
     )
 
     from gui.m2tw_build_manager import window as window_module

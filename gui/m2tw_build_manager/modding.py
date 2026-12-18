@@ -1532,6 +1532,12 @@ class ModdingTab(QWidget):
             )
             return
         remote_only = kind == "remote"
+        source_url = tab.branch_source_url() if tab is not None else ""
+        if not source_url:
+            build_tab = getattr(self.win, "build_tab", None)
+            source_url = build_tab.repo_value() if build_tab is not None else ""
+        repo_path = Path(branch_repo)
+        repo_missing = not repo_path.is_dir()
         if remote_only:
             outcome = (
                 "create a local copy of remote branch %s and commit the generated "
@@ -1539,6 +1545,10 @@ class ModdingTab(QWidget):
             )
         else:
             outcome = "modify and commit the generated event to local branch %s" % branch
+        if repo_missing:
+            outcome += (
+                " (the local branch repository %s will be created first)" % branch_repo
+            )
         answer = QMessageBox.question(
             self,
             "Insert generated event into branch",
@@ -1554,9 +1564,10 @@ class ModdingTab(QWidget):
         try:
             result = apply_event_to_branch(
                 payload,
-                Path(branch_repo),
+                repo_path,
                 branch,
                 remote_only=remote_only,
+                source_url=source_url,
             )
         except EventSourceError as exc:
             QMessageBox.warning(self, "Could not insert event into branch", str(exc))
@@ -1569,6 +1580,9 @@ class ModdingTab(QWidget):
             "Committed %s to branch %s (%s)."
             % (payload["name"], result.branch, result.commit[:10])
         )
+        if result.created_local and not getattr(self.win, "testing", False):
+            if tab is not None:
+                tab.refresh_branches()
         QMessageBox.information(
             self,
             "Generated event committed",

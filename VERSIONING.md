@@ -973,6 +973,10 @@ drift without changing anything.
   local branch through a temporary git worktree (or the existing clean worktree); a remote-only
   choice is fetched into a local branch first. It does not push or compile. Linux GUI smoke
   tests: 47 pass.
+- `v0.0030.0012` (2026-12-18; working version, not tagged or released): fixes remote-only
+  branch insertion when the local branch repository does not exist yet. The tool now creates
+  the bare branch repository and configures its `origin` from the source repository URL before
+  fetching the selected remote branch. Linux GUI smoke tests: 47 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

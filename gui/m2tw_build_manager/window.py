@@ -2147,6 +2147,10 @@ class BranchesTab(QWidget):
         """Resolved local branch repository path from the last branch list."""
         return self._branch_repo_shown or self.branch_repo_value()
 
+    def branch_source_url(self) -> str:
+        """Source repository URL reported by the last branch-list refresh."""
+        return str((self._last_payload or {}).get('repo_url') or '')
+
     def branch_catalog(self) -> tuple[list[dict], list[dict]]:
         """Local and remote branch entries from the last successful refresh."""
         return list(self._local), list(self._remote)

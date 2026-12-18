@@ -110,7 +110,9 @@ native-hook events. It asks for confirmation, inserts the event into the existin
 trigger header/implementation, the selected hook's source file, and the selected
 port's generated event-export table, then commits it to the chosen local branch.
 A remote-only branch is fetched into a local branch before the commit. A
-temporary git worktree is used for branches that are not checked out. The chosen
+missing local branch repository is created as a bare repository and its origin
+is configured from the source repository URL. A temporary git worktree is used
+for branches that are not checked out. The chosen
 conditions are compiled into a guard around the hook block and the chosen actions
 are inserted alongside the firing call. It does not push or compile the branch.
 

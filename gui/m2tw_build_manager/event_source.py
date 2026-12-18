@@ -692,30 +692,73 @@ def _commit_generated_event(worktree: Path, message: str) -> str:
     return _git(worktree, "rev-parse", "HEAD").stdout.strip()
 
 
+def _initialize_bare_repo(repo: Path) -> None:
+    try:
+        repo.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EventSourceError(
+            "cannot create the parent directory of the local branch repository: %s"
+            % repo.parent
+        ) from exc
+    try:
+        result = subprocess.run(
+            ["git", "init", "--bare", "--quiet", str(repo)],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise EventSourceError("git is not installed or not on PATH") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise EventSourceError(
+            "cannot create the local branch repository at %s%s"
+            % (repo, (": " + detail) if detail else "")
+        )
+
+
+def _ensure_branch_repo(repo: Path, source_url: str) -> None:
+    if repo.exists():
+        if not repo.is_dir():
+            raise EventSourceError(
+                "the local branch repository path is not a directory: %s" % repo
+            )
+        if not any(repo.iterdir()):
+            _initialize_bare_repo(repo)
+    else:
+        _initialize_bare_repo(repo)
+    bare = _git(repo, "rev-parse", "--is-bare-repository", check=False)
+    if bare.returncode != 0 or bare.stdout.strip() != "true":
+        raise EventSourceError(
+            "the local branch repository path exists but is not a bare git "
+            "repository: %s" % repo
+        )
+    origin = _git(repo, "remote", "get-url", "origin", check=False)
+    if source_url:
+        if origin.returncode != 0:
+            _git(repo, "remote", "add", "origin", source_url)
+        elif origin.stdout.strip() != source_url:
+            _git(repo, "remote", "set-url", "origin", source_url)
+
+
 def apply_event_to_branch(
     draft: dict[str, Any],
     branch_repo: Path,
     branch: str,
     *,
     remote_only: bool = False,
+    source_url: str = "",
 ) -> BranchPatchResult:
     """Patch a local branch (or create it from a remote-only branch) and commit.
 
-    A temporary git worktree is used when the branch is not already checked
-    out.  If it is checked out in a clean worktree, that worktree is used and
-    left in place.  The generated event is committed to the local branch; this
-    function never pushes.
+    A missing branch repository is initialized as a bare repository and its
+    origin is configured from ``source_url``.  A temporary git worktree is
+    used when the branch is not already checked out.  If it is checked out in
+    a clean worktree, that worktree is used and left in place.  The generated
+    event is committed to the local branch; this function never pushes.
     """
     repo = Path(branch_repo)
     branch = str(branch).strip()
-    if not repo.is_dir():
-        raise EventSourceError("local branch repository not found: %s" % repo)
-    bare = _git(repo, "rev-parse", "--is-bare-repository", check=False)
-    if bare.returncode != 0 or bare.stdout.strip() != "true":
-        raise EventSourceError(
-            "the local branch repository is not a readable bare git repository: %s"
-            % repo
-        )
+    _ensure_branch_repo(repo, source_url)
     if not branch or _git(
         repo, "check-ref-format", "--branch", branch, check=False
     ).returncode != 0:
