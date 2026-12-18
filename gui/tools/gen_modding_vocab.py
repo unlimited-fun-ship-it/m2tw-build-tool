@@ -52,7 +52,7 @@ _PORT_PREFIXES = OrderedDict(
 
 _PORT_LABELS = {
     "m2ex": "M2EX (Medieval II)",
-    "rex": "REX (Rome Remastered)",
+    "rex": "REX",
 }
 
 

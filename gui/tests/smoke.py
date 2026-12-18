@@ -10,7 +10,7 @@ What it checks (deliberately light — exhaustive testing is out of scope):
   * the Steam safety helpers refuse Steam libraries and unsafe roots;
   * the main window constructs offscreen (inert: no subprocesses are started),
      has the nine contract tabs (Build, Branches, Storage, Games, Headless
-     Tests, Dependencies, About, GitHub, Modding), and saves/reloads its
+     Tests, Dependencies, About, GitHub, Modding (beta)), and saves/reloads its
      settings;
   * version surfaces: the tool version (root ``VERSION`` file) appears in the
     window title, the initial status bar, the About tab and the GitHub tab
@@ -1991,7 +1991,7 @@ def test_window_offscreen():
         titles = [main.tabs.tabText(i) for i in range(main.tabs.count())]
         _expect(titles == ['Build', 'Branches', 'Storage', 'Games',
                            'Headless Tests', 'Dependencies', 'About', 'GitHub',
-                           'Modding'],
+                           'Modding (beta)'],
                 'tab titles mismatch: %r' % titles)
         _expect(main.tabs.count() == len(window_module.TAB_TITLES),
                 'tab count does not match TAB_TITLES')
@@ -2017,6 +2017,9 @@ def test_window_offscreen():
         modding = main.modding_tab
         _expect(modding.current_port_key() == 'm2ex',
                 'Modding tab should open on M2EX: %r' % modding.current_port_key())
+        _expect(modding._ports['rex']['label'] == 'REX',
+                'REX port label should be plain REX: %r'
+                % modding._ports['rex']['label'])
         _expect(len(modding._current_events) > 100 and
                 len(modding._current_conditions) > 100,
                 'Modding vocabulary was not loaded')
@@ -2051,6 +2054,9 @@ def test_window_offscreen():
         _expect('Generated native hook' in modding.preview.toPlainText(),
                 'Generated-hook trigger source missing from preview')
         modding.counter_checkbox.setChecked(True)
+        app.processEvents()
+        _expect(modding.counter_edit.text() == 'alien_invasion_starts',
+                'counter name should auto-suggest from the event name')
         modding.counter_edit.setText('alien_invasion_happened')
         app.processEvents()
         _expect('Event counter marker' in modding.preview.toPlainText(),

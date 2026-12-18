@@ -932,6 +932,12 @@ drift without changing anything.
   `event_manager.event_counter_set` in the C++ preview), removes the main window's outer
   spacing so the tab bar starts at the top-left, and enables document-mode tabs.
   Linux GUI smoke tests: 45 pass.
+- `v0.0030.0004` (2026-12-18; working version, not tagged or released): the Modding tab
+  is labelled **Modding (beta)**; condition rows expand in the designer instead of using
+  a nested scroll area; mouse-wheel changes a dropdown only after it has focus (otherwise
+  the wheel scrolls the designer); REX's port label no longer says Rome Remastered;
+  checking the counter marker auto-suggests a snake_case counter name.
+  Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

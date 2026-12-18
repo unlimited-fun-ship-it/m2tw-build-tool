@@ -121,6 +121,16 @@ _HOOK_FIRE_EXPRESSIONS = {
 }
 
 
+class _WheelGuardCombo(QComboBox):
+    """Only change selection with the wheel after the user has clicked/focused it."""
+
+    def wheelEvent(self, event) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
 def load_vocabulary(path: Path | None = None) -> dict[str, Any]:
     """Load the generated vocabulary, returning a usable empty structure on failure."""
     vocab_path = path or _VOCAB_PATH
@@ -158,6 +168,7 @@ class ModdingTab(QWidget):
         self._event_by_name: dict[str, dict[str, Any]] = {}
         self._condition_by_name: dict[str, dict[str, Any]] = {}
         self._condition_rows: list[dict[str, Any]] = []
+        self._counter_auto_name: str | None = None
         self._updating = False
         self._build_ui()
         self._populate_ports()
@@ -185,7 +196,7 @@ class ModdingTab(QWidget):
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Game:"))
-        self.port_combo = QComboBox()
+        self.port_combo = _WheelGuardCombo()
         self.port_combo.setMinimumWidth(260)
         self.port_combo.currentIndexChanged.connect(self._on_port_changed)
         controls.addWidget(self.port_combo)
@@ -280,13 +291,13 @@ class ModdingTab(QWidget):
         layout.addWidget(label)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("e.g. AlienInvasionStarts")
-        self.name_edit.textChanged.connect(self._update_preview)
+        self.name_edit.textChanged.connect(self._on_name_changed)
         layout.addWidget(self.name_edit)
 
         label = QLabel("Event type")
         label.setStyleSheet("font-weight: 600;")
         layout.addWidget(label)
-        self.kind_combo = QComboBox()
+        self.kind_combo = _WheelGuardCombo()
         for key, text in _EVENT_KINDS:
             self.kind_combo.addItem(text, key)
         layout.addWidget(self.kind_combo)
@@ -313,7 +324,7 @@ class ModdingTab(QWidget):
         label = QLabel("Trigger source")
         label.setStyleSheet("font-weight: 600;")
         native_layout.addWidget(label)
-        self.trigger_source_combo = QComboBox()
+        self.trigger_source_combo = _WheelGuardCombo()
         for key, text in _TRIGGER_SOURCES:
             self.trigger_source_combo.addItem(text, key)
         native_layout.addWidget(self.trigger_source_combo)
@@ -321,7 +332,7 @@ class ModdingTab(QWidget):
         self.context_label = QLabel("Evaluation scope")
         self.context_label.setStyleSheet("font-weight: 600;")
         native_layout.addWidget(self.context_label)
-        self.context_combo = QComboBox()
+        self.context_combo = _WheelGuardCombo()
         for key, text in _CONTEXT_SCOPES:
             self.context_combo.addItem(text, key)
         native_layout.addWidget(self.context_combo)
@@ -340,7 +351,7 @@ class ModdingTab(QWidget):
         self.hook_template_label = QLabel("Known-safe hook template")
         self.hook_template_label.setStyleSheet("font-weight: 600;")
         native_layout.addWidget(self.hook_template_label)
-        self.hook_template_combo = QComboBox()
+        self.hook_template_combo = _WheelGuardCombo()
         for key, text, _context, description in _HOOK_TEMPLATES:
             self.hook_template_combo.addItem(text, key)
             self.hook_template_combo.setItemData(
@@ -358,17 +369,11 @@ class ModdingTab(QWidget):
 
         conditions_box = QGroupBox("Conditions (all must be true)")
         conditions_layout = QVBoxLayout(conditions_box)
-        self.conditions_scroll = QScrollArea()
-        self.conditions_scroll.setWidgetResizable(True)
-        self.conditions_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.conditions_scroll.setMinimumHeight(70)
-        self.conditions_scroll.setMaximumHeight(170)
         self.conditions_container = QWidget()
         self.conditions_rows_layout = QVBoxLayout(self.conditions_container)
         self.conditions_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.conditions_rows_layout.setSpacing(4)
-        self.conditions_scroll.setWidget(self.conditions_container)
-        conditions_layout.addWidget(self.conditions_scroll)
+        self.conditions_rows_layout.setSpacing(8)
+        conditions_layout.addWidget(self.conditions_container)
         self.add_condition_button = QPushButton("+ Add condition")
         self.add_condition_button.clicked.connect(self._add_condition_row)
         conditions_layout.addWidget(self.add_condition_button)
@@ -381,7 +386,7 @@ class ModdingTab(QWidget):
         label = QLabel("Fire policy")
         label.setStyleSheet("font-weight: 600;")
         fire_layout.addWidget(label)
-        self.fire_combo = QComboBox()
+        self.fire_combo = _WheelGuardCombo()
         self.fire_combo.addItem("Every time the conditions match", False)
         self.fire_combo.addItem("Only the first time the conditions match", True)
         self.fire_combo.currentIndexChanged.connect(self._update_preview)
@@ -393,6 +398,9 @@ class ModdingTab(QWidget):
         )
         self.counter_checkbox.toggled.connect(self._on_counter_toggled)
         layout.addWidget(self.counter_checkbox)
+        counter_label = QLabel("Counter name")
+        counter_label.setStyleSheet("font-weight: 600;")
+        layout.addWidget(counter_label)
         self.counter_edit = QLineEdit()
         self.counter_edit.setPlaceholderText("e.g. alien_invasion_happened")
         self.counter_edit.setEnabled(False)
@@ -401,7 +409,8 @@ class ModdingTab(QWidget):
         counter_hint = QLabel(
             "Optional event-counter marker. A missing event counter reads as 0, "
             "so it starts at 0; it becomes 1 when the event fires. Read it with "
-            "EventCounter / I_EventCounter or set_event_counter."
+            "EventCounter / I_EventCounter or set_event_counter. "
+            "I_CompareCounter reads a different (script) counter."
         )
         counter_hint.setWordWrap(True)
         counter_hint.setTextFormat(Qt.PlainText)
@@ -451,7 +460,7 @@ class ModdingTab(QWidget):
         return box
 
     def _searchable_combo(self) -> QComboBox:
-        combo = QComboBox()
+        combo = _WheelGuardCombo()
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.NoInsert)
         combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -734,10 +743,41 @@ class ModdingTab(QWidget):
 
     def _on_counter_toggled(self, checked: bool) -> None:
         self.counter_edit.setEnabled(bool(checked))
+        if checked:
+            self._sync_counter_suggestion()
+        self._update_preview()
+
+    def _suggest_counter_name(self) -> str:
+        name = self.name_edit.text().strip()
+        if not name or not _NAME_RE.match(name):
+            return ""
+        stem = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+        stem = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", stem)
+        return stem.lower()
+
+    def _sync_counter_suggestion(self) -> None:
+        if not self.counter_checkbox.isChecked():
+            return
+        suggestion = self._suggest_counter_name()
+        if not suggestion:
+            return
+        current = self.counter_edit.text().strip()
+        if not current or current == self._counter_auto_name:
+            self.counter_edit.blockSignals(True)
+            self.counter_edit.setText(suggestion)
+            self.counter_edit.blockSignals(False)
+            self._counter_auto_name = suggestion
+
+    def _on_name_changed(self, *_args) -> None:
+        if self._updating:
+            return
+        self._sync_counter_suggestion()
         self._update_preview()
 
     def _add_condition_row(self) -> None:
         row = QWidget()
+        row.setMinimumHeight(34)
+        row.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         combo = self._searchable_combo()
@@ -826,6 +866,16 @@ class ModdingTab(QWidget):
                 )
         return conditions
 
+    def _selected_condition_names(self) -> list[str]:
+        names: list[str] = []
+        for record in self._condition_rows:
+            entry, name = self._entry_for_combo(
+                record["combo"], self._condition_by_name
+            )
+            if entry:
+                names.append(name)
+        return names
+
     def _event_class_name(self, name: str) -> str:
         if not name or not _NAME_RE.match(name):
             return "ET_UNNAMED_EVENT"
@@ -892,6 +942,11 @@ class ModdingTab(QWidget):
                 % (counter_name or "(not named)"),
                 '// Requires: #include "event_manager.h"',
             ]
+            if "I_CompareCounter" in self._selected_condition_names():
+                lines.append(
+                    "// WARNING: I_CompareCounter reads a script counter, not this "
+                    "event counter marker; use I_EventCounter / EventCounter."
+                )
         if native:
             lines.append("// Event type: brand-new native event")
             lines.append(
@@ -1041,6 +1096,9 @@ class ModdingTab(QWidget):
         counter_problem = counter_enabled and (
             not counter_name or not _COUNTER_NAME_RE.match(counter_name)
         )
+        counter_condition_warning = (
+            counter_enabled and "I_CompareCounter" in self._selected_condition_names()
+        )
         hook_entry = self._hook_entry() if native and source == "native_hook" else None
 
         problems = list(condition_problems) if conditions_apply else []
@@ -1115,6 +1173,11 @@ class ModdingTab(QWidget):
                     "Event counter marker: %s (starts at 0, becomes 1 when this event fires)"
                     % (counter_name or "(not named)")
                 )
+            if counter_condition_warning:
+                lines.append(
+                    "Note: I_CompareCounter reads a script counter, not this event counter "
+                    "marker; use I_EventCounter / EventCounter to read the marker."
+                )
             lines += [
                 "",
                 "DRAFT ONLY — native event generation is not wired into the engine yet.",
@@ -1148,6 +1211,11 @@ class ModdingTab(QWidget):
                 lines.append(
                     "Event counter marker: %s (starts at 0, becomes 1 when this event fires)"
                     % (counter_name or "(not named)")
+                )
+            if counter_condition_warning:
+                lines.append(
+                    "Note: I_CompareCounter reads a script counter, not this event counter "
+                    "marker; use I_EventCounter / EventCounter to read the marker."
                 )
             lines += [
                 "",

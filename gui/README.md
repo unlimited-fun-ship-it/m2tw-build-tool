@@ -2,7 +2,7 @@
 
 PyQt5 configuration front-end for the REX/M2EX build tool.  It edits the
 launcher settings file and drives the existing command line tools; it never
-builds, installs or deletes anything by itself.  (The Modding tab can save a
+builds, installs or deletes anything by itself.  (The Modding (beta) tab can save a
 user-chosen draft JSON file; it does not modify engine or game files.)
 
 - Launcher: `gui/m2tw-build-manager` (resolves its own real path, so the
@@ -59,11 +59,11 @@ bottom bar.
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
-| Modding | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. **Show generated C++** switches the preview to a draft C++ skeleton (event class, trigger registration, firing paths). The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
+| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. **Show generated C++** switches the preview to a draft C++ skeleton (event class, trigger registration, firing paths). The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
 
 ### Modding tab (prototype)
 
-The Modding tab reads `m2tw_build_manager/modding_vocab.json`, generated from
+The Modding (beta) tab reads `m2tw_build_manager/modding_vocab.json`, generated from
 the engine source by `tools/gen_modding_vocab.py`:
 
 ```bash
@@ -100,6 +100,12 @@ an event-counter marker. A missing event counter reads as 0, so the marker start
 at 0 and becomes 1 when the event fires. The C++ preview includes the matching
 `event_manager.event_counter_set(RESOURCE_ID("..."), 1)` write, and the saved
 draft records it under `marker_counter`.
+
+Condition rows are shown in full in the scrollable designer (there is no nested
+conditions scroll area). Mouse-wheel input changes a dropdown only after that
+dropdown has been clicked/focused; otherwise the wheel scrolls the designer.
+Checking the counter marker suggests a snake_case name from the event name; the
+field remains editable.
 
 Both modes save a JSON draft only. Native-event generation, branch creation,
 compilation and engine loading remain future work; the tab never edits game or

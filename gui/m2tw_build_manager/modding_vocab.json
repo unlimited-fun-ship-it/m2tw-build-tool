@@ -3,7 +3,7 @@
   "generated_from": {
     "project": "Pannoniae/m2tw",
     "ref": "origin/2022",
-    "commit": "89cc707ea462b790fbfea53760db4631de78cc45"
+    "commit": "f55714bc0f160e7fac56ef30772163cd34640e50"
   },
   "ports": [
     {
@@ -6150,6 +6150,15 @@
           "category": "Settlement"
         },
         {
+          "name": "IsMinorSettlement",
+          "label": "Is Minor Settlement",
+          "description": "Check if the settlement is a minor settlement",
+          "requirements": "settlement",
+          "parameters": "None",
+          "sample": "Rome.IsMinorSettlement",
+          "category": "Settlement"
+        },
+        {
           "name": "IsRegionCrusadeTarget",
           "label": "Is Region Crusade Target",
           "description": "Test if the region is the current crusade target",
@@ -6666,7 +6675,7 @@
     },
     {
       "key": "rex",
-      "label": "REX (Rome Remastered)",
+      "label": "REX",
       "events": [
         {
           "name": "BattleAiCommenced",
@@ -11811,6 +11820,15 @@
           "requirements": "fort",
           "parameters": "",
           "sample": "IsFortGarrisoned",
+          "category": "Settlement"
+        },
+        {
+          "name": "IsMinorSettlement",
+          "label": "Is Minor Settlement",
+          "description": "Check if the settlement is a minor settlement",
+          "requirements": "settlement",
+          "parameters": "None",
+          "sample": "Rome.IsMinorSettlement",
           "category": "Settlement"
         },
         {

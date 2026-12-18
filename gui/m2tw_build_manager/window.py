@@ -24,7 +24,7 @@ Tabs (fixed contract):
   8. GitHub        repository/branch, gh sign-in status, git credential helper,
                    repository access check and a purely in-window sign-in
                    (personal access token; optional browser device flow)
-  9. Modding       plain-language engine event/condition browser and a draft
+  9. Modding (beta) plain-language engine event/condition browser and a draft
                    derived-event designer (prototype; saved definitions are not
                    loaded by the engine yet)
 
@@ -71,7 +71,7 @@ from . import (__app_name__, __version__, config, deps, games, github,
 from .modding import ModdingTab
 
 TAB_TITLES = ('Build', 'Branches', 'Storage', 'Games', 'Headless Tests',
-              'Dependencies', 'About', 'GitHub', 'Modding')
+              'Dependencies', 'About', 'GitHub', 'Modding (beta)')
 #: Game-load tests offered by the Headless Tests tab (v0.0022).
 HEADLESS_TEST_CASE_LABELS = (
     ('menu', 'Main menu'),
