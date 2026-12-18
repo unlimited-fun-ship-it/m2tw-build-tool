@@ -1319,6 +1319,9 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   building on a standalone Windows machine (no Linux/VM needed); covers the graphical manager
   with the default branch-2022 auto-fetch, the Visual Studio 2026 profile choice, the optional
   GitHub Desktop and the command-line fallback.
+- [docs/engine-modding-tutorials/](docs/engine-modding-tutorials/README.md) - source-grounded
+  tutorials for modifying the REX/M2EX engine: native events and hooks, conditions, actions,
+  campaign-script and plugin outputs, debugging, porting, testing, and packaging.
 - One-click launcher, desktop entry and icon: [launcher/](launcher/); the `.desktop` files are
   `@HOME@` templates rendered by [launcher/install.sh](launcher/install.sh), which also installs
   the "M2TW Build Manager" GUI shortcut. The build tool itself is versioned in its own local git

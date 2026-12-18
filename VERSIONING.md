@@ -1015,6 +1015,10 @@ drift without changing anything.
   Compile validation: local test branch `2022_modding_expansion_test` commit `4d9f6db6`
   with all 24 hooks and action emitters built successfully for REX and M2EX
   (Retail/all, run `20261218T092113Z-f319e8`).
+- `v0.0030.0021` (2026-12-18; working version, not tagged or released): publishes the
+  REX/M2EX engine-modding tutorial set under
+  `docs/engine-modding-tutorials/` (19 tutorials plus an index) and links it from the
+  main README. Documentation-only change.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
