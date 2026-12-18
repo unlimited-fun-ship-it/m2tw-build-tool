@@ -39,6 +39,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .event_source import EventSourceError, apply_event_to_source
+
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COUNTER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VOCAB_PATH = Path(__file__).with_name("modding_vocab.json")
@@ -221,8 +223,8 @@ class ModdingTab(QWidget):
             "Design a brand-new native event, or derive one from an existing engine event, "
             "using plain-language dropdowns. For a native event you choose its trigger source: "
             "fired from a script, evaluated from game state, both, or an advanced generated "
-            "native hook at a vetted engine point. This is a draft designer: generated native "
-            "events and branch builds are not wired into the engine yet."
+            "native hook at a vetted engine point. Native-hook events can be inserted into "
+            "an existing source checkout, but compilation and branch builds are not wired in."
         )
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.PlainText)
@@ -259,8 +261,9 @@ class ModdingTab(QWidget):
 
         note = QLabel(
             "The vocabulary is generated from the engine source (not from a hand-written "
-            "list). Saving a draft writes JSON only; it does not modify engine files, "
-            "compile a branch, or make the event available in-game yet."
+            "list). Saving a draft writes JSON only. Insert into source tree modifies "
+            "existing engine files for a native-hook event; compilation and branch builds "
+            "remain separate steps."
         )
         note.setWordWrap(True)
         note.setTextFormat(Qt.PlainText)
@@ -483,6 +486,9 @@ class ModdingTab(QWidget):
         self.generate_button = QPushButton("Generate C++ file…")
         self.generate_button.clicked.connect(self._generate_cpp_file)
         buttons.addWidget(self.generate_button)
+        self.apply_source_button = QPushButton("Insert into source tree…")
+        self.apply_source_button.clicked.connect(self._apply_source_patch)
+        buttons.addWidget(self.apply_source_button)
         self.save_button = QPushButton("Save draft JSON…")
         self.save_button.clicked.connect(self._save_draft)
         buttons.addWidget(self.save_button)
@@ -1330,6 +1336,107 @@ class ModdingTab(QWidget):
             "Wrote generated C++ to %s (still needs project/hook integration)." % path
         )
 
+    def _source_patch_payload(self) -> dict[str, Any] | None:
+        if not self._is_native():
+            QMessageBox.information(
+                self,
+                "Native events only",
+                "Only brand-new native events can be inserted into an engine source tree.",
+            )
+            return None
+        if self._trigger_source() != "native_hook":
+            QMessageBox.information(
+                self,
+                "Native hook events only",
+                "Inserting code into engine files currently supports events that use "
+                "a generated native hook. Choose that trigger source first.",
+            )
+            return None
+        name = self.name_edit.text().strip()
+        hook_entry = self._hook_entry()
+        _condition_lines, condition_problems = (
+            self._condition_summaries() if self._conditions_apply() else ([], [])
+        )
+        _action_lines, action_problems = self._action_summaries()
+        if (
+            not name
+            or not _NAME_RE.match(name)
+            or not hook_entry
+            or condition_problems
+            or action_problems
+        ):
+            QMessageBox.warning(
+                self,
+                "Draft is incomplete",
+                "Complete the event name, hook, conditions and actions before inserting "
+                "the event into a source tree.",
+            )
+            return None
+        if name in self._event_by_name:
+            QMessageBox.warning(
+                self,
+                "Name already used",
+                "That name is already an engine event. Choose a new name for the new event.",
+            )
+            return None
+        return {
+            "kind": "native",
+            "name": name,
+            "port": self.current_port_key(),
+            "trigger_source": "native_hook",
+            "hook_template": hook_entry[0],
+            "context": hook_entry[2].lower(),
+            "conditions": self._collect_conditions()
+            if self._conditions_apply()
+            else [],
+            "condition_mode": self._condition_mode(),
+            "once": bool(self.fire_combo.currentData()),
+            "actions": self._collect_actions(),
+        }
+
+    def _apply_source_patch(self) -> None:
+        payload = self._source_patch_payload()
+        if payload is None:
+            return
+        directory = QFileDialog.getExistingDirectory(
+            self, "Choose the M2TW source checkout"
+        )
+        if not directory:
+            return
+        source_root = Path(directory)
+        answer = QMessageBox.question(
+            self,
+            "Insert generated event",
+            "This will modify existing engine source files under:\n\n%s\n\n"
+            "The event class, trigger registration, hook call, conditions, actions "
+            "and event-export table entry will be inserted. It will not be compiled "
+            "or committed by this step.\n\nContinue?" % source_root,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            result = apply_event_to_source(payload, source_root)
+        except EventSourceError as exc:
+            QMessageBox.warning(self, "Could not insert event", str(exc))
+            return
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not write source files", str(exc))
+            return
+        files = "\n".join(str(path) for path in result.files)
+        self.status_label.setText(
+            "Inserted %s into %d engine source files (not compiled yet)."
+            % (result.class_name, len(result.files))
+        )
+        QMessageBox.information(
+            self,
+            "Generated event inserted",
+            "Inserted %s into existing engine files:\n\n%s\n\n"
+            "Build the branch that contains this source checkout to compile it."
+            % (result.class_name, files),
+        )
+
     def _update_preview(self, *_args) -> None:
         if self._updating:
             return
@@ -1418,7 +1525,8 @@ class ModdingTab(QWidget):
             lines += counter_warnings
             lines += [
                 "",
-                "DRAFT ONLY — native event generation is not wired into the engine yet.",
+                "Native-hook events can be written into an existing source checkout with "
+                "Insert into source tree; compilation and branch builds remain separate.",
                 "No C++ files, branch, or build are created by this save.",
             ]
         else:

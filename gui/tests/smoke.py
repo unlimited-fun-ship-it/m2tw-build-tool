@@ -6064,6 +6064,106 @@ def test_build_tab_branch_refresh():
         app.processEvents()
 
 
+@_check('Modding source insertion: existing trigger files, hook, condition guard and export table')
+def test_modding_source_insertion():
+    from gui.m2tw_build_manager.event_source import (
+        EventSourceError,
+        apply_event_to_source,
+    )
+
+    root = _temp_dir('modding-source')
+    game = root / 'src' / 'game'
+    generated = game / 'scripting' / 'generated'
+    generated.mkdir(parents=True)
+    (game / 'campaign_triggers.h').write_text(
+        '#ifndef TEST_CAMPAIGN_TRIGGERS_H\n'
+        '#define TEST_CAMPAIGN_TRIGGERS_H\n'
+        'class ET_FACTION_TURN_START {};\n'
+        '#endif\n',
+        encoding='utf-8',
+    )
+    (game / 'campaign_triggers.cpp').write_text(
+        '#include "campaign_triggers.h"\n'
+        'DEFINE_TRIGGER_DATA(ET_FACTION_TURN_START, "FactionTurnStart")\n',
+        encoding='utf-8',
+    )
+    (game / 'faction.cpp').write_bytes(
+        (
+            '#include "pch.h"\r\n'
+            'void FACTION::begin_turn() {\r\n'
+            '    EVENT_TRIGGER::process_triggers(ET_FACTION_TURN_START(*this));\r\n'
+            '}\r\n'
+        ).encode('utf-8')
+    )
+    (generated / 'event_exports_m2.h').write_text(
+        'namespace Scripting::EventExportsM2 {\n'
+        '    inline constexpr Entry kTokens[1] = {\n'
+        '        { "FactionTurnStart", 0 },\n'
+        '    };\n'
+        '    inline constexpr std::size_t kTokenCount = 1;\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    draft = {
+        'kind': 'native',
+        'trigger_source': 'native_hook',
+        'hook_template': 'faction_turn_start',
+        'name': 'AlienInvasionStarts',
+        'port': 'm2ex',
+        'conditions': [
+            {'condition': 'FactionCultureType', 'arguments': 'alien'},
+            {
+                'condition': 'I_EventCounter',
+                'arguments': 'alien_invasion_happened < 1',
+            },
+        ],
+        'condition_mode': 'all',
+        'once': False,
+        'actions': [
+            {
+                'action': 'set_event_counter',
+                'counter': 'alien_invasion_happened',
+                'value': 1,
+            }
+        ],
+    }
+    result = apply_event_to_source(draft, root)
+    _expect(result.class_name == 'ET_ALIEN_INVASION_STARTS',
+            'source insertion produced the wrong event class')
+    header = (game / 'campaign_triggers.h').read_text(encoding='utf-8')
+    cpp = (game / 'campaign_triggers.cpp').read_text(encoding='utf-8')
+    hook = (game / 'faction.cpp').read_text(encoding='utf-8')
+    exports = (generated / 'event_exports_m2.h').read_text(encoding='utf-8')
+    _expect('class ET_ALIEN_INVASION_STARTS : public FACTION_EVENT_TRIGGER' in header,
+            'event class missing from the trigger header')
+    _expect('DEFINE_TRIGGER_DATA(ET_ALIEN_INVASION_STARTS, "AlienInvasionStarts")' in cpp,
+            'event registration missing from the trigger implementation')
+    _expect('ET_ALIEN_INVASION_STARTS::ET_ALIEN_INVASION_STARTS(FACTION& faction)' in cpp,
+            'event constructor missing from the trigger implementation')
+    _expect('ET_ALIEN_INVASION_STARTS _generated_event(*this);' in hook,
+            'generated event construction missing from the hook site')
+    _expect('_generated_condition_check("FactionCultureType alien")' in hook,
+            'generated hook missing its condition guard')
+    _expect('event_manager.event_counter_set(RESOURCE_ID("alien_invasion_happened"), 1);'
+            in hook, 'generated hook missing its action')
+    _expect('#include "game_state_inspection.h"' in hook and
+            '#include "script.h"' in hook and '#include "event_manager.h"' in hook,
+            'generated hook missing required include lines')
+    hook_bytes = (game / 'faction.cpp').read_bytes()
+    _expect(hook_bytes.count(b'\n') == hook_bytes.count(b'\r\n'),
+            'source insertion changed the hook file line endings')
+    _expect('{ "AlienInvasionStarts", 0 }' in exports and
+            'kTokenCount = 2' in exports,
+            'generated event was not added to the event-export table')
+
+    try:
+        apply_event_to_source(draft, root)
+    except EventSourceError:
+        pass
+    else:
+        raise AssertionError('applying the same event twice should be rejected')
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------

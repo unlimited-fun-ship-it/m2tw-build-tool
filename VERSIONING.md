@@ -961,6 +961,12 @@ drift without changing anything.
   (lists, text views, spin boxes, combos), and a **Generate C++ file…** button that writes a
   header-included `.generated.cpp`. Branch/hook integration and actual compilation remain
   future work. Linux GUI smoke tests: 45 pass.
+- `v0.0030.0010` (2026-12-18; working version, not tagged or released): **Insert into source
+  tree…** for brand-new native-hook events patches the existing trigger header/implementation,
+  hook source, and generated event-export table in a chosen engine checkout. Conditions are
+  compiled into a C++ guard using the engine condition parser; actions are inserted beside the
+  firing call. Existing source line endings are preserved. Branch creation and compilation
+  remain future work. Linux GUI smoke tests: 46 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

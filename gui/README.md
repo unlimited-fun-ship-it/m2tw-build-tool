@@ -3,7 +3,8 @@
 PyQt5 configuration front-end for the REX/M2EX build tool.  It edits the
 launcher settings file and drives the existing command line tools; it never
 builds, installs or deletes anything by itself.  (The Modding (beta) tab can save a
-user-chosen draft JSON file; it does not modify engine or game files.)
+user-chosen draft JSON file and, for brand-new native-hook events, insert generated
+code into a chosen engine source checkout; it does not commit or compile it.)
 
 - Launcher: `gui/m2tw-build-manager` (resolves its own real path, so the
   installed `~/.local/bin/m2tw-build-manager` symlink and the desktop shortcut
@@ -65,7 +66,7 @@ designer extends close to the window edges.
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
-| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. Add AND/OR conditions and a **DO** action list (set/increment event or script counters). **Show generated C++** switches to the C++ skeleton, and **Generate C++ file…** writes a header-included `.generated.cpp`. A JSON draft is also saved; hook/project integration and compilation are still future work — see [Modding tab (prototype)](#modding-tab-prototype) |
+| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. Add AND/OR conditions and a **DO** action list (set/increment event or script counters). **Show generated C++** switches to the C++ skeleton; **Generate C++ file…** writes a header-included `.generated.cpp`; **Insert into source tree…** patches the existing trigger/hook files and event-export table in a chosen checkout. A JSON draft is also saved. Branch creation and compilation remain future work — see [Modding tab (prototype)](#modding-tab-prototype) |
 
 ### Modding tab (prototype)
 
@@ -102,6 +103,14 @@ emitter, state evaluator, or native-hook insertion call). **Generate C++ file…
 writes that skeleton, plus the needed `#include` lines, to a `.generated.cpp`
 file. It still needs hook/project integration and is not compiled by the engine yet.
 
+**Insert into source tree…** is the integration path for brand-new native-hook
+events. Choose an engine source checkout, and the event is inserted into the
+existing trigger header/implementation, the selected hook's source file, and the
+selected port's generated event-export table. The chosen conditions are compiled
+into a guard around the hook block and the chosen actions are inserted alongside
+the firing call. It modifies existing engine files only; it does not commit or
+compile them.
+
 The **DO — when this event fires** block lets you add multiple actions. Current
 actions are **Set event counter**, **Increment event counter**, **Set script
 counter**, and **Increment script counter**, each with a counter name and integer
@@ -119,10 +128,10 @@ text view, or changes a number only after that control has been clicked/focused;
 otherwise the wheel continues scrolling the designer. Adding an action suggests
 a snake_case counter name from the event name; the field remains editable.
 
-Both modes save a JSON draft; native events can also export a real
-`.generated.cpp`. Branch creation, hook/project integration, compilation and
-engine loading remain future work; the tab never edits game or engine files
-itself.
+Both modes save a JSON draft; native-hook events can also export a real
+`.generated.cpp` or be inserted into an engine source checkout. Script-fired,
+state-evaluated, both, and derived modes still need their engine integration.
+Branch creation, compilation and engine loading remain future work.
 
 ### Changing the source repository
 
