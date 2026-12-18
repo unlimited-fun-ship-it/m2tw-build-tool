@@ -967,6 +967,12 @@ drift without changing anything.
   compiled into a C++ guard using the engine condition parser; actions are inserted beside the
   firing call. Existing source line endings are preserved. Branch creation and compilation
   remain future work. Linux GUI smoke tests: 46 pass.
+- `v0.0030.0011` (2026-12-18; working version, not tagged or released): adds a **Branch to
+  modify** picker to the Modding tab, populated from the Branches-tab catalog, with local and
+  remote-only branches. **Insert into branch…** now commits the generated event into the chosen
+  local branch through a temporary git worktree (or the existing clean worktree); a remote-only
+  choice is fetched into a local branch first. It does not push or compile. Linux GUI smoke
+  tests: 47 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

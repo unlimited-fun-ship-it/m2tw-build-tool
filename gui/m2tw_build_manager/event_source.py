@@ -1,4 +1,4 @@
-"""Insert a designed native event into an existing M2TW source checkout.
+"""Insert a designed native event into an existing M2TW branch worktree.
 
 The designer deliberately targets a small set of reviewed hook templates.  The
 patched code goes into the existing trigger header / implementation and the
@@ -8,7 +8,11 @@ existing hook site rather than into a standalone generated source file.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -94,6 +98,16 @@ class SourcePatchResult:
     class_name: str
     files: tuple[Path, ...]
     export_file: Path
+
+
+@dataclass(frozen=True)
+class BranchPatchResult:
+    branch: str
+    commit: str
+    files: tuple[Path, ...]
+    export_file: Path
+    created_local: bool
+    used_existing_worktree: bool
 
 
 def event_class_name(name: str) -> str:
@@ -413,7 +427,7 @@ def _base_accessor_mask(
 
 
 def apply_event_to_source(draft: dict[str, Any], source_root: Path) -> SourcePatchResult:
-    """Apply a native-hook event draft to an engine source checkout."""
+    """Apply a native-hook event draft to a checked-out engine source tree."""
     if str(draft.get("kind", "")) != "native":
         raise EventSourceError("only brand-new native events can be inserted")
     if str(draft.get("trigger_source", "")) != "native_hook":
@@ -561,3 +575,241 @@ def apply_event_to_source(draft: dict[str, Any], source_root: Path) -> SourcePat
         files=tuple(item[0] for item in changed),
         export_file=export_path,
     )
+
+
+def _git(
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise EventSourceError("git is not installed or not on PATH") from exc
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if not detail:
+            detail = "exit status %d" % proc.returncode
+        raise EventSourceError("git %s failed: %s" % (" ".join(args[:2]), detail))
+    return proc
+
+
+def _local_branch_exists(repo: Path, branch: str) -> bool:
+    return (
+        _git(
+            repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/%s^{commit}" % branch,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def _branch_worktree(repo: Path, branch: str) -> Path | None:
+    result = _git(repo, "worktree", "list", "--porcelain")
+    current: Path | None = None
+    for line in result.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):])
+        elif line.startswith("branch "):
+            if current is not None and line[len("branch "):] == "refs/heads/%s" % branch:
+                return current
+    return None
+
+
+def _worktree_is_clean(path: Path) -> bool:
+    result = _git(path, "status", "--porcelain")
+    return not result.stdout.strip()
+
+
+def _fetch_remote_branch(repo: Path, branch: str) -> None:
+    if _git(repo, "remote", "get-url", "origin", check=False).returncode != 0:
+        raise EventSourceError(
+            "the local branch repository has no 'origin' remote, so remote-only "
+            "branch %s cannot be fetched" % branch
+        )
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    result = _git(
+        repo,
+        "fetch",
+        "--no-tags",
+        "origin",
+        "refs/heads/%s:refs/heads/%s" % (branch, branch),
+        check=False,
+        env=env,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise EventSourceError(
+            "could not fetch remote branch %s into the local branch repository%s"
+            % (branch, (": " + detail) if detail else "")
+        )
+    if not _local_branch_exists(repo, branch):
+        raise EventSourceError(
+            "the remote branch %s was fetched but no local branch was created"
+            % branch
+        )
+
+
+def _commit_generated_event(worktree: Path, message: str) -> str:
+    result = _git(worktree, "commit", "-m", message, check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        lowered = detail.lower()
+        identity_missing = any(
+            phrase in lowered
+            for phrase in (
+                "identity unknown",
+                "please tell me who you are",
+                "unable to auto-detect email",
+                "empty ident name",
+            )
+        )
+        if identity_missing:
+            env = os.environ.copy()
+            env.setdefault("GIT_AUTHOR_NAME", "M2TW Build Manager")
+            env.setdefault("GIT_AUTHOR_EMAIL", "m2tw-build-manager@localhost")
+            env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
+            env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
+            result = _git(worktree, "commit", "-m", message, check=False, env=env)
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+        if result.returncode != 0:
+            raise EventSourceError(
+                "could not commit the generated event%s"
+                % ((": " + detail) if detail else "")
+            )
+    return _git(worktree, "rev-parse", "HEAD").stdout.strip()
+
+
+def apply_event_to_branch(
+    draft: dict[str, Any],
+    branch_repo: Path,
+    branch: str,
+    *,
+    remote_only: bool = False,
+) -> BranchPatchResult:
+    """Patch a local branch (or create it from a remote-only branch) and commit.
+
+    A temporary git worktree is used when the branch is not already checked
+    out.  If it is checked out in a clean worktree, that worktree is used and
+    left in place.  The generated event is committed to the local branch; this
+    function never pushes.
+    """
+    repo = Path(branch_repo)
+    branch = str(branch).strip()
+    if not repo.is_dir():
+        raise EventSourceError("local branch repository not found: %s" % repo)
+    bare = _git(repo, "rev-parse", "--is-bare-repository", check=False)
+    if bare.returncode != 0 or bare.stdout.strip() != "true":
+        raise EventSourceError(
+            "the local branch repository is not a readable bare git repository: %s"
+            % repo
+        )
+    if not branch or _git(
+        repo, "check-ref-format", "--branch", branch, check=False
+    ).returncode != 0:
+        raise EventSourceError("choose a valid branch name")
+
+    local_exists = _local_branch_exists(repo, branch)
+    created_local = False
+    worktree: Path | None = None
+    temp_parent: Path | None = None
+    worktree_created = False
+    applied = False
+    try:
+        if not local_exists:
+            if not remote_only:
+                raise EventSourceError(
+                    "local branch %s does not exist in the branch repository" % branch
+                )
+            _fetch_remote_branch(repo, branch)
+            created_local = True
+            local_exists = True
+
+        existing = _branch_worktree(repo, branch)
+        if existing is not None:
+            if not existing.is_dir():
+                raise EventSourceError(
+                    "branch %s is checked out at a missing worktree: %s"
+                    % (branch, existing)
+                )
+            if not _worktree_is_clean(existing):
+                raise EventSourceError(
+                    "branch %s is checked out at %s with uncommitted changes; "
+                    "commit or stash them before inserting the generated event"
+                    % (branch, existing)
+                )
+            worktree = existing
+        else:
+            temp_parent = Path(tempfile.mkdtemp(prefix="m2tw-event-branch-"))
+            worktree = temp_parent / "worktree"
+            _git(repo, "worktree", "add", "--quiet", str(worktree), branch)
+            worktree_created = True
+
+        source_result = apply_event_to_source(draft, worktree)
+        relative_files = tuple(
+            path.relative_to(worktree) for path in source_result.files
+        )
+        _git(
+            worktree,
+            "add",
+            "--",
+            *[path.as_posix() for path in relative_files],
+        )
+        commit = _commit_generated_event(
+            worktree,
+            "Generate native event %s" % str(draft.get("name", "")).strip(),
+        )
+        applied = True
+        if worktree_created and worktree is not None:
+            _git(
+                repo,
+                "worktree",
+                "remove",
+                "--force",
+                str(worktree),
+                check=False,
+            )
+        return BranchPatchResult(
+            branch=branch,
+            commit=commit,
+            files=relative_files,
+            export_file=source_result.export_file.relative_to(worktree),
+            created_local=created_local,
+            used_existing_worktree=existing is not None,
+        )
+    except Exception:
+        if worktree_created and worktree is not None:
+            _git(
+                repo,
+                "worktree",
+                "remove",
+                "--force",
+                str(worktree),
+                check=False,
+            )
+        elif worktree is not None and not applied:
+            # The existing worktree was clean before the attempt; undo only the
+            # generated patch when a failure happens before the commit.
+            _git(worktree, "reset", "--hard", "HEAD", check=False)
+        if created_local and not applied:
+            _git(repo, "branch", "-D", branch, check=False)
+        raise
+    finally:
+        if (
+            temp_parent is not None
+            and worktree is not None
+            and not worktree.exists()
+        ):
+            shutil.rmtree(temp_parent, ignore_errors=True)

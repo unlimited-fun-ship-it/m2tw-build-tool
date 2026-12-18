@@ -39,7 +39,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .event_source import EventSourceError, apply_event_to_source
+from .event_source import EventSourceError, apply_event_to_branch
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COUNTER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -192,6 +192,8 @@ class ModdingTab(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.win = parent
+        self._branch_catalog_loaded = False
         self.vocab = load_vocabulary()
         self._ports: dict[str, dict[str, Any]] = {
             p.get("key"): p for p in self.vocab.get("ports", []) if p.get("key")
@@ -208,6 +210,10 @@ class ModdingTab(QWidget):
         self._populate_ports()
         self._on_port_changed()
         self._refresh_sections()
+        branches_tab = self._branches_tab()
+        if branches_tab is not None:
+            branches_tab.branchesChanged.connect(self._on_branches_changed)
+        self._reload_branch_choices()
 
     # -- UI construction -------------------------------------------------
     def _build_ui(self) -> None:
@@ -223,8 +229,8 @@ class ModdingTab(QWidget):
             "Design a brand-new native event, or derive one from an existing engine event, "
             "using plain-language dropdowns. For a native event you choose its trigger source: "
             "fired from a script, evaluated from game state, both, or an advanced generated "
-            "native hook at a vetted engine point. Native-hook events can be inserted into "
-            "an existing source checkout, but compilation and branch builds are not wired in."
+            "native hook at a vetted engine point. Native-hook events can be committed to "
+            "a branch, but compilation and branch builds are not wired in."
         )
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.PlainText)
@@ -240,6 +246,21 @@ class ModdingTab(QWidget):
         self.source_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         controls.addWidget(self.source_label, 1)
         outer.addLayout(controls)
+
+        branch_row = QHBoxLayout()
+        branch_row.addWidget(QLabel("Branch to modify:"))
+        self.branch_combo = _WheelGuardCombo()
+        self.branch_combo.setMinimumWidth(280)
+        self.branch_combo.currentIndexChanged.connect(self._on_branch_changed)
+        branch_row.addWidget(self.branch_combo)
+        self.branch_refresh_button = QPushButton("Refresh branches")
+        self.branch_refresh_button.clicked.connect(self._refresh_branches)
+        branch_row.addWidget(self.branch_refresh_button)
+        self.branch_note_label = QLabel()
+        self.branch_note_label.setWordWrap(True)
+        self.branch_note_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        branch_row.addWidget(self.branch_note_label, 1)
+        outer.addLayout(branch_row)
 
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
@@ -261,14 +282,106 @@ class ModdingTab(QWidget):
 
         note = QLabel(
             "The vocabulary is generated from the engine source (not from a hand-written "
-            "list). Saving a draft writes JSON only. Insert into source tree modifies "
-            "existing engine files for a native-hook event; compilation and branch builds "
-            "remain separate steps."
+            "list). Saving a draft writes JSON only. Insert into branch commits generated "
+            "code to existing engine files in the chosen local branch; pushing and "
+            "compilation remain separate steps."
         )
         note.setWordWrap(True)
         note.setTextFormat(Qt.PlainText)
         note.setStyleSheet("color: #666;")
         outer.addWidget(note)
+
+    # -- branch picker ---------------------------------------------------
+    def _branches_tab(self):
+        return getattr(self.win, "branches_tab", None)
+
+    def _on_branches_changed(self) -> None:
+        self._branch_catalog_loaded = True
+        self._reload_branch_choices()
+
+    def _reload_branch_choices(self) -> None:
+        tab = self._branches_tab()
+        previous = self.branch_combo.currentData()
+        local: list[dict[str, Any]] = []
+        remote: list[dict[str, Any]] = []
+        if tab is not None:
+            local, remote = tab.branch_catalog()
+        local_names = {str(entry.get("name", "")) for entry in local if entry.get("name")}
+        branches: list[tuple[str, str]] = []
+        for entry in local:
+            name = str(entry.get("name", "")).strip()
+            if name:
+                branches.append(("local", name))
+        for entry in remote:
+            name = str(entry.get("name", "")).strip()
+            if name and name not in local_names:
+                branches.append(("remote", name))
+
+        self.branch_combo.blockSignals(True)
+        self.branch_combo.clear()
+        for kind, name in branches:
+            label = name if kind == "local" else "%s (remote — create local)" % name
+            self.branch_combo.addItem(label, (kind, name))
+            self.branch_combo.setItemData(
+                self.branch_combo.count() - 1,
+                "Remote-only branch: inserting creates a local branch and commits."
+                if kind == "remote"
+                else "Local branch: inserting commits the generated event here.",
+                Qt.ToolTipRole,
+            )
+        if not branches:
+            self.branch_combo.addItem("No branches loaded — press Refresh branches", None)
+        restored = False
+        if previous is not None:
+            for index in range(self.branch_combo.count()):
+                if self.branch_combo.itemData(index) == previous:
+                    self.branch_combo.setCurrentIndex(index)
+                    restored = True
+                    break
+        if not restored and branches:
+            self.branch_combo.setCurrentIndex(0)
+        self.branch_combo.blockSignals(False)
+        self._branch_catalog_loaded = bool(
+            tab is not None and tab.has_branch_catalog()
+        )
+        self._on_branch_changed()
+
+    def _on_branch_changed(self, *_args) -> None:
+        data = self.branch_combo.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            self.branch_note_label.setText(
+                "Load branches with Refresh branches, or create one in the Branches tab."
+            )
+            return
+        kind, name = data
+        if kind == "remote":
+            self.branch_note_label.setText(
+                "Remote-only branch %s: inserting creates a local copy and commits." % name
+            )
+        else:
+            self.branch_note_label.setText(
+                "Local branch %s: inserting commits the generated event here." % name
+            )
+
+    def _refresh_branches(self) -> None:
+        tab = self._branches_tab()
+        if tab is None:
+            self.branch_note_label.setText("No branch repository is available.")
+            return
+        if tab.is_running():
+            self.branch_note_label.setText("Branch refresh is already running…")
+            return
+        self.branch_note_label.setText("Refreshing branches…")
+        tab.refresh_branches()
+
+    def on_activated(self) -> None:
+        self._reload_branch_choices()
+        tab = self._branches_tab()
+        if tab is None or getattr(self.win, "testing", False):
+            return
+        if not self._branch_catalog_loaded and not tab.is_running():
+            self.branch_note_label.setText("Refreshing branches…")
+            tab.refresh_branches()
 
     def _build_browser(self) -> QWidget:
         box = QGroupBox("Engine vocabulary")
@@ -486,8 +599,8 @@ class ModdingTab(QWidget):
         self.generate_button = QPushButton("Generate C++ file…")
         self.generate_button.clicked.connect(self._generate_cpp_file)
         buttons.addWidget(self.generate_button)
-        self.apply_source_button = QPushButton("Insert into source tree…")
-        self.apply_source_button.clicked.connect(self._apply_source_patch)
+        self.apply_source_button = QPushButton("Insert into branch…")
+        self.apply_source_button.clicked.connect(self._insert_into_branch)
         buttons.addWidget(self.apply_source_button)
         self.save_button = QPushButton("Save draft JSON…")
         self.save_button.clicked.connect(self._save_draft)
@@ -1341,7 +1454,7 @@ class ModdingTab(QWidget):
             QMessageBox.information(
                 self,
                 "Native events only",
-                "Only brand-new native events can be inserted into an engine source tree.",
+                "Only brand-new native events can be inserted into an engine branch.",
             )
             return None
         if self._trigger_source() != "native_hook":
@@ -1369,7 +1482,7 @@ class ModdingTab(QWidget):
                 self,
                 "Draft is incomplete",
                 "Complete the event name, hook, conditions and actions before inserting "
-                "the event into a source tree.",
+                "the event into a branch.",
             )
             return None
         if name in self._event_by_name:
@@ -1394,47 +1507,81 @@ class ModdingTab(QWidget):
             "actions": self._collect_actions(),
         }
 
-    def _apply_source_patch(self) -> None:
+    def _insert_into_branch(self) -> None:
         payload = self._source_patch_payload()
         if payload is None:
             return
-        directory = QFileDialog.getExistingDirectory(
-            self, "Choose the M2TW source checkout"
-        )
-        if not directory:
+        selection = self.branch_combo.currentData()
+        if not isinstance(selection, tuple) or len(selection) != 2:
+            QMessageBox.warning(
+                self,
+                "Choose a branch",
+                "Choose the branch to modify first. If the list is empty, press "
+                "Refresh branches (or create a local branch in the Branches tab).",
+            )
             return
-        source_root = Path(directory)
+        kind, branch = selection
+        tab = self._branches_tab()
+        branch_repo = tab.branch_repo_path() if tab is not None else ""
+        if not branch_repo:
+            QMessageBox.warning(
+                self,
+                "Branch repository unavailable",
+                "No local branch repository path is known. Refresh branches in the "
+                "Branches tab first.",
+            )
+            return
+        remote_only = kind == "remote"
+        if remote_only:
+            outcome = (
+                "create a local copy of remote branch %s and commit the generated "
+                "event to it" % branch
+            )
+        else:
+            outcome = "modify and commit the generated event to local branch %s" % branch
         answer = QMessageBox.question(
             self,
-            "Insert generated event",
-            "This will modify existing engine source files under:\n\n%s\n\n"
+            "Insert generated event into branch",
+            "This will %s in:\n\n%s\n\n"
             "The event class, trigger registration, hook call, conditions, actions "
-            "and event-export table entry will be inserted. It will not be compiled "
-            "or committed by this step.\n\nContinue?" % source_root,
+            "and event-export table entry will be inserted and committed. Nothing "
+            "will be pushed or compiled.\n\nContinue?" % (outcome, branch_repo),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
         try:
-            result = apply_event_to_source(payload, source_root)
+            result = apply_event_to_branch(
+                payload,
+                Path(branch_repo),
+                branch,
+                remote_only=remote_only,
+            )
         except EventSourceError as exc:
-            QMessageBox.warning(self, "Could not insert event", str(exc))
+            QMessageBox.warning(self, "Could not insert event into branch", str(exc))
             return
         except OSError as exc:
             QMessageBox.warning(self, "Could not write source files", str(exc))
             return
         files = "\n".join(str(path) for path in result.files)
         self.status_label.setText(
-            "Inserted %s into %d engine source files (not compiled yet)."
-            % (result.class_name, len(result.files))
+            "Committed %s to branch %s (%s)."
+            % (payload["name"], result.branch, result.commit[:10])
         )
         QMessageBox.information(
             self,
-            "Generated event inserted",
-            "Inserted %s into existing engine files:\n\n%s\n\n"
-            "Build the branch that contains this source checkout to compile it."
-            % (result.class_name, files),
+            "Generated event committed",
+            "Committed %s to branch %s as %s%s.\n\n%s\n\n"
+            "Build this branch from the Build tab to compile it. Use the Branches "
+            "tab to push it when ready."
+            % (
+                payload["name"],
+                result.branch,
+                result.commit[:10],
+                " (created from the remote branch)" if result.created_local else "",
+                files,
+            ),
         )
 
     def _update_preview(self, *_args) -> None:
@@ -1525,8 +1672,8 @@ class ModdingTab(QWidget):
             lines += counter_warnings
             lines += [
                 "",
-                "Native-hook events can be written into an existing source checkout with "
-                "Insert into source tree; compilation and branch builds remain separate.",
+                "Native-hook events can be committed to a local branch with "
+                "Insert into branch; pushing and compilation remain separate.",
                 "No C++ files, branch, or build are created by this save.",
             ]
         else:

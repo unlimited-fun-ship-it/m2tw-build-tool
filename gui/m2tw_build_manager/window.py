@@ -1769,6 +1769,8 @@ class BranchesTab(QWidget):
     button), so the offscreen smoke/self-test can build the window safely.
     """
 
+    branchesChanged = pyqtSignal()
+
     def __init__(self, win: MainWindow):
         super().__init__()
         self.win = win
@@ -2140,6 +2142,17 @@ class BranchesTab(QWidget):
 
     def branch_repo_value(self) -> str:
         return self.branch_repo_edit.text().strip()
+
+    def branch_repo_path(self) -> str:
+        """Resolved local branch repository path from the last branch list."""
+        return self._branch_repo_shown or self.branch_repo_value()
+
+    def branch_catalog(self) -> tuple[list[dict], list[dict]]:
+        """Local and remote branch entries from the last successful refresh."""
+        return list(self._local), list(self._remote)
+
+    def has_branch_catalog(self) -> bool:
+        return self._last_payload is not None
 
     def is_running(self) -> bool:
         return bool(self._busy)
@@ -2887,6 +2900,7 @@ class BranchesTab(QWidget):
             self._details_kind = 'local'
         self._update_action_buttons()
         self._update_details()
+        self.branchesChanged.emit()
 
     # -- create local branch ----------------------------------------------
     def create_branch(self) -> None:

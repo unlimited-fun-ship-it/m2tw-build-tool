@@ -6164,6 +6164,146 @@ def test_modding_source_insertion():
         raise AssertionError('applying the same event twice should be rejected')
 
 
+@_check('Modding branch insertion: choose a local branch, commit, and fetch a remote-only branch')
+def test_modding_branch_insertion():
+    from gui.m2tw_build_manager.event_source import apply_event_to_branch
+
+    def git(*args):
+        result = subprocess.run(
+            ['git', *args], capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise AssertionError(
+                'git %s failed: %s'
+                % (' '.join(args), result.stderr or result.stdout)
+            )
+        return result.stdout
+
+    root = _temp_dir('modding-branch')
+    seed = root / 'seed'
+    game = seed / 'src' / 'game'
+    generated = game / 'scripting' / 'generated'
+    generated.mkdir(parents=True)
+    (game / 'campaign_triggers.h').write_text(
+        '#ifndef TEST_CAMPAIGN_TRIGGERS_H\n'
+        '#define TEST_CAMPAIGN_TRIGGERS_H\n'
+        'class ET_FACTION_TURN_START {};\n'
+        '#endif\n',
+        encoding='utf-8',
+    )
+    (game / 'campaign_triggers.cpp').write_text(
+        '#include "campaign_triggers.h"\n'
+        'DEFINE_TRIGGER_DATA(ET_FACTION_TURN_START, "FactionTurnStart")\n',
+        encoding='utf-8',
+    )
+    (game / 'faction.cpp').write_text(
+        '#include "pch.h"\n'
+        'void FACTION::begin_turn() {\n'
+        '    EVENT_TRIGGER::process_triggers(ET_FACTION_TURN_START(*this));\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    (generated / 'event_exports_m2.h').write_text(
+        'namespace Scripting::EventExportsM2 {\n'
+        '    inline constexpr Entry kTokens[1] = {\n'
+        '        { "FactionTurnStart", 0 },\n'
+        '    };\n'
+        '    inline constexpr std::size_t kTokenCount = 1;\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    git('-C', str(seed), 'init', '-q', '-b', '2022')
+    git('-C', str(seed), 'config', 'user.name', 'Test')
+    git('-C', str(seed), 'config', 'user.email', 'test@example.invalid')
+    git('-C', str(seed), 'config', 'commit.gpgsign', 'false')
+    git('-C', str(seed), 'add', '.')
+    git('-C', str(seed), 'commit', '-q', '-m', 'seed')
+
+    branch_repo = root / 'branch-repo.git'
+    git('clone', '-q', '--bare', str(seed), str(branch_repo))
+    git('-C', str(branch_repo), 'config', 'user.name', 'Test')
+    git('-C', str(branch_repo), 'config', 'user.email', 'test@example.invalid')
+    git('-C', str(branch_repo), 'config', 'commit.gpgsign', 'false')
+
+    draft = {
+        'kind': 'native',
+        'trigger_source': 'native_hook',
+        'hook_template': 'faction_turn_start',
+        'name': 'BranchEvent',
+        'port': 'm2ex',
+        'conditions': [],
+        'condition_mode': 'all',
+        'once': False,
+        'actions': [],
+    }
+    result = apply_event_to_branch(draft, branch_repo, '2022')
+    _expect(result.branch == '2022' and not result.created_local,
+            'local branch insertion returned the wrong branch')
+    _expect(
+        git('-C', str(branch_repo), 'log', '-1', '--format=%s', '2022').strip()
+        == 'Generate native event BranchEvent',
+        'generated event commit is missing from the selected local branch',
+    )
+    _expect(
+        'ET_BRANCH_EVENT' in git(
+            '-C', str(branch_repo), 'show',
+            '2022:src/game/campaign_triggers.h',
+        ),
+        'committed branch does not contain the generated event class',
+    )
+    _expect(
+        git('-C', str(branch_repo), 'worktree', 'list', '--porcelain').count(
+            'worktree '
+        )
+        == 1,
+        'temporary worktree was not cleaned up after committing',
+    )
+
+    # Remote-only branches: the applied event creates the local branch from the
+    # branch repository's origin and commits there.
+    git('-C', str(seed), 'branch', 'beta')
+    remote_draft = dict(draft, name='RemoteBranchEvent')
+    remote_result = apply_event_to_branch(
+        remote_draft, branch_repo, 'beta', remote_only=True
+    )
+    _expect(remote_result.created_local,
+            'remote-only branch should report creating a local branch')
+    _expect(
+        git('-C', str(branch_repo), 'log', '-1', '--format=%s', 'beta').strip()
+        == 'Generate native event RemoteBranchEvent',
+        'remote-only branch was not fetched and committed locally',
+    )
+
+    from gui.m2tw_build_manager import window as window_module
+
+    app = _app()
+    config_file = root / 'ui.env'
+    config_file.write_text('', encoding='utf-8')
+    win = window_module.MainWindow(config_file, REPO, testing=True)
+    try:
+        win.branches_tab._apply_branch_list(
+            _fixture_json('branch_list.json')
+        )
+        choices = [
+            win.modding_tab.branch_combo.itemData(index)
+            for index in range(win.modding_tab.branch_combo.count())
+        ]
+        _expect(('local', '2022') in choices and
+                ('local', 'feature/local') in choices,
+                'Modding branch picker is missing local branches')
+        _expect(('remote', 'beta') in choices,
+                'Modding branch picker is missing remote-only branches')
+        _expect(('remote', '2022') not in choices,
+                'local branch should win over its remote duplicate')
+        _expect(win.modding_tab.branch_combo.currentData() == ('local', '2022'),
+                'Modding branch picker did not select a branch')
+    finally:
+        win.close()
+        win.deleteLater()
+        app = _app()
+        app.processEvents()
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
