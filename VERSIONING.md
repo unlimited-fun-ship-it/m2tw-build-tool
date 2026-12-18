@@ -981,6 +981,11 @@ drift without changing anything.
   runs in a background `QThread` with disabled controls and a status message, so a remote fetch
   no longer freezes the window. Git commands have timeouts and disabled terminal prompts; queued
   capture callbacks are guarded against a deleted window. Linux GUI smoke tests: 47 pass.
+- `v0.0030.0014` (2026-12-18; working version, not tagged or released): generated event
+  condition guards now pass synthetic condition lines with the leading `and` parser token, so
+  `FactionType`, `I_EventCounter`, and other conditions parse correctly instead of being shifted
+  to their argument token. This fixes the engine log errors emitted from `faction.cpp` at the
+  FactionTurnStart hook. Linux GUI smoke tests: 47 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

@@ -259,6 +259,10 @@ def _hook_block(
         arguments = str(condition.get("arguments", "")).strip()
         if arguments:
             text += " " + arguments
+        # CONDITION_SET expects its parser to be sitting on the previous word
+        # (as in a script command); a synthetic condition buffer needs a
+        # leading logic word so the condition type is not skipped.
+        text = "and " + text
         condition_texts.append(text)
     if condition_texts:
         joiner = " || " if condition_mode == "any" else " && "

@@ -6142,7 +6142,7 @@ def test_modding_source_insertion():
             'event constructor missing from the trigger implementation')
     _expect('ET_ALIEN_INVASION_STARTS _generated_event(*this);' in hook,
             'generated event construction missing from the hook site')
-    _expect('_generated_condition_check("FactionCultureType alien")' in hook,
+    _expect('_generated_condition_check("and FactionCultureType alien")' in hook,
             'generated hook missing its condition guard')
     _expect('event_manager.event_counter_set(RESOURCE_ID("alien_invasion_happened"), 1);'
             in hook, 'generated hook missing its action')
