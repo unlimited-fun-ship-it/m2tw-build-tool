@@ -2072,6 +2072,14 @@ def test_window_offscreen():
                 'Modding preview does not show the draft name')
         _expect('Event Counter' in modding.preview.toPlainText(),
                 'State-evaluated preview does not show its condition')
+        _expect(not modding.context_warning_label.isHidden(),
+                'context warnings should be visible without blocking saving')
+        _expect(modding.output_format_combo.findData('campaign') >= 0 and
+                modding.output_format_combo.findData('squirrel') >= 0 and
+                modding.output_format_combo.findData('lua') >= 0,
+                'Mod output format choices are incomplete')
+        _expect(modding.hook_template_combo.count() >= 24,
+                'expanded hook templates missing from the Modding combo')
         modding.trigger_source_combo.setCurrentIndex(
             modding.trigger_source_combo.findData('native_hook')
         )
@@ -2084,6 +2092,10 @@ def test_window_offscreen():
                 'Generated-hook trigger source missing from preview')
         modding.add_action_button.click()
         action = modding._action_rows[0]
+        _expect(action['combo'].findData('add_money') >= 0 and
+                action['combo'].findData('give_trait') >= 0 and
+                action['combo'].findData('execute_script_command') >= 0,
+                'expanded action library missing from the Modding combo')
         _expect(action['counter'].text() == 'alien_invasion_starts',
                 'action counter name should auto-suggest from the event name')
         action['counter'].setText('alien_invasion_happened')
@@ -6492,6 +6504,336 @@ def test_modding_both_games_insertion():
         )
     _expect(result.commit,
             'both-games insertion did not create a commit')
+
+
+@_check('Modding catalog: expanded hooks, condition rules, and action library')
+def test_modding_catalog_and_actions():
+    from gui.m2tw_build_manager.action_library import (
+        action_cpp,
+        action_includes,
+        campaign_script_action,
+        lua_action,
+        squirrel_action,
+        validate_action,
+    )
+    from gui.m2tw_build_manager.condition_rules import (
+        missing_requirement,
+        requirement_groups,
+    )
+    from gui.m2tw_build_manager.hook_templates import HOOK_TEMPLATES
+
+    _expect(len(HOOK_TEMPLATES) >= 24,
+            'expected the expanded reviewed hook catalog, got %d'
+            % len(HOOK_TEMPLATES))
+    for key, entry in HOOK_TEMPLATES.items():
+        for field in (
+            'label', 'context', 'description', 'header', 'cpp', 'hook',
+            'anchor', 'event_arg', 'base', 'ctor_arg', 'ctor_decl',
+            'ctor_init', 'exports', 'fire_expression',
+        ):
+            _expect(field in entry, 'hook %s misses %s' % (key, field))
+        _expect(entry['context'] in {'Global', 'Faction', 'Settlement', 'Character'},
+                'hook %s has an unknown context %r' % (key, entry['context']))
+        _expect(bool(entry['anchor']),
+                'hook %s has an empty anchor' % key)
+    _expect(HOOK_TEMPLATES['campaign_started']['event_arg'] == '',
+            'global campaign_started hook should have no constructor argument')
+
+    _expect(
+        requirement_groups('character_record, prior_build')
+        == [{'character_record', 'prior_build'}],
+        'AND requirement groups were parsed incorrectly')
+    _expect(
+        requirement_groups('religion or faction')
+        == [{'religion'}, {'faction'}],
+        'OR requirement groups were parsed incorrectly')
+    _expect(
+        missing_requirement('faction', {'faction'}) is None,
+        'a satisfied requirement was reported missing')
+    _expect(
+        missing_requirement('character_record', {'faction'})
+        == 'character_record',
+        'a context mismatch was not reported')
+
+    _expect(
+        validate_action({
+            'action': 'give_trait', 'counter': '', 'extra': 'Brave', 'value': 1,
+        }) == '',
+        'give_trait should validate')
+    _expect(
+        validate_action({
+            'action': 'execute_script_command', 'counter': 'nonsense',
+            'extra': '', 'value': 0,
+        }) != '',
+        'unlisted script commands should be rejected')
+    _expect(
+        'economics.denari_add' in '\n'.join(action_cpp({
+            'action': 'add_money', 'counter': '', 'extra': '', 'value': 50,
+        })),
+        'add_money C++ action emitter is missing')
+    _expect(
+        'faction_economics.h' in action_includes({
+            'action': 'add_money', 'counter': '', 'extra': '', 'value': 50,
+        }),
+        'add_money include list is incomplete')
+    _expect(
+        campaign_script_action({
+            'action': 'execute_script_command', 'counter': 'historic_event',
+            'extra': 'my_event', 'value': 0,
+        }) == ['historic_event my_event'],
+        'generic script command was not emitted verbatim')
+    _expect(
+        'game.runScriptCommand' in '\n'.join(squirrel_action({
+            'action': 'set_event_counter', 'counter': 'foo', 'extra': '',
+            'value': 1,
+        })),
+        'Squirrel event counter action emitter is missing')
+    _expect(
+        'M2TWEOP.scriptCommand' in '\n'.join(lua_action({
+            'action': 'increment_event_counter', 'counter': 'foo',
+            'extra': '', 'value': 2,
+        })),
+        'Lua event counter action emitter is missing')
+
+
+@_check('Modding output: carrier monitors, Squirrel/Lua modules and context checks')
+def test_modding_script_output():
+    from gui.m2tw_build_manager.script_output import (
+        ScriptOutputError,
+        campaign_script_block,
+        plugin_module,
+    )
+
+    requirements = {'I_EventCounter': '', 'FactionType': 'faction'}
+    state = {
+        'kind': 'native', 'name': 'StateEvent', 'trigger_source': 'state',
+        'context': 'faction',
+        'conditions': [{'condition': 'I_EventCounter foo < 1', 'arguments': ''}],
+        'condition_mode': 'all', 'once': True,
+        'actions': [{'action': 'set_event_counter', 'counter': 'foo',
+                     'extra': '', 'value': 1}],
+    }
+    block = campaign_script_block(state, requirements, {'faction'})
+    _expect('monitor_event FactionTurnStart I_EventCounter foo < 1' in block,
+            'state output missing its driver monitor')
+    _expect('inc_event_counter StateEvent 1' in block,
+            'state output does not emit its event carrier')
+    _expect('monitor_event EventCounter EventCounterType StateEvent' in block,
+            'state output missing its event-carrier consumer')
+    _expect('I_EventCounter state_event_fired == 0' in block,
+            'state output missing its saved once guard')
+    _expect('set_event_counter state_event_fired 1' in block,
+            'state output does not write its once guard')
+
+    script = {
+        'kind': 'native', 'name': 'ScriptEvent', 'trigger_source': 'script',
+        'context': 'global', 'conditions': [], 'condition_mode': 'all',
+        'once': False,
+        'actions': [{'action': 'set_event_counter', 'counter': 'foo',
+                     'extra': '', 'value': 1}],
+    }
+    script_block = campaign_script_block(script, requirements, set())
+    _expect('EventCounterType ScriptEvent' in script_block,
+            'script-fired output missing its carrier listener')
+    _expect('inc_event_counter ScriptEvent 1' in script_block,
+            'script-fired output missing its usage comment')
+
+    derived = {
+        'kind': 'derived', 'name': 'DerivedEvent', 'base_event': 'FactionTurnStart',
+        'conditions': [{'condition': 'I_EventCounter foo < 1', 'arguments': ''}],
+        'condition_mode': 'all', 'once': False,
+        'actions': [{'action': 'set_event_counter', 'counter': 'foo',
+                     'extra': '', 'value': 1}],
+    }
+    derived_block = campaign_script_block(derived, requirements, {'faction'})
+    _expect('monitor_event FactionTurnStart I_EventCounter foo < 1' in derived_block,
+            'derived output missing its base-event monitor')
+    _expect('inc_event_counter DerivedEvent 1' in derived_block,
+            'derived output missing its event carrier')
+    _expect('EventCounterType DerivedEvent' in derived_block,
+            'derived output missing its carrier consumer')
+
+    sq = plugin_module(state, 'squirrel', requirements)
+    _expect('events.on("FactionTurnStart"' in sq and
+            'events.on("EventCounter"' in sq,
+            'Squirrel state module missing producer or consumer handler')
+    _expect('eventData.eventCounter != "StateEvent"' in sq,
+            'Squirrel carrier filter is missing')
+    lu = plugin_module(state, 'lua', requirements)
+    _expect('function onFactionTurnStart' in lu and
+            'function onEventCounter' in lu,
+            'Lua state module missing producer or consumer handler')
+    _expect('M2TWEOP.condition(' in lu and 'M2TWEOP.scriptCommand' in lu,
+            'Lua state module missing condition or command calls')
+
+    any_mode = dict(state, condition_mode='any')
+    try:
+        campaign_script_block(any_mode, requirements, {'faction'})
+    except ScriptOutputError:
+        pass
+    else:
+        raise AssertionError('OR conditions should be rejected for campaign monitors')
+
+    context_condition = dict(
+        state,
+        conditions=[{'condition': 'FactionType', 'arguments': 'romans_julii'}],
+    )
+    try:
+        plugin_module(context_condition, 'squirrel', requirements)
+    except ScriptOutputError:
+        pass
+    else:
+        raise AssertionError(
+            'plugin generation should reject event-dependent conditions')
+
+
+@_check('Modding deployment: idempotent campaign include and plugin entry merge')
+def test_modding_mod_deploy():
+    from gui.m2tw_build_manager.mod_deploy import deploy_event
+
+    campaign_draft = {
+        'port': 'm2ex', 'kind': 'native', 'name': 'CampaignEvent',
+        'trigger_source': 'state', 'context': 'faction',
+        'conditions': [{'condition': 'I_EventCounter foo < 1', 'arguments': ''}],
+        'condition_mode': 'all', 'once': False,
+        'actions': [{'action': 'set_event_counter', 'counter': 'foo',
+                     'extra': '', 'value': 1}],
+    }
+    root = _temp_dir('mod-deploy-campaign')
+    campaign_script = (
+        root / 'data/world/maps/campaign/imperial_campaign/campaign_script.txt'
+    )
+    campaign_script.parent.mkdir(parents=True)
+    campaign_script.write_text(
+        'script\nwait_monitors\nend_script\n', encoding='utf-8'
+    )
+    for _ in range(2):
+        deploy_event(
+            campaign_draft, root, 'campaign',
+            campaign_name='imperial_campaign',
+            condition_requirements={'I_EventCounter': ''},
+            available_tokens={'faction'},
+        )
+    include = campaign_script.parent / 'm2tw_build_manager' / 'campaign_event.txt'
+    _expect(include.is_file(), 'campaign include file was not written')
+    text = campaign_script.read_text(encoding='utf-8')
+    _expect(text.count('include_script m2tw_build_manager/campaign_event.txt') == 1,
+            'campaign include line was duplicated: %r' % text)
+    _expect(text.index('include_script') < text.index('wait_monitors'),
+            'campaign include was not inserted before wait_monitors')
+    _expect(
+        list((root / '.m2tw-build-manager' / 'backups').glob('*/*')),
+        'modification did not create a backup',
+    )
+
+    sq_event = {
+        'port': 'm2ex', 'kind': 'native', 'name': 'SquirrelEvent',
+        'trigger_source': 'script', 'context': 'global', 'conditions': [],
+        'condition_mode': 'all', 'once': False,
+        'actions': [{'action': 'set_event_counter', 'counter': 'sq',
+                     'extra': '', 'value': 1}],
+    }
+    sq_root = _temp_dir('mod-deploy-squirrel')
+    for name in ('SquirrelEvent', 'SquirrelEventTwo'):
+        deploy_event(dict(sq_event, name=name), sq_root, 'squirrel')
+    manifest = sq_root / 'script' / 'manifest.nut'
+    entry = sq_root / 'script' / 'main.nut'
+    _expect(manifest.is_file() and entry.is_file(),
+            'Squirrel manifest or entry was not created')
+    entry_text = entry.read_text(encoding='utf-8')
+    _expect(entry_text.count('require("m2tw_build_manager/') == 2,
+            'second Squirrel plugin was not merged into the entry: %r'
+            % entry_text)
+    _expect(
+        (sq_root / 'script' / 'm2tw_build_manager' / 'squirrel_event_events.nut').is_file()
+        and (sq_root / 'script' / 'm2tw_build_manager' / 'squirrel_event_two_events.nut').is_file(),
+        'Squirrel generated modules were not written',
+    )
+
+    lua_root = _temp_dir('mod-deploy-lua')
+    deploy_event(sq_event, lua_root, 'lua')
+    lua_entry = lua_root / 'eopdata' / 'eopscripts' / 'luapluginscript.lua'
+    _expect(lua_entry.is_file() and 'require("m2tw_build_manager/' in
+            lua_entry.read_text(encoding='utf-8'),
+            'Lua entry did not receive the generated require line')
+    _expect(
+        (lua_root / 'eopdata' / 'eopscripts' / 'm2tw_build_manager' /
+         'squirrel_event_events.lua').is_file(),
+        'Lua generated module was not written',
+    )
+
+
+@_check('Modding global hook: default event construction and action context checks')
+def test_modding_global_hook_and_action_context():
+    from gui.m2tw_build_manager.event_source import (
+        EventSourceError,
+        apply_event_to_source,
+    )
+
+    root = _temp_dir('modding-global-hook')
+    game = root / 'src' / 'game'
+    generated = game / 'scripting' / 'generated'
+    generated.mkdir(parents=True)
+    (game / 'campaign_triggers.h').write_text(
+        '#ifndef TEST_CAMPAIGN_TRIGGERS_H\n'
+        '#define TEST_CAMPAIGN_TRIGGERS_H\n'
+        '#endif\n',
+        encoding='utf-8',
+    )
+    (game / 'campaign_triggers.cpp').write_text(
+        '#include "campaign_triggers.h"\n', encoding='utf-8'
+    )
+    (game / 'world.cpp').write_text(
+        '#include "pch.h"\n'
+        'void WORLD::start() {\n'
+        '    first_time_call();\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    (generated / 'event_exports_m2.h').write_text(
+        'namespace Scripting::EventExportsM2 {\n'
+        '    inline constexpr Entry kTokens[1] = {\n'
+        '        { "NewTurnStart", 0 },\n'
+        '    };\n'
+        '    inline constexpr std::size_t kTokenCount = 1;\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    draft = {
+        'kind': 'native', 'trigger_source': 'native_hook',
+        'hook_template': 'campaign_started', 'name': 'CampaignStarted',
+        'port': 'm2ex', 'context': 'global', 'conditions': [],
+        'condition_mode': 'all', 'once': False, 'actions': [],
+    }
+    apply_event_to_source(draft, root)
+    header = (game / 'campaign_triggers.h').read_text(encoding='utf-8')
+    hook = (game / 'world.cpp').read_text(encoding='utf-8')
+    _expect('class ET_CAMPAIGN_STARTED : public EVENT_TRIGGER' in header,
+            'global event class was not generated')
+    _expect('ET_CAMPAIGN_STARTED() {}' in header,
+            'global event class lacks a default constructor')
+    _expect('ET_CAMPAIGN_STARTED _generated_event;' in hook,
+            'global hook block did not default-construct its event')
+    _expect('#include "campaign_triggers.h"' in hook,
+            'generated hook did not include its trigger header')
+
+    try:
+        apply_event_to_source(
+            dict(
+                draft,
+                name='CampaignStartedBadAction',
+                actions=[{
+                    'action': 'give_trait', 'counter': '', 'extra': 'Brave',
+                    'value': 1,
+                }],
+            ),
+            root,
+        )
+    except EventSourceError as exc:
+        _expect('character_record' in str(exc),
+                'action context error should name the missing context: %s' % exc)
+    else:
+        raise AssertionError('context-incompatible action should be rejected')
 
 
 # ---------------------------------------------------------------------------

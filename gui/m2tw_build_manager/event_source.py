@@ -17,6 +17,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .action_library import (
+    action_cpp,
+    action_includes,
+    action_requirements,
+    validate_action,
+)
+from .condition_rules import available_tokens_for_context
+from .hook_templates import HOOK_TEMPLATES
+
 
 class EventSourceError(ValueError):
     """Raised when a designed event cannot be inserted safely."""
@@ -25,62 +34,8 @@ class EventSourceError(ValueError):
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COUNTER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-_HOOK_TARGETS: dict[str, dict[str, str]] = {
-    "faction_turn_start": {
-        "header": "campaign_triggers.h",
-        "cpp": "campaign_triggers.cpp",
-        "hook": "faction.cpp",
-        "anchor": "EVENT_TRIGGER::process_triggers(ET_FACTION_TURN_START(*this));",
-        "event_arg": "*this",
-        "base": "FACTION_EVENT_TRIGGER",
-        "ctor_arg": "FACTION& faction",
-        "ctor_decl": "FACTION&",
-        "ctor_init": "FACTION_EVENT_TRIGGER(faction)",
-        "exports": "faction",
-    },
-    "character_turn_start": {
-        "header": "character_triggers.h",
-        "cpp": "character_triggers.cpp",
-        "hook": "character.cpp",
-        "anchor": (
-            "EVENT_TRIGGER::process_triggers("
-            "ET_CHARACTER_TURN_START(m_char_record, is_in_settlement()));"
-        ),
-        "event_arg": "m_char_record",
-        "base": "NC_CHARACTER_RECORD_EVENT_TRIGGER",
-        "ctor_arg": "CHARACTER_RECORD& character_record",
-        "ctor_decl": "CHARACTER_RECORD&",
-        "ctor_init": "NC_CHARACTER_RECORD_EVENT_TRIGGER(character_record)",
-        "exports": "character_record, faction, region_id",
-    },
-    "settlement_turn_start": {
-        "header": "settlement_triggers.h",
-        "cpp": "settlement_triggers.cpp",
-        "hook": "settlement.cpp",
-        "anchor": "EVENT_TRIGGER::process_triggers(ET_SETTLEMENT_TURN_START(*this));",
-        "event_arg": "*this",
-        "base": "SETTLEMENT_EVENT_TRIGGER",
-        "ctor_arg": "const SETTLEMENT& settlement",
-        "ctor_decl": "const SETTLEMENT&",
-        "ctor_init": "SETTLEMENT_EVENT_TRIGGER(settlement)",
-        "exports": "settlement, faction",
-    },
-    "building_completed": {
-        "header": "settlement_triggers.h",
-        "cpp": "settlement_triggers.cpp",
-        "hook": "settlement_construction.cpp",
-        "anchor": (
-            "EVENT_TRIGGER::process_triggers("
-            "ET_BUILDING_COMPLETED(settlement, *m_faction, construction_item));"
-        ),
-        "event_arg": "settlement",
-        "base": "SETTLEMENT_EVENT_TRIGGER",
-        "ctor_arg": "const SETTLEMENT& settlement",
-        "ctor_decl": "const SETTLEMENT&",
-        "ctor_init": "SETTLEMENT_EVENT_TRIGGER(settlement)",
-        "exports": "settlement, faction",
-    },
-}
+_HOOK_TARGETS = HOOK_TEMPLATES
+
 
 _PORT_SOURCE_DIR = {
     "m2ex": "src/game",
@@ -143,21 +98,27 @@ def _cxx_string(text: str) -> str:
 def _class_declaration(
     token: str, class_name: str, target: dict[str, str]
 ) -> list[str]:
-    return [
+    lines = [
         "// Generated event: %s" % token,
         "class %s : public %s {" % (class_name, target["base"]),
         "public:",
-        "    explicit %s(%s);" % (class_name, target["ctor_decl"]),
+    ]
+    if target["ctor_decl"]:
+        lines.append("    explicit %s(%s);" % (class_name, target["ctor_decl"]))
+    else:
+        lines.append("    %s() {}" % class_name)
+    lines += [
         "private:",
         "    DECLARE_TRIGGER_DATA",
         "};",
     ]
+    return lines
 
 
 def _class_definitions(
     token: str, class_name: str, target: dict[str, str]
 ) -> list[str]:
-    return [
+    lines = [
         "// Generated event: %s" % token,
         "DEFINE_EVENT_DOCUMENTATION_DEMON(%s," % class_name,
         '                                 /*Identifier*/ "%s",' % token,
@@ -166,10 +127,14 @@ def _class_definitions(
         '                                 /*Author*/ "Generated")',
         "",
         'DEFINE_TRIGGER_DATA(%s, "%s")' % (class_name, token),
-        "",
-        "%s::%s(%s)" % (class_name, class_name, target["ctor_arg"]),
-        "    : %s {}" % target["ctor_init"],
     ]
+    if target["ctor_arg"]:
+        lines += [
+            "",
+            "%s::%s(%s)" % (class_name, class_name, target["ctor_arg"]),
+            "    : %s {}" % target["ctor_init"],
+        ]
+    return lines
 
 
 def _insert_before_last_endif(
@@ -239,7 +204,12 @@ def _hook_block(
 ) -> list[str]:
     lines: list[str] = []
     lines.append("{")
-    lines.append("    %s _generated_event(%s);" % (class_name, target["event_arg"]))
+    if target["event_arg"]:
+        lines.append(
+            "    %s _generated_event(%s);" % (class_name, target["event_arg"])
+        )
+    else:
+        lines.append("    %s _generated_event;" % class_name)
     if conditions:
         lines += [
             "    auto _generated_condition_check = [&_generated_event](const char* _condition_text) {",
@@ -300,21 +270,7 @@ def _hook_block(
 
 
 def _action_lines(action: dict[str, Any]) -> list[str]:
-    kind = str(action.get("action", "set_event_counter"))
-    counter = str(action.get("counter", "")).strip()
-    value = int(action.get("value", 1))
-    quoted = _cxx_string(counter)
-    if kind == "increment_event_counter":
-        return ["event_manager.event_counter_inc(RESOURCE_ID(%s), %d);" % (quoted, value)]
-    if kind == "set_script_counter":
-        return ["SCRIPT::counter_set(%s, %d);" % (quoted, value)]
-    if kind == "increment_script_counter":
-        return [
-            "{ const int32* current = SCRIPT::counter_get(%s); "
-            "SCRIPT::counter_set(%s, current != nullptr ? *current + %d : %d); }"
-            % (quoted, quoted, value, value)
-        ]
-    return ["event_manager.event_counter_set(RESOURCE_ID(%s), %d);" % (quoted, value)]
+    return action_cpp(action)
 
 
 def _condition_requires_script(conditions: list[dict[str, str]]) -> bool:
@@ -400,14 +356,24 @@ def _base_accessor_mask(
     source_root: Path, port: str, target: dict[str, str], export_text: str
 ) -> str:
     """Accessors the generated class inherits from its trigger base class."""
-    triggers_path = source_root / _PORT_SOURCE_DIR[port] / "triggers.h"
-    if not triggers_path.is_file():
+    port_dir = source_root / _PORT_SOURCE_DIR[port]
+    trigger_texts = [
+        _read_source(path)
+        for path in sorted(port_dir.glob("*triggers.h"))
+        if path.is_file()
+    ]
+    if not trigger_texts:
         return "0"
-    triggers = _read_source(triggers_path)
     base = re.escape(target["base"])
-    block = re.search(
-        r"class\s+%s\b[^{]*\{(.*?)\n\s*\};" % base, triggers, re.DOTALL
-    )
+    block = None
+    for trigger_text in trigger_texts:
+        block = re.search(
+            r"class\s+%s\b[^{]*\{(.*?)\n\s*\};" % base,
+            trigger_text,
+            re.DOTALL,
+        )
+        if block:
+            break
     if not block:
         return "0"
     accessor_block = re.search(
@@ -489,20 +455,27 @@ def apply_event_to_source(draft: dict[str, Any], source_root: Path) -> SourcePat
         if not str(condition.get("condition", "")).strip():
             raise EventSourceError("condition %d has no condition name" % index)
     actions = list(draft.get("actions") or [])
+    context = str(draft.get("context") or "").strip().lower()
+    if not context:
+        context = {
+            "EVENT_TRIGGER": "global",
+            "FACTION_EVENT_TRIGGER": "faction",
+            "SETTLEMENT_EVENT_TRIGGER": "settlement",
+            "NC_CHARACTER_RECORD_EVENT_TRIGGER": "character",
+        }.get(target["base"], "global")
+    available_action_tokens = available_tokens_for_context(context)
     for index, action in enumerate(actions, 1):
-        counter = str(action.get("counter", "")).strip()
-        if not counter or not _COUNTER_NAME_RE.match(counter):
+        problem = validate_action(action)
+        if problem:
+            raise EventSourceError("action %d %s" % (index, problem))
+        missing = sorted(
+            action_requirements(action) - available_action_tokens
+        )
+        if missing:
             raise EventSourceError(
-                "action %d needs a counter name made of letters, digits and underscores"
-                % index
+                "action %d needs %s, which this event context does not provide"
+                % (index, ", ".join(missing))
             )
-        if str(action.get("action", "")) not in {
-            "set_event_counter",
-            "increment_event_counter",
-            "set_script_counter",
-            "increment_script_counter",
-        }:
-            raise EventSourceError("action %d uses an unknown action type" % index)
     condition_mode = str(draft.get("condition_mode", "all"))
     if condition_mode not in ("all", "any"):
         raise EventSourceError("unknown condition match mode")
@@ -537,16 +510,13 @@ def apply_event_to_source(draft: dict[str, Any], source_root: Path) -> SourcePat
     ]
     new_hook_text = "".join(hook_lines)
 
-    required_includes: list[str] = []
+    required_includes: list[str] = [target["header"]]
     if conditions:
         required_includes += ["script.h", "game_state_inspection.h", "<string>"]
     if _condition_requires_script(conditions):
         required_includes.append("script.h")
-    action_kinds = {str(action.get("action", "")) for action in actions}
-    if action_kinds & {"set_script_counter", "increment_script_counter"}:
-        required_includes.append("script.h")
-    if action_kinds & {"set_event_counter", "increment_event_counter"}:
-        required_includes.append("event_manager.h")
+    for action in actions:
+        required_includes.extend(action_includes(action))
     new_hook_text = _ensure_includes(
         new_hook_text, [item for item in dict.fromkeys(required_includes)]
     )

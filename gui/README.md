@@ -66,9 +66,9 @@ designer extends close to the window edges.
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
-| Modding (beta) | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. Add AND/OR conditions and a **DO** action list (set/increment event or script counters). **Show generated C++** switches to the C++ skeleton; **Generate C++ file…** writes a header-included `.generated.cpp`; **Insert into branch…** patches the existing trigger/hook files and event-export table in the branch selected by the **Branch to modify** picker and commits the change. A JSON draft is also saved. Pushing and compilation remain future work — see [Modding tab (prototype)](#modding-tab-prototype) |
+| Modding (beta) | plain-language browser for the engine's event/condition vocabulary and designer for native or derived events. Native events choose script-fired, state-evaluated, both, or a generated native hook from 24 reviewed source sites in both REX and M2EX. Add conditions (with context warnings) and a **DO** action library (event/script counters, money, traits/ancillaries, building chains, settlement handover, whitelisted script commands). **Show generated C++** previews the skeleton; **Generate C++ file…** writes a `.generated.cpp`; **Insert into branch…** commits native-hook events into one or both source trees. The **Mod output** block writes campaign-script monitors, Squirrel plugins, or EOP-Lua plugins into a chosen mod folder, merging managed include/require lines and backing up changed files — see [Modding tab (beta)](#modding-tab-beta) |
 
-### Modding tab (prototype)
+### Modding tab (beta)
 
 The Modding (beta) tab reads `m2tw_build_manager/modding_vocab.json`, generated from
 the engine source by `tools/gen_modding_vocab.py`:
@@ -84,17 +84,24 @@ you choose the event type:
 
 - **Brand-new native event** — no base event. The **Trigger source** selector
   offers:
-  - **Script-fired** — an explicit script call such as `fire_event <name>`;
-  - **State-evaluated** — a generic engine evaluator checks the condition rows
-    in the chosen scope;
-  - **Both (script + state)** — both emission paths share the event; the
-    once/every-time policy belongs to the automatic path;
-  - **Generated native hook (advanced)** — choose from a small list of vetted
-    engine hook templates (faction/character/settlement turn start, building
-    completed). The UI shows a warning that this needs generated C++ and a
-    rebuild per event.
+  - **Script-fired** — a campaign-script event-counter carrier. Scripts raise it
+    with `inc_event_counter <Name> 1`; generated campaign monitors and plugins
+    consume it through `EventCounterType <Name>`;
+  - **State-evaluated** — conditions are checked on the context's turn-start
+    driver event (`NewTurnStart`, `FactionTurnStart`, `SettlementTurnStart`, or
+    `CharacterTurnStart`) and emit the same event carrier;
+  - **Both (script + state)** — both paths feed the same carrier; the
+    once/every-time policy belongs to the automatic state path;
+  - **Generated native hook (advanced)** — choose from 24 reviewed engine hook
+    sites: turn start/end for factions, characters and settlements; campaign
+    start/reload/new-turn; building completion/queue/destruction/ownership;
+    unit queue; marriage/birth/coming of age/leader; admiral/agent creation;
+    faction destruction; war/alliance declaration; and battle conflict start.
+    This is the only mode that inserts C++ into `src/game` and `src/game_rtw`
+    and requires a rebuild.
 - **Derived from an existing engine event** — pick a base event, conditions,
-  and an every-time/once policy.
+  and an every-time/once policy. Campaign/plugin output reacts to the base
+  event; no native event class is generated for derived mode.
 
 The **Show generated C++** checkbox switches the preview from plain language to
 a draft C++ skeleton: the event class and context, `DEFINE_EVENT_DOCUMENTATION_DEMON`
@@ -121,15 +128,31 @@ to both the REX and M2EX source trees and both export tables in one commit;
 conditions that are not present in both games are refused with a list before
 anything is written.
 
-The **DO — when this event fires** block lets you add multiple actions. Current
-actions are **Set event counter**, **Increment event counter**, **Set script
-counter**, and **Increment script counter**, each with a counter name and integer
-value. Event counters are global; missing counters read as 0. The C++ preview
-includes the corresponding calls:
-`event_manager.event_counter_set(RESOURCE_ID("..."), value)` and
-`event_manager.event_counter_inc(RESOURCE_ID("..."), value)`, or
-`SCRIPT::counter_set(...)` for script counters; the saved draft records them
-under `actions`.
+Non-hook modes do not create a new native event token. Their **Mod output** is
+a campaign-script monitor or a Squirrel/EOP-Lua plugin. Context-dependent
+conditions (faction, settlement, character) are supported in campaign monitors
+on the appropriate driver event; plugin conditions are limited to context-free
+conditions because the scripting VMs do not see the live trigger during event
+dispatch. OR-combined condition rows cannot be expressed in one campaign-script
+monitor and are refused for campaign output.
+
+The **DO — when this event fires** block lets you add multiple actions. The
+curated action library covers:
+
+- **Set / Increment event counter** and **Set / Increment script counter**
+- **Add / Remove money** (faction context)
+- **Give / Remove trait** and **Give / Remove ancillary** (character context)
+- **Give settlement to faction**
+- **Destroy building chain** (settlement context)
+- **Run campaign-script command** for a whitelist of shared immediate commands
+  (`spawn_army`, `spawn_character`, `reposition_character`, `give_settlement`,
+  `destroy_building`, `historic_event`, `set_event_counter`,
+  `inc_event_counter`)
+
+Context-incompatible actions are flagged and rejected for native-hook insertion.
+The C++ emitters use direct engine APIs where available; campaign-script and
+plugin emitters are provided for the counter and command actions, while the
+direct money/trait/ancillary actions are C++-only.
 
 Condition rows are shown in full in the scrollable designer (there is no nested
 conditions scroll area), and conditions can be combined with **All (AND)** or
@@ -138,10 +161,26 @@ text view, or changes a number only after that control has been clicked/focused;
 otherwise the wheel continues scrolling the designer. Adding an action suggests
 a snake_case counter name from the event name; the field remains editable.
 
-Both modes save a JSON draft; native-hook events can also export a real
-`.generated.cpp` or be inserted into a selected branch. Script-fired,
-state-evaluated, both, and derived modes still need their engine integration.
-Pushing, compilation and engine loading remain future work.
+Context warnings show when a selected condition needs context that the current
+event/hook/base does not provide; they are advisory so a draft can still be
+saved.
+
+**Mod output** writes the selected format into a chosen mod folder:
+
+- **Campaign script monitor** — creates
+  `data/world/maps/campaign/<campaign>/m2tw_build_manager/<event>.txt` and adds
+  one managed `include_script` block to that campaign's `campaign_script.txt`.
+- **Squirrel plugin** — writes a generated module under
+  `script/m2tw_build_manager/` and a managed `require` line in the mod's
+  Squirrel entry (creating a minimal manifest/entry only when the mod has none).
+- **Lua plugin (EOP)** — writes a generated module under
+  `eopdata/eopscripts/m2tw_build_manager/` and a managed `require` line in the
+  EOP entry.
+
+Existing files are backed up under `.m2tw-build-manager/backups/` before being
+changed. Campaign output requires an existing campaign script; plugin output
+refuses an existing Squirrel manifest with no parseable entry. Both native-hook
+and non-hook modes can be saved as JSON drafts.
 
 ### Changing the source repository
 

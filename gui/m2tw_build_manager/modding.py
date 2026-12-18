@@ -39,7 +39,22 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from .action_library import (
+    ACTION_SPECS,
+    action_cpp,
+    action_includes,
+    action_requirements,
+    action_summary,
+    validate_action,
+)
+from .condition_rules import (
+    available_tokens_for_context,
+    available_tokens_for_exports,
+    missing_requirement,
+)
 from .event_source import apply_event_to_branch
+from .hook_templates import HOOK_TEMPLATES
+from .mod_deploy import deploy_event
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _COUNTER_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -65,34 +80,9 @@ _CONTEXT_SCOPES = (
     ("character", "Character"),
 )
 
-# A deliberately small set of reviewed engine hook points. Each template names
-# the real source site where a firing call could be inserted once the code
-# generator is implemented.
-_HOOK_TEMPLATES = (
-    (
-        "faction_turn_start",
-        "Faction turn start",
-        "Faction",
-        "Injects just after the existing FactionTurnStart trigger call in src/game/faction.cpp.",
-    ),
-    (
-        "character_turn_start",
-        "Character turn start",
-        "Character",
-        "Injects just after a character's CharacterTurnStart trigger call in src/game/character.cpp.",
-    ),
-    (
-        "settlement_turn_start",
-        "Settlement turn start",
-        "Settlement",
-        "Injects just after the existing SettlementTurnStart trigger call in src/game/settlement.cpp.",
-    ),
-    (
-        "building_completed",
-        "Building completed",
-        "Settlement",
-        "Injects just after BuildingCompleted fires in src/game/settlement_construction.cpp.",
-    ),
+_HOOK_TEMPLATES = tuple(
+    (key, entry["label"], entry["context"], entry["description"])
+    for key, entry in HOOK_TEMPLATES.items()
 )
 
 _CONTEXT_BASES = {
@@ -118,10 +108,7 @@ _CONTEXT_BASES = {
 }
 
 _HOOK_FIRE_EXPRESSIONS = {
-    "faction_turn_start": "*this",
-    "character_turn_start": "m_char_record",
-    "settlement_turn_start": "*this",
-    "building_completed": "settlement",
+    key: entry["fire_expression"] for key, entry in HOOK_TEMPLATES.items()
 }
 
 
@@ -614,6 +601,12 @@ class ModdingTab(QWidget):
         self.condition_mode_combo.currentIndexChanged.connect(self._update_preview)
         mode_row.addWidget(self.condition_mode_combo, 1)
         conditions_layout.addLayout(mode_row)
+        self.context_warning_label = QLabel()
+        self.context_warning_label.setWordWrap(True)
+        self.context_warning_label.setTextFormat(Qt.PlainText)
+        self.context_warning_label.setStyleSheet("color: #b00020;")
+        self.context_warning_label.hide()
+        conditions_layout.addWidget(self.context_warning_label)
         self.conditions_container = QWidget()
         self.conditions_rows_layout = QVBoxLayout(self.conditions_container)
         self.conditions_rows_layout.setContentsMargins(0, 0, 0, 0)
@@ -690,6 +683,39 @@ class ModdingTab(QWidget):
         self.save_button.clicked.connect(self._save_draft)
         buttons.addWidget(self.save_button)
         layout.addLayout(buttons)
+
+        output_box = QGroupBox("Mod output")
+        output_layout = QVBoxLayout(output_box)
+        output_layout.setContentsMargins(4, 4, 4, 4)
+        output_row = QHBoxLayout()
+        output_row.addWidget(QLabel("Output format:"))
+        self.output_format_combo = _WheelGuardCombo()
+        self.output_format_combo.addItem("Campaign script monitor", "campaign")
+        self.output_format_combo.addItem("Squirrel plugin", "squirrel")
+        self.output_format_combo.addItem("Lua plugin (EOP)", "lua")
+        output_row.addWidget(self.output_format_combo, 1)
+        output_row.addWidget(QLabel("Campaign folder:"))
+        self.campaign_name_edit = QLineEdit("imperial_campaign")
+        self.campaign_name_edit.setMaximumWidth(180)
+        output_row.addWidget(self.campaign_name_edit)
+        self.output_button = QPushButton("Write mod files…")
+        self.output_button.setToolTip(
+            "Write the selected output into a mod folder. Existing files are "
+            "backed up under .m2tw-build-manager/backups before modification."
+        )
+        self.output_button.clicked.connect(self._deploy_mod_files)
+        output_row.addWidget(self.output_button)
+        output_layout.addLayout(output_row)
+        output_hint = QLabel(
+            "Campaign output adds a managed include_script file to the selected "
+            "campaign; plugin output adds a generated module and a managed require "
+            "line to an existing mod plugin entry."
+        )
+        output_hint.setWordWrap(True)
+        output_hint.setTextFormat(Qt.PlainText)
+        output_hint.setStyleSheet("color: #666;")
+        output_layout.addWidget(output_hint)
+        layout.addWidget(output_box)
 
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
@@ -1009,13 +1035,13 @@ class ModdingTab(QWidget):
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         combo = _WheelGuardCombo()
-        combo.addItem("Set event counter", "set_event_counter")
-        combo.addItem("Increment event counter", "increment_event_counter")
-        combo.addItem("Set script counter", "set_script_counter")
-        combo.addItem("Increment script counter", "increment_script_counter")
+        for key, spec in ACTION_SPECS.items():
+            combo.addItem(spec.label, key)
+            combo.setItemData(combo.count() - 1, spec.description, Qt.ToolTipRole)
         counter = QLineEdit()
-        counter.setPlaceholderText("counter name")
         counter.setText(self._suggest_counter_name())
+        extra = QLineEdit()
+        extra.setMinimumWidth(100)
         value = _WheelGuardSpinBox()
         value.setRange(-2147483647, 2147483647)
         value.setValue(1)
@@ -1024,22 +1050,45 @@ class ModdingTab(QWidget):
         remove.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         layout.addWidget(combo, 2)
         layout.addWidget(counter, 2)
+        layout.addWidget(extra, 2)
         layout.addWidget(value, 1)
         layout.addWidget(remove)
         record = {
             "widget": row,
             "combo": combo,
             "counter": counter,
+            "extra": extra,
             "value": value,
         }
         self._action_rows.append(record)
         self.actions_rows_layout.addWidget(row)
-        combo.currentIndexChanged.connect(self._update_preview)
+        combo.currentIndexChanged.connect(
+            lambda _index=0, current=record: self._on_action_changed(current)
+        )
         counter.textChanged.connect(self._update_preview)
+        extra.textChanged.connect(self._update_preview)
         value.valueChanged.connect(self._update_preview)
         remove.clicked.connect(
             lambda _checked=False, current=record: self._remove_action_row(current)
         )
+        self._on_action_changed(record)
+        self._update_preview()
+
+    def _on_action_changed(self, record: dict[str, Any]) -> None:
+        spec = ACTION_SPECS.get(str(record["combo"].currentData() or ""))
+        if spec is None:
+            return
+        record["combo"].setToolTip(spec.description)
+        record["counter"].setVisible(bool(spec.text1_label))
+        record["counter"].setPlaceholderText(
+            spec.text1_label or "not used by this action"
+        )
+        record["extra"].setVisible(bool(spec.text2_label))
+        record["extra"].setPlaceholderText(
+            spec.text2_label or "not used by this action"
+        )
+        record["value"].setVisible(bool(spec.value_label))
+        record["value"].setToolTip(spec.value_label or "not used by this action")
         self._update_preview()
 
     def _remove_action_row(self, record: dict[str, Any], update: bool = True) -> None:
@@ -1154,6 +1203,36 @@ class ModdingTab(QWidget):
                 names.append(name)
         return names
 
+    def _available_condition_tokens(self) -> set[str]:
+        if self._is_native() and self._trigger_source() == "native_hook":
+            entry = self._hook_entry()
+            context = entry[2].lower() if entry else "global"
+            return available_tokens_for_context(context)
+        if self._is_native():
+            return available_tokens_for_context(self._context_key())
+        base, _name = self._selected_base_event()
+        return available_tokens_for_exports((base or {}).get("exports", []))
+
+    def _condition_context_problems(self) -> list[str]:
+        problems: list[str] = []
+        available = self._available_condition_tokens()
+        for index, record in enumerate(self._condition_rows, 1):
+            entry, name = self._entry_for_combo(
+                record["combo"], self._condition_by_name
+            )
+            if not entry:
+                continue
+            missing = missing_requirement(
+                str(entry.get("requirements", "")), available
+            )
+            if missing is None:
+                continue
+            problems.append(
+                "condition %d (%s) needs %s, which this event context "
+                "does not provide" % (index, name, missing)
+            )
+        return problems
+
     def _condition_mode(self) -> str:
         return str(self.condition_mode_combo.currentData() or "all")
 
@@ -1164,73 +1243,37 @@ class ModdingTab(QWidget):
             else "all must be true"
         )
 
+    def _action_from_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "action": str(record["combo"].currentData() or "set_event_counter"),
+            "counter": record["counter"].text().strip(),
+            "extra": record["extra"].text().strip(),
+            "value": int(record["value"].value()),
+        }
+
     def _collect_actions(self) -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
         for record in self._action_rows:
-            counter = record["counter"].text().strip()
-            if not counter or not _COUNTER_NAME_RE.match(counter):
-                continue
-            actions.append(
-                {
-                    "action": str(record["combo"].currentData() or "set_event_counter"),
-                    "counter": counter,
-                    "value": int(record["value"].value()),
-                }
-            )
+            action = self._action_from_record(record)
+            if not validate_action(action):
+                actions.append(action)
         return actions
 
     def _action_summaries(self) -> tuple[list[str], list[str]]:
         lines: list[str] = []
         problems: list[str] = []
         for index, record in enumerate(self._action_rows, 1):
-            counter = record["counter"].text().strip()
-            action = str(record["combo"].currentData() or "set_event_counter")
-            value = int(record["value"].value())
-            if not counter or not _COUNTER_NAME_RE.match(counter):
-                problems.append(
-                    "action %d needs a counter name made of letters, digits, and underscores"
-                    % index
-                )
-                lines.append("%d. (counter name missing)" % index)
+            action = self._action_from_record(record)
+            problem = validate_action(action)
+            if problem:
+                problems.append("action %d %s" % (index, problem))
+                lines.append("%d. (incomplete action)" % index)
                 continue
-            if action == "increment_event_counter":
-                lines.append(
-                    "%d. Increment event counter %s by %d" % (index, counter, value)
-                )
-            elif action == "set_script_counter":
-                lines.append(
-                    "%d. Set script counter %s to %d" % (index, counter, value)
-                )
-            elif action == "increment_script_counter":
-                lines.append(
-                    "%d. Increment script counter %s by %d" % (index, counter, value)
-                )
-            else:
-                lines.append("%d. Set event counter %s to %d" % (index, counter, value))
+            lines.append("%d. %s" % (index, action_summary(action)))
         return lines, problems
 
     def _action_cpp(self, record: dict[str, Any]) -> str:
-        action = str(record["combo"].currentData() or "set_event_counter")
-        counter = record["counter"].text().strip()
-        value = int(record["value"].value())
-        quoted = json.dumps(counter)
-        if action == "increment_event_counter":
-            return "event_manager.event_counter_inc(RESOURCE_ID(%s), %d);" % (
-                quoted,
-                value,
-            )
-        if action == "set_script_counter":
-            return "SCRIPT::counter_set(%s, %d);" % (quoted, value)
-        if action == "increment_script_counter":
-            return (
-                "{ const int32* current = SCRIPT::counter_get(%s); "
-                "SCRIPT::counter_set(%s, current != nullptr ? *current + %d : %d); }"
-                % (quoted, quoted, value, value)
-            )
-        return "event_manager.event_counter_set(RESOURCE_ID(%s), %d);" % (
-            quoted,
-            value,
-        )
+        return "\n".join(action_cpp(self._action_from_record(record)))
 
     def _action_kinds(self) -> set[str]:
         return {
@@ -1239,13 +1282,32 @@ class ModdingTab(QWidget):
         }
 
     def _action_includes(self) -> list[str]:
-        kinds = self._action_kinds()
         includes: list[str] = []
-        if kinds & {"set_script_counter", "increment_script_counter"}:
-            includes.append('#include "script.h"')
-        if kinds & {"set_event_counter", "increment_event_counter"}:
-            includes.append('#include "event_manager.h"')
+        for record in self._action_rows:
+            action = self._action_from_record(record)
+            if validate_action(action):
+                continue
+            for include in action_includes(action):
+                line = '#include "%s"' % include
+                if line not in includes:
+                    includes.append(line)
         return includes
+
+    def _action_context_problems(self) -> list[str]:
+        available = self._available_condition_tokens()
+        problems: list[str] = []
+        for index, record in enumerate(self._action_rows, 1):
+            action = self._action_from_record(record)
+            if validate_action(action):
+                continue
+            missing = sorted(action_requirements(action) - available)
+            if missing:
+                problems.append(
+                    "action %d (%s) needs %s, which this event context "
+                    "does not provide"
+                    % (index, action.get("action", ""), ", ".join(missing))
+                )
+        return problems
 
     def _counter_condition_warnings(self) -> list[str]:
         selected = set(self._selected_condition_names())
@@ -1272,9 +1334,10 @@ class ModdingTab(QWidget):
     def _actions_code_lines(self, indent: str = "") -> list[str]:
         lines: list[str] = []
         for record in self._action_rows:
-            counter = record["counter"].text().strip()
-            if counter and _COUNTER_NAME_RE.match(counter):
-                lines.append(indent + self._action_cpp(record))
+            action = self._action_from_record(record)
+            if validate_action(action):
+                continue
+            lines += [indent + line for line in action_cpp(action)]
         return lines
 
     def _event_class_name(self, name: str) -> str:
@@ -1375,9 +1438,9 @@ class ModdingTab(QWidget):
 
         if not native:
             lines += [
-                "// Data-defined derived event: no native event class is required.",
-                "// The future derived-event layer hooks base event '%s'" % (base_name or "?"),
-                "// and evaluates the conditions above before firing the derived event.",
+                "// Derived event preview: no native event class is generated here.",
+                "// Use Mod output to write a campaign monitor/plugin that reacts to",
+                "// base event '%s' and evaluates the conditions above." % (base_name or "?"),
             ]
             action_code = self._actions_code_lines()
             if action_code:
@@ -1412,7 +1475,10 @@ class ModdingTab(QWidget):
         ]
 
         if source in ("script", "both"):
-            lines.append("// Script-fired path (generated emitter; API wiring pending):")
+            lines.append(
+                "// Script-fired path (C++ preview only; use Mod output for a "
+                "campaign-script/plugin file):"
+            )
             if ctor_arg:
                 lines += [
                     "void fire_%s(%s) {" % (function_stem, ctor_arg),
@@ -1438,7 +1504,8 @@ class ModdingTab(QWidget):
             parameter = self._scope_parameter(context)
             argument = self._scope_argument(context)
             lines += [
-                "// State-evaluated path (generated evaluator hook; generic evaluator wiring pending):",
+                "// State-evaluated path (C++ preview only; use Mod output for a "
+                "campaign-script/plugin file):",
                 "void evaluate_%s(%s) {" % (function_stem, parameter),
                 "    if (/* generated condition checks above */) {",
                 "        EVENT_TRIGGER::process_triggers(%s(%s));"
@@ -1555,6 +1622,7 @@ class ModdingTab(QWidget):
             self._condition_summaries() if self._conditions_apply() else ([], [])
         )
         _action_lines, action_problems = self._action_summaries()
+        action_context_problems = self._action_context_problems()
         if (
             not name
             or not _NAME_RE.match(name)
@@ -1567,6 +1635,16 @@ class ModdingTab(QWidget):
                 "Draft is incomplete",
                 "Complete the event name, hook, conditions and actions before inserting "
                 "the event into a branch.",
+            )
+            return None
+        if action_context_problems:
+            QMessageBox.warning(
+                self,
+                "Action needs a different event context",
+                "These actions cannot run with this event's context:\n\n%s\n\n"
+                "Choose actions that match the event context, or use a hook "
+                "that provides the needed context."
+                % "\n".join(action_context_problems),
             )
             return None
         if name in self._event_by_name:
@@ -1767,6 +1845,10 @@ class ModdingTab(QWidget):
         once = bool(self.fire_combo.currentData())
         action_lines, action_problems = self._action_summaries()
         counter_warnings = self._counter_condition_warnings()
+        context_warnings = (
+            self._condition_context_problems()
+            + self._action_context_problems()
+        )
         hook_entry = self._hook_entry() if native and source == "native_hook" else None
 
         problems = list(condition_problems) if conditions_apply else []
@@ -1800,12 +1882,13 @@ class ModdingTab(QWidget):
             ]
             if source in ("script", "both"):
                 lines.append(
-                    "Script path: scripts call fire_event %s"
-                    % (name or "<EventName>")
+                    "Script path: script-fired carrier %s "
+                    "(scripts call inc_event_counter %s 1)"
+                    % (name or "<EventName>", name or "<EventName>")
                 )
             if source in ("state", "both"):
                 lines += [
-                    "State path: generic event evaluator",
+                    "State path: generated turn-start monitor",
                     "Evaluation scope: %s" % self.context_combo.currentText(),
                 ]
             if source == "native_hook" and hook_entry:
@@ -1839,11 +1922,13 @@ class ModdingTab(QWidget):
             else:
                 lines.append("Actions when this event fires: none")
             lines += counter_warnings
+            lines += ["Context warning: " + warning for warning in context_warnings]
             lines += [
                 "",
                 "Native-hook events can be committed to a local branch with "
                 "Insert into branch; pushing and compilation remain separate.",
-                "No C++ files, branch, or build are created by this save.",
+                "Use Mod output for campaign-script or plugin files; no C++ "
+                "files, branch, or build are created by this save.",
             ]
         else:
             if len(self._condition_rows) == 0:
@@ -1875,13 +1960,23 @@ class ModdingTab(QWidget):
             else:
                 lines.append("Actions when this event fires: none")
             lines += counter_warnings
+            lines += ["Context warning: " + warning for warning in context_warnings]
             lines += [
                 "",
-                "DRAFT ONLY — derived events are not yet a feature of the engine.",
-                "A generic derived-event layer must be added before this definition can fire.",
+                "Engine C++ integration is not generated for derived events.",
+                "Use Mod output to write a campaign-script monitor or plugin that "
+                "reacts to the base event.",
             ]
         if problems:
             lines += ["", "To fix: " + "; ".join(problems)]
+        if context_warnings:
+            self.context_warning_label.setText(
+                "Context warnings:\n" + "\n".join(context_warnings)
+            )
+            self.context_warning_label.show()
+        else:
+            self.context_warning_label.setText("")
+            self.context_warning_label.hide()
         if self.cpp_checkbox.isChecked():
             self.preview_label.setText("Generated C++ preview (draft)")
             self.preview.setPlainText(self._generated_cpp_preview())
@@ -1904,6 +1999,135 @@ class ModdingTab(QWidget):
 
         QApplication.clipboard().setText(self.preview.toPlainText())
         self.status_label.setText("Preview copied to the clipboard.")
+
+    def _output_draft(self) -> dict[str, Any] | None:
+        name = self.name_edit.text().strip()
+        native = self._is_native()
+        source = self._trigger_source()
+        base_entry, base_name = self._selected_base_event()
+        conditions_apply = self._conditions_apply()
+        _condition_lines, condition_problems = (
+            self._condition_summaries() if conditions_apply else ([], [])
+        )
+        _action_lines, action_problems = self._action_summaries()
+        hook_entry = self._hook_entry() if native and source == "native_hook" else None
+        incomplete = (
+            not name
+            or not _NAME_RE.match(name)
+            or (not native and not base_entry)
+            or (native and source == "native_hook" and not hook_entry)
+            or (conditions_apply and condition_problems)
+            or action_problems
+        )
+        if incomplete:
+            QMessageBox.warning(
+                self,
+                "Draft is incomplete",
+                "Name the event, choose the required event/trigger source, and "
+                "select valid conditions and actions before writing mod files.",
+            )
+            return None
+        if name in self._event_by_name:
+            QMessageBox.warning(
+                self,
+                "Name already used",
+                "That name is already an engine event. Choose a new name for the new event.",
+            )
+            return None
+        conditions = self._collect_conditions() if conditions_apply else []
+        payload: dict[str, Any] = {
+            "port": self.current_port_key(),
+            "kind": "native" if native else "derived",
+            "name": name,
+            "conditions": conditions,
+            "condition_mode": self._condition_mode(),
+            "once": bool(self.fire_combo.currentData()) if conditions_apply else False,
+            "actions": self._collect_actions(),
+        }
+        if native:
+            payload["trigger_source"] = source
+            payload["trigger_sources"] = {
+                "script": ["script"],
+                "state": ["state"],
+                "both": ["script", "state"],
+                "native_hook": ["native_hook"],
+            }.get(source, ["script"])
+            payload["context"] = (
+                hook_entry[2].lower()
+                if source == "native_hook" and hook_entry
+                else self._context_key()
+            )
+            if source == "native_hook" and hook_entry:
+                payload["hook_template"] = hook_entry[0]
+                payload["hook_label"] = hook_entry[1]
+        else:
+            payload["base_event"] = base_name
+        return payload
+
+    def _deploy_mod_files(self) -> None:
+        payload = self._output_draft()
+        if payload is None:
+            return
+        output_format = str(self.output_format_combo.currentData() or "campaign")
+        campaign = self.campaign_name_edit.text().strip() or "imperial_campaign"
+        if output_format == "campaign" and not _NAME_RE.match(campaign):
+            QMessageBox.warning(
+                self,
+                "Invalid campaign folder",
+                "The campaign folder name needs letters, digits and underscores.",
+            )
+            return
+        mod_root = QFileDialog.getExistingDirectory(
+            self,
+            "Choose the mod folder to write into",
+            getattr(self, "_last_mod_dir", ""),
+        )
+        if not mod_root:
+            return
+        self._last_mod_dir = mod_root
+        answer = QMessageBox.question(
+            self,
+            "Write generated mod files",
+            "Write the generated %s output for %s into:\n\n%s\n\n"
+            "Existing files are backed up under .m2tw-build-manager/backups "
+            "before they are changed.\n\nContinue?"
+            % (output_format, payload.get("name", "event"), mod_root),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        requirements = {
+            name: str(entry.get("requirements", ""))
+            for name, entry in self._condition_by_name.items()
+        }
+        try:
+            result = deploy_event(
+                payload,
+                Path(mod_root),
+                output_format,
+                campaign_name=campaign,
+                condition_requirements=requirements,
+                available_tokens=self._available_condition_tokens(),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Could not write mod files", str(exc))
+            return
+        files = "\n".join(str(path) for path in result.files)
+        warning_text = (
+            "\n\nWarnings:\n" + "\n".join(result.warnings)
+            if result.warnings
+            else ""
+        )
+        self.status_label.setText(
+            "Wrote generated %s files for %s (%d files)."
+            % (output_format, payload.get("name", "event"), len(result.files))
+        )
+        QMessageBox.information(
+            self,
+            "Generated mod files written",
+            "Wrote:\n\n%s%s" % (files, warning_text),
+        )
 
     def _save_draft(self) -> None:
         name = self.name_edit.text().strip()
@@ -1966,7 +2190,7 @@ class ModdingTab(QWidget):
                 if conditions_apply
                 else False,
                 "actions": actions,
-                "note": "Draft only; native-event generation is not yet implemented in the engine.",
+                "note": "Draft for the Modding tab; use Insert into branch or Mod output to deploy.",
             }
             if source == "native_hook" and hook_entry:
                 payload["hook_template"] = hook_entry[0]
@@ -1983,7 +2207,7 @@ class ModdingTab(QWidget):
                 "condition_mode": self._condition_mode(),
                 "once": bool(self.fire_combo.currentData()),
                 "actions": actions,
-                "note": "Draft only; derived-event support is not yet implemented in the engine.",
+                "note": "Draft for the Modding tab; use Mod output to deploy.",
             }
             dialog_title = "Save derived-event draft"
         path, _filter = QFileDialog.getSaveFileName(

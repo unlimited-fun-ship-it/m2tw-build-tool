@@ -1004,6 +1004,17 @@ drift without changing anything.
 - `v0.0030.0019` (2026-12-18; working version, not tagged or released): the **About** tab
   highlight is slightly deeper semi-red (`#f0b1b6`) with a near-black dark red label
   (`#300000`, contrast about 10.4:1). Linux GUI smoke tests: 49 pass.
+- `v0.0030.0020` (2026-12-18; working version, not tagged or released): engine-modding
+  expansion. Adds 20 reviewed native-hook templates (24 total, including global campaign
+  start/reload/new-turn), shared hook metadata, global event generation, an action library
+  (counters, money, traits, ancillaries, settlement handover, building-chain destruction,
+  whitelisted immediate script commands), condition context warnings, action-context
+  enforcement, campaign-script and Squirrel/EOP-Lua output for script/state/both/derived
+  modes via an event-counter carrier, safe mod deployment with managed include/require
+  blocks and backups, and the corresponding smoke tests. Linux GUI smoke tests: 53 pass.
+  Compile validation: local test branch `2022_modding_expansion_test` commit `4d9f6db6`
+  with all 24 hooks and action emitters built successfully for REX and M2EX
+  (Retail/all, run `20261218T092113Z-f319e8`).
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 
