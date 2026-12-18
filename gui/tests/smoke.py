@@ -6763,6 +6763,82 @@ def test_modding_mod_deploy():
     )
 
 
+@_check('Modding CLI: catalogs, validation, render and deployment work headlessly')
+def test_modding_cli():
+    wrapper = GUI_DIR / 'm2tw-modding'
+    _expect(wrapper.is_file(), 'modding CLI wrapper is missing: %s' % wrapper)
+    env = os.environ.copy()
+    env['QT_QPA_PLATFORM'] = 'offscreen'
+
+    def run_cli(*arguments, expect_rc=0):
+        completed = subprocess.run(
+            [str(wrapper), *arguments], cwd=str(REPO), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=120)
+        _expect(completed.returncode == expect_rc,
+                'm2tw-modding %r exited %d (expected %d)\nstdout:\n%s\nstderr:\n%s'
+                % (arguments, completed.returncode, expect_rc,
+                   completed.stdout[-2000:], completed.stderr[-2000:]))
+        return completed
+
+    hooks = json.loads(run_cli('catalog', 'hooks', '--json').stdout)
+    _expect(hooks['count'] == 24, 'hook catalog count mismatch: %r' % hooks)
+    actions = json.loads(run_cli('catalog', 'actions', '--json').stdout)
+    _expect(actions['count'] == 13, 'action catalog count mismatch: %r' % actions)
+    _expect(
+        any(item['key'] == 'add_money' and item['requires'] == ['faction']
+            for item in actions['items']),
+        'action catalog lacks the add_money context requirement',
+    )
+
+    draft = {
+        'name': 'CliCampaignEvent',
+        'port': 'm2ex',
+        'kind': 'native',
+        'trigger_source': 'state',
+        'context': 'faction',
+        'conditions': ['FactionIsLocal'],
+        'once': True,
+        'actions': [{
+            'action': 'increment_event_counter',
+            'counter': 'cli_event',
+            'extra': '',
+            'value': 1,
+        }],
+    }
+    work = _temp_dir('modding-cli')
+    draft_path = work / 'event.json'
+    draft_path.write_text(json.dumps(draft), encoding='utf-8')
+    result = json.loads(run_cli(
+        'validate', str(draft_path), '--port', 'both',
+        '--format', 'campaign', '--json').stdout)
+    _expect(result['ok'] and not result['errors'] and not result['warnings'],
+            'valid CLI draft was rejected: %r' % result)
+    rendered = run_cli(
+        'render', str(draft_path), '--format', 'campaign', '--port', 'm2ex')
+    _expect('monitor_event EventCounter EventCounterType CliCampaignEvent'
+            in rendered.stdout,
+            'CLI campaign render lacks the carrier consumer')
+
+    root = _temp_dir('modding-cli-deploy')
+    campaign_script = (
+        root / 'data/world/maps/campaign/imperial_campaign/campaign_script.txt'
+    )
+    campaign_script.parent.mkdir(parents=True)
+    campaign_script.write_text('script\nwait_monitors\nend_script\n',
+                               encoding='utf-8')
+    deployed = json.loads(run_cli(
+        'deploy', str(draft_path), '--format', 'campaign',
+        '--mod-root', str(root), '--json').stdout)
+    _expect(deployed['ok'] and deployed['files'],
+            'CLI deploy failed: %r' % deployed)
+    _expect(
+        'include_script m2tw_build_manager/cli_campaign_event.txt'
+        in campaign_script.read_text(encoding='utf-8'),
+        'CLI deploy did not merge the campaign include',
+    )
+
+
 @_check('Modding global hook: default event construction and action context checks')
 def test_modding_global_hook_and_action_context():
     from gui.m2tw_build_manager.event_source import (

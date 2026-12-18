@@ -5,6 +5,8 @@ tutorials 2–6. The Modding tab can either generate engine C++ for a vetted
 native hook or generate campaign-script/plugin files for events that do not
 need a new native event token.
 
+For terminal and AI-agent use, the `m2tw-modding` command exposes the same hook/action catalogs, validation, rendering, branch insertion, and mod deployment without PyQt. In the build-tool repository the guide is `docs/modding-cli.md`.
+
 ## 11.1 Pick the port and the event shape
 
 Open the **Modding (beta)** tab and choose the port first (REX or M2EX). The

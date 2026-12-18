@@ -8,7 +8,9 @@
 # rendered from @HOME@ templates in launcher/ for the current user's $HOME, so
 # the tracked templates never contain the builder's personal home path.  The
 # GUI wrapper (~/.local/bin/m2tw-build-manager) is only linked when
-# gui/m2tw-build-manager exists in this tool version.
+# gui/m2tw-build-manager exists in this tool version.  The headless Modding
+# CLI (~/.local/bin/m2tw-modding) is linked the same way when gui/m2tw-modding
+# exists.
 #
 # Usage:
 #   launcher/install.sh          install / refresh the live links and entries
@@ -35,6 +37,7 @@ DESKTOP_AUTO_SRC="$REPO/launcher/m2tw-autobuild.desktop"
 DESKTOP_GUI_SRC="$REPO/launcher/m2tw-build-manager.desktop"
 ENV_SRC="$REPO/launcher/m2tw-latest-build.env"
 GUI_WRAPPER_SRC="$REPO/gui/m2tw-build-manager"
+MODDING_WRAPPER_SRC="$REPO/gui/m2tw-modding"
 
 # --- tool version -----------------------------------------------------------
 # Same source of truth as the launcher: the repo's root VERSION file, then
@@ -54,6 +57,7 @@ TOOL_VERSION=$(tool_version)
 BIN="$HOME/.local/bin/m2tw-latest-build"
 BIN_GAME_LOAD_TEST="$HOME/.local/bin/m2tw-game-load-test"
 BIN_GUI="$HOME/.local/bin/m2tw-build-manager"
+BIN_MODDING="$HOME/.local/bin/m2tw-modding"
 ICON="$HOME/.local/share/icons/hicolor/scalable/apps/m2tw-autobuild.svg"
 DESKTOP_AUTO="$HOME/Desktop/m2tw-autobuild.desktop"
 APPS_AUTO="$HOME/.local/share/applications/m2tw-autobuild.desktop"
@@ -169,6 +173,17 @@ install_gui_link() {
     fi
 }
 
+install_modding_link() {
+    if [ -f "$MODDING_WRAPPER_SRC" ]; then
+        ln -sfn -- "$MODDING_WRAPPER_SRC" "$BIN_MODDING"
+    elif [ -L "$BIN_MODDING" ]; then
+        rm -f -- "$BIN_MODDING"
+        info "removed stale modding CLI link $BIN_MODDING (gui/m2tw-modding is not present)"
+    elif [ -e "$BIN_MODDING" ]; then
+        info "$BIN_MODDING exists but is not our symlink and the modding wrapper is absent; leaving it alone"
+    fi
+}
+
 # --- check ------------------------------------------------------------------
 if [ "$CHECK" -eq 1 ]; then
     info "tool version: $TOOL_VERSION"
@@ -196,6 +211,13 @@ if [ "$CHECK" -eq 1 ]; then
         drift "$BIN_GUI is a stale GUI link (gui/m2tw-build-manager is not present)"
     else
         ok "$BIN_GUI not needed (gui/m2tw-build-manager is not in this tool version)"
+    fi
+    if [ -f "$MODDING_WRAPPER_SRC" ]; then
+        check_link "$BIN_MODDING" "$MODDING_WRAPPER_SRC"
+    elif [ -L "$BIN_MODDING" ]; then
+        drift "$BIN_MODDING is a stale modding CLI link (gui/m2tw-modding is not present)"
+    else
+        ok "$BIN_MODDING not needed (gui/m2tw-modding is not in this tool version)"
     fi
     check_env
     if [ "$DRIFT" -ne 0 ]; then
@@ -237,6 +259,7 @@ install_desktop "$DESKTOP_AUTO_SRC" "$APPS_AUTO"
 install_desktop "$DESKTOP_GUI_SRC" "$DESKTOP_GUI"
 install_desktop "$DESKTOP_GUI_SRC" "$APPS_GUI"
 install_gui_link
+install_modding_link
 
 if [ ! -e "$ENV" ]; then
     install -m 0644 -- "$ENV_SRC" "$ENV"
@@ -256,4 +279,9 @@ if [ -f "$GUI_WRAPPER_SRC" ]; then
     printf '  %s -> %s\n' "$BIN_GUI" "$GUI_WRAPPER_SRC"
 else
     printf '  %s not linked (gui/m2tw-build-manager is not in this tool version)\n' "$BIN_GUI"
+fi
+if [ -f "$MODDING_WRAPPER_SRC" ]; then
+    printf '  %s -> %s\n' "$BIN_MODDING" "$MODDING_WRAPPER_SRC"
+else
+    printf '  %s not linked (gui/m2tw-modding is not in this tool version)\n' "$BIN_MODDING"
 fi

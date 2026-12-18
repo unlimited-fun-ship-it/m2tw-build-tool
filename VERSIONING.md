@@ -67,6 +67,7 @@ Because `state/`, `logs/` etc. are untracked, links to them in `README.md` and
 | `~/.local/bin/m2tw-latest-build` | symlink -> `launcher/m2tw-latest-build` |
 | `~/.local/share/icons/hicolor/scalable/apps/m2tw-autobuild.svg` | symlink -> `launcher/m2tw-autobuild.svg` |
 | `~/.local/bin/m2tw-build-manager` | symlink -> `gui/m2tw-build-manager` (created when the GUI wrapper exists) |
+| `~/.local/bin/m2tw-modding` | symlink -> `gui/m2tw-modding` (created when the headless Modding CLI wrapper exists) |
 | `~/Desktop/m2tw-autobuild.desktop` | rendered from `launcher/m2tw-autobuild.desktop` (`@HOME@` -> current home) |
 | `~/.local/share/applications/m2tw-autobuild.desktop` | rendered from the same template |
 | `~/Desktop/m2tw-build-manager.desktop` | rendered from `launcher/m2tw-build-manager.desktop` |
@@ -1019,6 +1020,14 @@ drift without changing anything.
   REX/M2EX engine-modding tutorial set under
   `docs/engine-modding-tutorials/` (19 tutorials plus an index) and links it from the
   main README. Documentation-only change.
+- `v0.0030.0022` (2026-12-18; working version, not tagged or released): adds the
+  headless `m2tw-modding` CLI for terminals and AI agents. It exposes the curated
+  hook/action catalogs, engine event/condition search, draft validation (including
+  output-format checks), campaign/Squirrel/Lua rendering, native-hook branch
+  insertion, and safe mod deployment without importing PyQt. Adds the
+  `gui/m2tw-modding` wrapper, optional `~/.local/bin/m2tw-modding` install link,
+  `docs/modding-cli.md`, `AGENTS.md`, and CLI smoke coverage. Linux GUI smoke tests:
+  54 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

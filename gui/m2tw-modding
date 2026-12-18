@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""m2tw-modding - headless Modding-tab interface for AI agents and terminals.
+
+This wrapper resolves the repository from its own real path, so the installed
+~/.local/bin symlink works.  It needs Python 3 but not PyQt5.
+"""
+
+import sys
+from pathlib import Path
+
+repo = Path(__file__).resolve().parents[1]
+if str(repo) not in sys.path:
+    sys.path.insert(0, str(repo))
+
+from gui.m2tw_build_manager.modding_cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
