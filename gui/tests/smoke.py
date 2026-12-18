@@ -2002,6 +2002,12 @@ def test_window_offscreen():
         _expect(hasattr(main, 'modding_tab'), 'Modding tab widget is missing')
         _expect(main.modding_tab in main.tab_widgets,
                 'Modding tab is not in tab_widgets')
+        _expect(hasattr(main, 'fullscreen_button'),
+                'Full screen button is missing')
+        _expect(main.fullscreen_button.text() == 'Full screen',
+                'Full screen button label mismatch')
+        _expect(hasattr(main, 'toggle_fullscreen'),
+                'Full screen toggle method is missing')
         # Modding prototype: driven by generated vocabulary, not a live parser.
         modding = main.modding_tab
         _expect(modding.current_port_key() == 'm2ex',
@@ -2039,6 +2045,15 @@ def test_window_offscreen():
                 'Generated-hook template list should be shown')
         _expect('Generated native hook' in modding.preview.toPlainText(),
                 'Generated-hook trigger source missing from preview')
+        modding.cpp_checkbox.setChecked(True)
+        app.processEvents()
+        _expect('class ET_ALIEN_INVASION_STARTS' in modding.preview.toPlainText(),
+                'C++ preview should show the generated event class')
+        _expect('DEFINE_TRIGGER_DATA(ET_ALIEN_INVASION_STARTS' in
+                modding.preview.toPlainText(),
+                'C++ preview should show the generated trigger registration')
+        modding.cpp_checkbox.setChecked(False)
+        app.processEvents()
         modding.name_edit.setText('FactionTurnStart')
         app.processEvents()
         _expect(not modding.save_button.isEnabled(),

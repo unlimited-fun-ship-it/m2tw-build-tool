@@ -44,6 +44,9 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 ~/.local/bin/m2tw-build-manager --self-test
 ```
 
+Full screen can be toggled with **F11** or the **Full screen** button in the
+bottom bar.
+
 ## Tabs
 
 | Tab | What it does |
@@ -56,7 +59,7 @@ python3 -m gui.m2tw_build_manager --help    # CLI options
 | Dependencies | `launcher/m2tw-deps.sh check/plan --json`: present/missing/optional table with approximate download/install sizes, "Install missing" via the CLI's pkexec path; also shows the dependency install space together with the estimated build space versus the host's free space |
 | About | tool version (VERSION file first, `MANIFEST.json`/`git describe --tags` fallbacks, source labelled), resolved paths, CLI tool status, runtime versions |
 | GitHub | repository URL + branch (`M2TW_REPO_URL` / `M2TW_BRANCH`, read-only; edit the URL on the Build tab), `gh` presence/sign-in status, git credential-helper wiring, a read-only repository access check, and a **purely in-window sign-in dialog** (personal access token; optional browser device flow) — see [GitHub tab (v0.0016)](#github-tab-v0016--gui-only-sign-in) |
-| Modding | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
+| Modding | **prototype** plain-language browser for the engine's event and condition vocabulary (generated from the source's documentation macros), plus a designer for new native events or derived events. Native events expose a per-event trigger-source choice: script-fired, state-evaluated, both, or an advanced generated native hook at a vetted engine point. **Show generated C++** switches the preview to a draft C++ skeleton (event class, trigger registration, firing paths). The draft is saved as JSON only; the engine does not consume generated events/build a branch yet — see [Modding tab (prototype)](#modding-tab-prototype) |
 
 ### Modding tab (prototype)
 
@@ -85,6 +88,12 @@ you choose the event type:
     rebuild per event.
 - **Derived from an existing engine event** — pick a base event, conditions,
   and an every-time/once policy.
+
+The **Show generated C++** checkbox switches the preview from plain language to
+a draft C++ skeleton: the event class and context, `DEFINE_EVENT_DOCUMENTATION_DEMON`
+/ `DEFINE_TRIGGER_DATA` registration, and the selected firing paths (script
+emitter, state evaluator, or native-hook insertion call). It is a preview only;
+the generated code is not compiled by the engine yet.
 
 Both modes save a JSON draft only. Native-event generation, branch creation,
 compilation and engine loading remain future work; the tab never edits game or

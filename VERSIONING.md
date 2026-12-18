@@ -922,6 +922,11 @@ drift without changing anything.
   state-evaluated, both, or advanced generated native hook with vetted engine templates).
   Native-event code generation, branch creation and build integration remain future work.
   Linux GUI smoke tests: 45 pass.
+- `v0.0030.0002` (2026-12-18; working version, not tagged or released): adds a
+  full-screen toggle to the Build Manager (F11 and the bottom-bar **Full screen** button)
+  and a **Show generated C++** switch to the Modding preview. The preview shows a draft
+  event class/trigger registration and the selected script/state/native-hook firing paths.
+  Still preview-only; no generated code is compiled yet. Linux GUI smoke tests: 45 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

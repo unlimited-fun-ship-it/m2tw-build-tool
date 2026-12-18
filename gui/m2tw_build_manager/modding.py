@@ -18,6 +18,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QComboBox,
     QCompleter,
+    QCheckBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -88,6 +89,35 @@ _HOOK_TEMPLATES = (
         "Injects just after BuildingCompleted fires in src/game/settlement_construction.cpp.",
     ),
 )
+
+_CONTEXT_BASES = {
+    "global": ("EVENT_TRIGGER", "", "", ""),
+    "faction": (
+        "FACTION_EVENT_TRIGGER",
+        "FACTION& faction",
+        "FACTION_EVENT_TRIGGER(faction)",
+        "faction",
+    ),
+    "settlement": (
+        "SETTLEMENT_EVENT_TRIGGER",
+        "const SETTLEMENT& settlement",
+        "SETTLEMENT_EVENT_TRIGGER(settlement)",
+        "settlement, faction",
+    ),
+    "character": (
+        "NC_CHARACTER_RECORD_EVENT_TRIGGER",
+        "CHARACTER_RECORD& character_record",
+        "NC_CHARACTER_RECORD_EVENT_TRIGGER(character_record)",
+        "character_record, faction, region_id",
+    ),
+}
+
+_HOOK_FIRE_EXPRESSIONS = {
+    "faction_turn_start": "*this",
+    "character_turn_start": "m_char_record",
+    "settlement_turn_start": "*this",
+    "building_completed": "settlement",
+}
 
 
 def load_vocabulary(path: Path | None = None) -> dict[str, Any]:
@@ -357,9 +387,15 @@ class ModdingTab(QWidget):
         fire_layout.addWidget(self.fire_combo)
         layout.addWidget(self.fire_section)
 
-        preview_label = QLabel("Draft preview (plain language)")
-        preview_label.setStyleSheet("font-weight: 600;")
-        layout.addWidget(preview_label)
+        preview_header = QHBoxLayout()
+        self.preview_label = QLabel("Draft preview (plain language)")
+        self.preview_label.setStyleSheet("font-weight: 600;")
+        preview_header.addWidget(self.preview_label)
+        preview_header.addStretch(1)
+        self.cpp_checkbox = QCheckBox("Show generated C++")
+        self.cpp_checkbox.toggled.connect(self._update_preview)
+        preview_header.addWidget(self.cpp_checkbox)
+        layout.addLayout(preview_header)
         self.preview = QPlainTextEdit()
         self.preview.setReadOnly(True)
         self.preview.setMinimumHeight(170)
@@ -765,6 +801,168 @@ class ModdingTab(QWidget):
                 )
         return conditions
 
+    def _event_class_name(self, name: str) -> str:
+        if not name or not _NAME_RE.match(name):
+            return "ET_UNNAMED_EVENT"
+        stem = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+        stem = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", stem)
+        return "ET_" + stem.upper()
+
+    def _event_function_stem(self, name: str) -> str:
+        return name if name and _NAME_RE.match(name) else "UnnamedEvent"
+
+    def _preview_context(self) -> str:
+        if self._is_native() and self._trigger_source() == "native_hook":
+            entry = self._hook_entry()
+            return entry[2].lower() if entry else "global"
+        return self._context_key()
+
+    def _scope_parameter(self, context: str) -> str:
+        return _CONTEXT_BASES.get(context, _CONTEXT_BASES["global"])[1]
+
+    def _scope_argument(self, context: str) -> str:
+        parameter = self._scope_parameter(context)
+        return parameter.split()[-1] if parameter else ""
+
+    def _condition_code_comments(self) -> list[str]:
+        lines: list[str] = []
+        for record in self._condition_rows:
+            entry, name = self._entry_for_combo(
+                record["combo"], self._condition_by_name
+            )
+            if not entry:
+                continue
+            args = record["args"].text().strip()
+            lines.append("//   %s%s" % (name, (": " + args) if args else ""))
+        return lines or ["//   (none)"]
+
+    def _generated_cpp_preview(self) -> str:
+        """A draft C++ skeleton matching the engine's event-definition pattern."""
+        name = self.name_edit.text().strip()
+        class_name = self._event_class_name(name)
+        function_stem = self._event_function_stem(name)
+        identifier = name if name and _NAME_RE.match(name) else "(unnamed event)"
+        native = self._is_native()
+        source = self._trigger_source()
+        context = self._preview_context()
+        base_class, ctor_arg, ctor_init, exports = _CONTEXT_BASES.get(
+            context, _CONTEXT_BASES["global"]
+        )
+        base_entry, base_name = self._selected_base_event()
+        conditions_apply = self._conditions_apply()
+        once = bool(self.fire_combo.currentData())
+
+        lines = [
+            "// DRAFT generated C++ preview — not compiled by the engine yet.",
+            "// Event: %s" % identifier,
+        ]
+        if native:
+            lines.append("// Event type: brand-new native event")
+            lines.append(
+                "// Trigger source: %s"
+                % _TRIGGER_SOURCE_LABELS.get(source, source)
+            )
+            if source == "native_hook" and self._hook_entry():
+                hook = self._hook_entry()
+                lines.append("// Hook template: %s" % hook[1])
+        else:
+            lines.append("// Event type: derived from an existing engine event")
+            lines.append("// Base event: %s" % (base_name or "(not selected)"))
+        if native and source in ("state", "both", "native_hook"):
+            lines.append("// Evaluation scope: %s" % context.capitalize())
+        elif native:
+            lines.append("// Event context: %s" % context.capitalize())
+        if conditions_apply:
+            lines.append("// Conditions (all must be true):")
+            lines += self._condition_code_comments()
+            lines.append(
+                "// Automatic firing: %s"
+                % ("first match only" if once else "every match")
+            )
+        else:
+            lines.append("// Conditions: none (scripts emit this event explicitly)")
+        if native and source == "both":
+            lines.append(
+                "// The once policy applies only to the automatic state path."
+            )
+        lines.append("")
+
+        if not native:
+            lines += [
+                "// Data-defined derived event: no native event class is required.",
+                "// The future derived-event layer hooks base event '%s'" % (base_name or "?"),
+                "// and evaluates the conditions above before firing the derived event.",
+            ]
+            return "\n".join(lines)
+
+        lines += [
+            "class %s : public %s {" % (class_name, base_class),
+            "public:",
+        ]
+        if ctor_arg:
+            lines += [
+                "    explicit %s(%s)" % (class_name, ctor_arg),
+                "        : %s {}" % ctor_init,
+                "private:",
+            ]
+        else:
+            lines += ["    %s() = default;" % class_name, "private:"]
+        lines += [
+            "    DECLARE_TRIGGER_DATA",
+            "};",
+            "",
+            "DEFINE_EVENT_DOCUMENTATION_DEMON(%s," % class_name,
+            '                                 /*Identifier*/ "%s",' % identifier,
+            '                                 /*Event*/ "Generated native event",',
+            '                                 /*Exports*/ "%s",' % exports,
+            '                                 /*Author*/ "Generated")',
+            "",
+            'DEFINE_TRIGGER_DATA(%s, "%s")' % (class_name, identifier),
+            "",
+        ]
+
+        if source in ("script", "both"):
+            lines.append("// Script-fired path (generated emitter; API wiring pending):")
+            if ctor_arg:
+                lines += [
+                    "void fire_%s(%s) {" % (function_stem, ctor_arg),
+                    "    EVENT_TRIGGER::process_triggers(%s(%s));"
+                    % (class_name, self._scope_argument(context)),
+                    "}",
+                ]
+            else:
+                lines += [
+                    "void fire_%s() {" % function_stem,
+                    "    EVENT_TRIGGER::process_triggers(%s());" % class_name,
+                    "}",
+                ]
+            lines.append("")
+
+        if source in ("state", "both"):
+            parameter = self._scope_parameter(context)
+            argument = self._scope_argument(context)
+            lines += [
+                "// State-evaluated path (generated evaluator hook; generic evaluator wiring pending):",
+                "void evaluate_%s(%s) {" % (function_stem, parameter),
+                "    if (/* generated condition checks above */) {",
+                "        EVENT_TRIGGER::process_triggers(%s(%s));"
+                % (class_name, argument),
+                "    }",
+                "}",
+                "",
+            ]
+
+        if source == "native_hook" and self._hook_entry():
+            hook = self._hook_entry()
+            expression = _HOOK_FIRE_EXPRESSIONS.get(hook[0], "/* context */")
+            lines += [
+                "// Native hook template: %s" % hook[1],
+                "// Insert at: %s" % hook[3],
+                "EVENT_TRIGGER::process_triggers(%s(%s));" % (class_name, expression),
+            ]
+
+        return "\n".join(lines)
+
     def _update_preview(self, *_args) -> None:
         if self._updating:
             return
@@ -878,7 +1076,12 @@ class ModdingTab(QWidget):
             ]
         if problems:
             lines += ["", "To fix: " + "; ".join(problems)]
-        self.preview.setPlainText("\n".join(lines))
+        if self.cpp_checkbox.isChecked():
+            self.preview_label.setText("Generated C++ preview (draft)")
+            self.preview.setPlainText(self._generated_cpp_preview())
+        else:
+            self.preview_label.setText("Draft preview (plain language)")
+            self.preview.setPlainText("\n".join(lines))
         self.save_button.setEnabled(not problems)
         self.copy_button.setEnabled(bool(name or base_entry or native))
         if name and name in self._event_by_name:

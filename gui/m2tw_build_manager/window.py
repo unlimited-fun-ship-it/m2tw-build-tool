@@ -415,9 +415,13 @@ class MainWindow(QMainWindow):
                                    'Write the GUI values to the launcher env file (Ctrl+S)')
         self.reload_button = _button('Reload', self.reload_settings,
                                      'Discard unsaved edits and reload the env file')
+        self.fullscreen_button = _button(
+            'Full screen', self.toggle_fullscreen,
+            'Toggle full screen (F11)')
         self.dirty_label = QLabel('')
         bottom.addWidget(self.config_label, 1)
         bottom.addWidget(self.dirty_label)
+        bottom.addWidget(self.fullscreen_button)
         bottom.addWidget(self.save_button)
         bottom.addWidget(self.reload_button)
         layout.addLayout(bottom)
@@ -425,9 +429,19 @@ class MainWindow(QMainWindow):
 
         self._save_shortcut = QShortcut(QKeySequence('Ctrl+S'), self)
         self._save_shortcut.activated.connect(self.save_settings)
+        self._fullscreen_shortcut = QShortcut(QKeySequence('F11'), self)
+        self._fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.statusBar().showMessage(
             '%s %s (GUI %s) ready — settings file: %s'
             % (__app_name__, self.tool_version, __version__, self.config_path), 5000)
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            self.fullscreen_button.setText('Full screen')
+        else:
+            self.showFullScreen()
+            self.fullscreen_button.setText('Exit full screen')
 
     def _load_from_config(self) -> None:
         previous = self._loading
