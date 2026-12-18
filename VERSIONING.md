@@ -1042,7 +1042,7 @@ drift without changing anything.
   agents, with one draft JSON example, the catalog/apply/insert workflow,
   defaults, exit codes, and limits; detailed reference remains in
   `docs/modding-cli.md`.
-- `v0.0030.0025` (2026-12-18; working version, not tagged or released): extends
+- `v0.0030.0025` (2026-12-18; released as GitHub release `v0.0030.0025`): extends
   agent authoring beyond events. Adds `m2tw-modding add` for conditions,
   EDB conditions, campaign-script commands, Squirrel accessors and trait/
   ancillary trigger blocks, plus `edit-data` for safe explicit mod data edits.
