@@ -28,10 +28,21 @@ from gui.m2tw_build_manager.action_library import (  # noqa: E402
     action_requirements,
     validate_action,
 )
+from gui.m2tw_build_manager.condition_add import (  # noqa: E402
+    add_condition_to_branch,
+    normalise_condition_draft,
+)
 from gui.m2tw_build_manager.condition_rules import (  # noqa: E402
     available_tokens_for_context,
     available_tokens_for_exports,
     missing_requirement,
+)
+from gui.m2tw_build_manager.data_edit import (  # noqa: E402
+    apply_data_operations,
+)
+from gui.m2tw_build_manager.edb_condition_add import (  # noqa: E402
+    add_edb_condition_to_branch,
+    normalise_edb_condition_draft,
 )
 from gui.m2tw_build_manager.event_source import (  # noqa: E402
     EventSourceError,
@@ -39,10 +50,23 @@ from gui.m2tw_build_manager.event_source import (  # noqa: E402
 )
 from gui.m2tw_build_manager.hook_templates import HOOK_TEMPLATES  # noqa: E402
 from gui.m2tw_build_manager.mod_deploy import deploy_event  # noqa: E402
+from gui.m2tw_build_manager.script_command_add import (  # noqa: E402
+    add_command_to_branch,
+    normalise_command_draft,
+)
 from gui.m2tw_build_manager.script_output import (  # noqa: E402
     ScriptOutputError,
     campaign_script_block,
     plugin_module,
+)
+from gui.m2tw_build_manager.squirrel_api_add import (  # noqa: E402
+    add_squirrel_api_to_branch,
+    normalise_squirrel_api_draft,
+)
+from gui.m2tw_build_manager.trigger_data import (  # noqa: E402
+    apply_trigger_to_mod,
+    normalise_trigger_draft,
+    render_trigger_block,
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -332,12 +356,16 @@ def _emit_failure(args, message: str, code: int = 2) -> int:
     return code
 
 
-def _read_draft(path: str) -> dict[str, Any]:
+def _read_json(path: str) -> Any:
     if path == "-":
         text = sys.stdin.read()
     else:
         text = Path(path).read_text(encoding="utf-8")
-    data = json.loads(text)
+    return json.loads(text)
+
+
+def _read_draft(path: str) -> dict[str, Any]:
+    data = _read_json(path)
     if not isinstance(data, dict):
         raise ValueError("draft JSON must be an object")
     return data
@@ -774,6 +802,231 @@ def _cmd_deploy(args) -> int:
     return 0
 
 
+def _print_command_errors(args, command: str, errors: list[str],
+                          warnings: list[str] | None = None, code: int = 2) -> int:
+    warnings = warnings or []
+    if args.json:
+        print(json.dumps({
+            "ok": False, "command": command,
+            "errors": errors, "warnings": warnings,
+        }, indent=2, ensure_ascii=False))
+    else:
+        for error in errors:
+            print("error: %s" % error, file=sys.stderr)
+        for warning in warnings:
+            print("warning: %s" % warning, file=sys.stderr)
+    return code
+
+
+def _branch_arguments(args) -> tuple[Path, str]:
+    repo = Path(args.branch_repo).expanduser() if args.branch_repo else _default_branch_repo()
+    source_url = args.source_url if args.source_url is not None else _default_source_url()
+    return repo, source_url
+
+
+def _source_result(args, command: str, result, ports: list[str],
+                   warnings: list[str] | None = None) -> int:
+    payload = {
+        "ok": True,
+        "command": command,
+        "branch": result.branch,
+        "commit": result.commit,
+        "files": [str(path) for path in result.files],
+        "ports": ports,
+        "created_local": result.created_local,
+        "used_existing_worktree": result.used_existing_worktree,
+        "warnings": warnings or [],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print("Committed to %s (%s)" % (result.branch, result.commit[:10]))
+        for path in result.files:
+            print("  %s" % path)
+    return 0
+
+
+def _cmd_add_condition(args) -> int:
+    data = _read_draft(args.draft)
+    ports = _draft_ports(data, args.ports)
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        spec = normalise_condition_draft(data)
+    except ValueError as exc:
+        return _print_command_errors(args, "add condition", [str(exc)])
+    for port in ports:
+        if spec["name"] in _conditions(port):
+            errors.append(
+                "condition token %s already exists in %s" % (spec["name"], port)
+            )
+    if errors:
+        return _print_command_errors(args, "add condition", errors, warnings)
+    repo, source_url = _branch_arguments(args)
+    try:
+        result = add_condition_to_branch(
+            data, repo, args.branch, ports=ports,
+            remote_only=args.remote_only, source_url=source_url,
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    return _source_result(args, "add condition", result, ports, warnings)
+
+
+def _cmd_add_edb_condition(args) -> int:
+    data = _read_draft(args.draft)
+    ports = _draft_ports(data, args.ports)
+    try:
+        normalise_edb_condition_draft(data)
+    except ValueError as exc:
+        return _print_command_errors(args, "add edb-condition", [str(exc)])
+    repo, source_url = _branch_arguments(args)
+    try:
+        result = add_edb_condition_to_branch(
+            data, repo, args.branch, ports=ports,
+            remote_only=args.remote_only, source_url=source_url,
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    return _source_result(args, "add edb-condition", result, ports)
+
+
+def _cmd_add_script_command(args) -> int:
+    data = _read_draft(args.draft)
+    ports = _draft_ports(data, args.ports)
+    try:
+        normalise_command_draft(data)
+    except ValueError as exc:
+        return _print_command_errors(args, "add script-command", [str(exc)])
+    repo, source_url = _branch_arguments(args)
+    try:
+        result = add_command_to_branch(
+            data, repo, args.branch, ports=ports,
+            remote_only=args.remote_only, source_url=source_url,
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    return _source_result(args, "add script-command", result, ports)
+
+
+def _cmd_add_squirrel_api(args) -> int:
+    data = _read_draft(args.draft)
+    ports = _draft_ports(data, args.ports)
+    try:
+        normalise_squirrel_api_draft(data)
+    except ValueError as exc:
+        return _print_command_errors(args, "add squirrel-api", [str(exc)])
+    repo, source_url = _branch_arguments(args)
+    try:
+        result = add_squirrel_api_to_branch(
+            data, repo, args.branch, ports=ports,
+            remote_only=args.remote_only, source_url=source_url,
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    return _source_result(args, "add squirrel-api", result, ports)
+
+
+def _cmd_add_trigger(args) -> int:
+    data = _read_draft(args.draft)
+    ports = _draft_ports(data, args.port)
+    errors: list[str] = []
+    warnings: list[str] = []
+    try:
+        spec = normalise_trigger_draft(data)
+    except ValueError as exc:
+        return _print_command_errors(args, "add trigger", [str(exc)])
+    for port in ports:
+        events = _events(port)
+        event = events.get(spec["when_to_test"])
+        if event is None:
+            message = (
+                "when_to_test %s does not exist as an engine event in %s"
+                % (spec["when_to_test"], port)
+            )
+            if args.allow_unknown_events:
+                warnings.append(message + " (allowed by --allow-unknown-events)")
+                continue
+            errors.append(message)
+            continue
+        available = available_tokens_for_exports(event.get("exports", []))
+        conditions = _conditions(port)
+        for condition in spec["conditions"]:
+            cname = str(condition["condition"])
+            entry = conditions.get(cname)
+            if not entry:
+                message = "condition %s does not exist in %s" % (cname, port)
+                if args.allow_unknown_conditions:
+                    warnings.append(message + " (allowed by --allow-unknown-conditions)")
+                else:
+                    errors.append(message)
+                continue
+            missing = missing_requirement(str(entry.get("requirements", "")), available)
+            if missing:
+                warnings.append(
+                    "condition %s in %s needs %s; the %s event does not provide it"
+                    % (cname, port, missing, spec["when_to_test"])
+                )
+    if errors:
+        return _print_command_errors(args, "add trigger", errors, warnings)
+    try:
+        result, trigger_warnings = apply_trigger_to_mod(
+            data, Path(args.mod_root).expanduser(), dry_run=args.dry_run
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    payload = {
+        "ok": True,
+        "command": "add trigger",
+        "mode": "dry-run" if args.dry_run else "written",
+        "files": [str(path) for path in result.files],
+        "changes": result.changes,
+        "warnings": warnings + trigger_warnings,
+        "block": render_trigger_block(data),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print("Trigger %s %s" % (spec["name"], "previewed" if args.dry_run else "appended"))
+        for warning in payload["warnings"]:
+            print("warning: %s" % warning)
+    return 0
+
+
+def _cmd_edit_data(args) -> int:
+    data = _read_json(args.patch)
+    if isinstance(data, dict):
+        operations = data.get("operations")
+        campaign = str(data.get("campaign", args.campaign))
+    else:
+        operations = data
+        campaign = args.campaign
+    try:
+        result = apply_data_operations(
+            Path(args.mod_root).expanduser(), operations,
+            default_campaign=campaign, dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    payload = {
+        "ok": True,
+        "command": "edit-data",
+        "mode": "dry-run" if args.dry_run else "written",
+        "files": [str(path) for path in result.files],
+        "changes": result.changes,
+        "warnings": result.warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print("Data edit %s (%d files):" % (
+            "previewed" if args.dry_run else "written", len(result.files)
+        ))
+        for path in result.files:
+            print("  %s" % path)
+    return 0
+
+
 def _cmd_apply(args) -> int:
     data = _read_draft(args.draft)
     port = _single_port(data, args.port)
@@ -855,8 +1108,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Headless Modding-tab interface for REX/M2EX: inspect the curated "
             "event vocabulary, validate a small JSON draft, render campaign/"
-            "plugin output, insert native events into branches, deploy mod files, "
-            "and optionally run a headless smoke check."
+            "plugin output, insert native events into branches, generate advanced "
+            "engine definitions and data edits, deploy mod files, and optionally "
+            "run a headless smoke check."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -868,6 +1122,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  m2tw-modding insert event.json --branch my-branch --ports both --json\n"
             "  m2tw-modding apply event.json --mod-root /path/to/mod --no-check\n"
             "  m2tw-modding apply event.json --mod-root /path/to/mod --check menu\n"
+            "  m2tw-modding add trigger trigger.json --mod-root /path/to/mod\n"
+            "  m2tw-modding edit-data patch.json --mod-root /path/to/mod --dry-run\n"
+            "Advanced: m2tw-modding add --help (condition, edb-condition, script-command, squirrel-api, trigger).\n"
             "JSON output is the default; pass --text for human-readable output.\n"
             "Draft JSON example:\n"
             "  {\"name\":\"MyEvent\",\"kind\":\"native\",\"port\":\"rex\","
@@ -948,6 +1205,55 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--remote-only", action="store_true")
     add_common(p)
     p.set_defaults(func=_cmd_insert)
+
+    def add_branch_options(p):
+        p.add_argument("draft", help="JSON draft path, or - for stdin")
+        p.add_argument("--branch", required=True)
+        p.add_argument("--ports", default=None,
+                       help="rex, m2ex, or both (defaults to the draft port)")
+        p.add_argument("--branch-repo", default=None)
+        p.add_argument("--source-url", default=None)
+        p.add_argument("--remote-only", action="store_true")
+        add_common(p)
+
+    add = sub.add_parser("add", help="add engine definitions or trait/ancillary trigger data")
+    addsub = add.add_subparsers(dest="add_command", required=True)
+
+    p = addsub.add_parser("condition", help="add a new CONDITION class (also usable by trait/ancillary triggers)")
+    add_branch_options(p)
+    p.set_defaults(func=_cmd_add_condition)
+
+    p = addsub.add_parser("edb-condition", help="add a new EDB SETTLEMENT_CONDITION class")
+    add_branch_options(p)
+    p.set_defaults(func=_cmd_add_edb_condition)
+
+    p = addsub.add_parser("script-command", help="add a new campaign-script COMMAND/TOKEN")
+    add_branch_options(p)
+    p.set_defaults(func=_cmd_add_script_command)
+
+    p = addsub.add_parser("squirrel-api", help="add a new Squirrel accessor API binding")
+    add_branch_options(p)
+    p.set_defaults(func=_cmd_add_squirrel_api)
+
+    p = addsub.add_parser("trigger", help="append a trait/ancillary trigger block to mod data")
+    p.add_argument("draft", help="JSON draft path, or - for stdin")
+    p.add_argument("--mod-root", required=True)
+    p.add_argument("--port", default=None, help="rex, m2ex, or both")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--allow-unknown-events", action="store_true",
+                   help="warn instead of rejecting engine events absent from the generated catalog")
+    p.add_argument("--allow-unknown-conditions", action="store_true",
+                   help="warn instead of rejecting engine conditions absent from the generated catalog")
+    add_common(p)
+    p.set_defaults(func=_cmd_add_trigger)
+
+    p = sub.add_parser("edit-data", help="apply explicit text/binary edits to a mod's data files")
+    p.add_argument("patch", help="JSON patch object/list path, or - for stdin")
+    p.add_argument("--mod-root", required=True)
+    p.add_argument("--campaign", default="imperial_campaign")
+    p.add_argument("--dry-run", action="store_true")
+    add_common(p)
+    p.set_defaults(func=_cmd_edit_data)
 
     p = sub.add_parser("deploy", help="write campaign/plugin files into a mod folder")
     p.add_argument("draft", help="JSON draft path, or - for stdin")

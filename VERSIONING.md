@@ -1042,6 +1042,17 @@ drift without changing anything.
   agents, with one draft JSON example, the catalog/apply/insert workflow,
   defaults, exit codes, and limits; detailed reference remains in
   `docs/modding-cli.md`.
+- `v0.0030.0025` (2026-12-18; working version, not tagged or released): extends
+  agent authoring beyond events. Adds `m2tw-modding add` for conditions,
+  EDB conditions, campaign-script commands, Squirrel accessors and trait/
+  ancillary trigger blocks, plus `edit-data` for safe explicit mod data edits.
+  New modules cover condition/EDB/command/Squirrel code generation, shared
+  source-branch patching, trigger data, and transactional text/binary data
+  edits (CRLF/mode preservation, backups, path/cache protections, XML checks).
+  Linux GUI smoke tests: 56 pass. Compile validation: local test branch
+  `modding_advanced_test` commit `141bbff1` with generated condition, EDB
+  condition, script command and Squirrel binding built successfully for both
+  REX and M2EX (Retail/all, run `20261218T112423Z-9f012f`).
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

@@ -6860,6 +6860,127 @@ def test_modding_cli():
             'CLI apply deploy/check contract failed: %r' % applied)
 
 
+@_check('Modding advanced generators: condition, EDB condition, command, Squirrel API')
+def test_modding_advanced_generators():
+    from gui.m2tw_build_manager.condition_add import render_condition_block
+    from gui.m2tw_build_manager.edb_condition_add import render_edb_condition_snippets
+    from gui.m2tw_build_manager.script_command_add import render_command_block
+    from gui.m2tw_build_manager.squirrel_api_add import render_squirrel_api_snippets
+
+    condition = render_condition_block({
+        'name': 'TestCondition',
+        'expression': 'et.character_record() != null',
+        'requirements': 'character_record',
+        'description': 'test',
+    })
+    _expect('class TEST_CONDITION : public CONDITION' in condition and
+            'CONDITION_TOKEN TEST_CONDITION::s_token("TestCondition"' in condition and
+            'DEFINE_CONDITION_DOCUMENTATION_DEMON(TEST_CONDITION' in condition,
+            'generated condition block is incomplete')
+    edb = render_edb_condition_snippets({
+        'name': 'test_flag',
+        'expression': 'context.get_settlement().is_this_the_capital()',
+    })
+    _expect('class SETTLEMENT_CONDITION_TEST_FLAG : public SETTLEMENT_CONDITION'
+            in edb['header'] and
+            'SETTLEMENT_CONDITION_TEST_FLAG::evaluate' in edb['cpp'],
+            'generated EDB condition snippets are incomplete')
+    command = render_command_block({
+        'name': 'test_command',
+        'description': 'test',
+    }, 'm2ex')
+    _expect('class TEST_COMMAND : public COMMAND' in command and
+            'OUTPUT_COMMANDS' in command and
+            'TOKEN TEST_COMMAND::s_token("test_command"' in command,
+            'generated command block is incomplete')
+    squirrel = render_squirrel_api_snippets({
+        'name': 'testApi',
+        'target': 'game',
+        'returns': 'bool',
+        'body': 'return true;',
+        'description': 'test',
+    })
+    _expect('bool testApi();' in squirrel['declaration'] and
+            'bool testApi() {' in squirrel['definition'] and
+            'constexpr const char* kTestApi = "testApi";' in squirrel['constant'] and
+            'game.fn(&A::testApi, N::kTestApi' in squirrel['registration'],
+            'generated Squirrel API snippets are incomplete')
+
+
+@_check('Modding data edits and trigger data: CRLF, backups, refusals, trigger blocks')
+def test_modding_data_edit_and_trigger():
+    from gui.m2tw_build_manager.data_edit import (
+        DataEditError,
+        apply_data_operations,
+    )
+    from gui.m2tw_build_manager.trigger_data import (
+        TriggerDataError,
+        apply_trigger_to_mod,
+    )
+
+    root = _temp_dir('modding-data-edit')
+    edb = root / 'data' / 'export_descr_buildings.txt'
+    edb.parent.mkdir(parents=True)
+    edb.write_bytes(
+        b'building test_building\r\n{\r\n    cost 100\r\n}\r\n'
+    )
+    result = apply_data_operations(root, [{
+        'op': 'replace', 'target': 'edb',
+        'old': 'cost 100', 'new': 'cost 250\n; edited',
+    }])
+    _expect(result.changes == ['replaced'] and
+            b'cost 250\r\n; edited\r\n' in edb.read_bytes() and
+            list((root / '.m2tw-build-manager' / 'backups').glob('*/*')),
+            'data edit did not preserve CRLF or create a backup')
+
+    traits = root / 'data' / 'export_descr_character_traits.txt'
+    traits.write_bytes(
+        b'Trait GoodCommander\r\n'
+        b'    Level promising\r\n'
+        b'\r\n'
+        b'Trigger Existing\r\n'
+        b'    WhenToTest CharacterTurnStart\r\n'
+    )
+    trigger = {
+        'name': 'MOD_Trait_Trigger',
+        'target': 'trait',
+        'when_to_test': 'CharacterTurnStart',
+        'conditions': ['IsGeneral'],
+        'effects': [
+            {'trait': 'GoodCommander', 'points': 1, 'chance': 20},
+        ],
+    }
+    _result, warnings = apply_trigger_to_mod(trigger, root, dry_run=True)
+    _expect(not warnings and
+            b'Trigger Existing' in traits.read_bytes(),
+            'trigger dry-run changed data or produced unexpected warnings')
+    apply_trigger_to_mod(trigger, root)
+    text = traits.read_text(encoding='utf-8')
+    _expect('Trigger MOD_Trait_Trigger' in text and
+            '    Condition IsGeneral' in text and
+            '    Affects GoodCommander 1 Chance 20' in text,
+            'generated trait trigger block is incomplete')
+    try:
+        apply_trigger_to_mod(trigger, root)
+    except TriggerDataError:
+        pass
+    else:
+        raise AssertionError('duplicate trigger name should be rejected')
+
+    cache = root / 'data' / 'world' / 'maps' / 'base' / 'map.rwm'
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b'compiled cache')
+    try:
+        apply_data_operations(root, [{
+            'op': 'replace_bytes', 'path': 'data/world/maps/base/map.rwm',
+            'old_base64': 'Y29tcGlsZWQgY2FjaGU=', 'new_base64': 'eA==',
+        }])
+    except DataEditError:
+        pass
+    else:
+        raise AssertionError('compiled map cache should be refused')
+
+
 @_check('Modding global hook: default event construction and action context checks')
 def test_modding_global_hook_and_action_context():
     from gui.m2tw_build_manager.event_source import (

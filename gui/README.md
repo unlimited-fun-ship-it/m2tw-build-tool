@@ -81,7 +81,10 @@ For terminals and AI agents, `gui/m2tw-modding` (`m2tw-modding` after installati
 exposes the same hooks, actions, validation, rendering, branch insertion and mod
 deployment without requiring PyQt or a GUI session. JSON is the default output,
 validation always runs before writes, and `apply` combines generation,
-deployment, and an optional headless smoke check. See
+deployment, and an optional headless smoke check. Advanced engine additions
+(conditions, EDB conditions, script commands, Squirrel accessors, trait/
+ancillary trigger blocks) and safe generic data editing are available through
+`m2tw-modding add` / `edit-data`. See
 [docs/modding-cli.md](../docs/modding-cli.md) and [AGENTS.md](../AGENTS.md).
 
 The left side lists real engine trigger events and script conditions with a

@@ -50,6 +50,10 @@ m2tw-latest-build --branch BRANCH
 
 ## Need more
 
+Advanced engine additions (`condition`, `edb-condition`, `script-command`,
+`squirrel-api`, trait/ancillary `trigger`) and generic data edits:
+`m2tw-modding add --help` and `m2tw-modding edit-data --help`.
+
 Read [docs/modding-cli.md](docs/modding-cli.md) only if the short flow is
 insufficient. Deeper engine changes are covered in
 [docs/engine-modding-tutorials/](docs/engine-modding-tutorials/README.md).

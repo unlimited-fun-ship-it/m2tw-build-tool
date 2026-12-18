@@ -4,8 +4,9 @@
 capabilities. It does not import PyQt and does not require the GUI to be open.
 Use it when you want to inspect the curated vocabularies, validate a small JSON
 event draft, render campaign/plugin output, insert a native event into a branch,
-or deploy generated files into a mod. JSON output is the default; pass `--text`
-when a human wants a terse readable form (`--json` is still accepted).
+deploy generated files into a mod, add advanced engine definitions/trigger
+data, or apply explicit data-file edits. JSON output is the default; pass
+`--text` when a human wants a terse readable form (`--json` is still accepted).
 
 ```bash
 m2tw-modding --help
@@ -226,6 +227,222 @@ the appropriate entry. Existing files are backed up under
 
 The campaign, Squirrel, and Lua output formats are single-port operations;
 select the game whose vocabulary the conditions use with `--port`.
+
+## Advanced engine additions
+
+These commands generate source-level definitions and commit them to a local
+branch. The branch must already exist (or use `--remote-only`), source files
+must already exist, and the generator refuses duplicate tokens/classes. They are
+not event-trigger generators: after committing, build the branch with
+`m2tw-latest-build`. The generated code includes the C++ bodies you supply, so
+review/build both REX and M2EX.
+
+Common options for the branch commands:
+
+```text
+--branch NAME [--ports rex|m2ex|both] [--branch-repo PATH]
+[--source-url URL] [--remote-only]
+```
+
+### `add condition`
+
+Adds a generic engine `CONDITION` class, its `CONDITION_TOKEN`, and its
+documentation record. Trait/ancillary triggers and campaign triggers share this
+same condition registry, so this is also the new trait/ancillary condition
+path.
+
+```json
+{
+  "name": "ModTestCharacterPresent",
+  "port": "both",
+  "context": "character",
+  "requirements": "character_record",
+  "expression": "et.character_record() != null",
+  "description": "True when the event carries a character.",
+  "sample": "ModTestCharacterPresent",
+  "author": "My mod"
+}
+```
+
+`context` selects the compiled source file (`global`, `faction`, `settlement`,
+`character`, `trait`, `ancillary`, `battle`, `ui`). `trait`/`ancillary` map to
+`character_state_inspection.cpp`. A simple condition uses `expression` (or raw
+`body`) with `guard`, `includes`, and `requirements`. For parameters, supply
+`members`, `constructor`, and `create_body`; the factory signature is
+`CONDITION* create(DESCR_PARSER&, LOGIC_TOKEN)`. The registration checks token
+uniqueness across both ports.
+
+The generated documentation record is consumed by the M2TW/REX documentation
+dump and by the tool's vocabulary generator. After adding a condition to a
+branch, regenerate the vocabulary if you want it selectable in the Modding tab:
+
+```bash
+python3 tools/gen_modding_vocab.py --repo <engine-repo> --ref <branch>
+```
+
+### `add edb-condition`
+
+Adds a lowercase EDB requirement token to `settlement_condition.h/.cpp` and
+the `BUILDING_DB::parse_condition` enum/map/switch in both ports. EDB condition
+classes derive from `SETTLEMENT_CONDITION`, not the campaign-trigger
+`CONDITION`; there is no docudemon macro for them.
+
+```json
+{
+  "name": "mod_test_is_capital",
+  "port": "both",
+  "expression": "context.get_settlement().is_this_the_capital()",
+  "description": "Test EDB condition"
+}
+```
+
+The token must be lowercase snake_case. Simple conditions use `expression`
+(or `body`); optional advanced fields are `members`, `constructor`,
+`localised_string`, `dump_describe`, and `parser_case` (the parser body without
+the generated `break;`). A generated condition can appear inside an EDB
+`requires ...` expression (and `not`/`and`/`or` grouping as the parser supports
+it).
+
+### `add script-command`
+
+Adds a campaign-script `COMMAND` class, its static `TOKEN`, documentation, and
+the required `write` method guarded by `OUTPUT_COMMANDS` to an existing command
+file.
+
+```json
+{
+  "name": "mod_test_noop",
+  "port": "both",
+  "file": "script_campaign.cpp",
+  "description": "Test command",
+  "sample": "mod_test_noop"
+}
+```
+
+`create_body` and `exec_body` contain C++ statements for `create(CMD_DESCR&)`
+and `exec()`. Optional `members`, `constructor`, and `includes` support
+parameterized commands. `aliases` adds extra token spellings. Use `per_port`
+when M2EX and REX need different bodies:
+
+```json
+{"per_port": {"m2ex": {"exec_body": "..."}, "rex": {"exec_body": "..."}}}
+```
+
+`file` is one of `script_campaign.cpp`, `script_semantics.cpp`,
+`script_battle.cpp`, `script_ai.cpp` (the AI file is M2EX-only). The command is
+automatically callable through the existing `game.runScriptCommand(...)` and
+`M2TWEOP.scriptCommand(...)` bridges; no separate plugin registration is
+needed. A command added to only one port should not be added to the tool's
+shared action whitelist.
+
+### `add squirrel-api`
+
+Adds a new Squirrel binding through the shared accessor layer. Squirrel is
+compiled from `src/game/scripting` in both ports, so this edits shared source.
+
+```json
+{
+  "name": "modTestApi",
+  "port": "both",
+  "target": "game",
+  "returns": "bool",
+  "params": [{"name": "value", "type": "int", "description": "Input value."}],
+  "body": "return value > 0;",
+  "description": "Test Squirrel binding.",
+  "returns_description": "True for a positive value."
+}
+```
+
+`target` is `game` (free function on the global `game` table) or `campaign`
+(method on the `Campaign` class). Generated code adds the accessor
+declaration/implementation, a name-table constant, and a seed registration
+row. Supported types: `void`, `bool`, `int`/`int32`, `float`/`float32`,
+`string`/`std::string`, `cstring`/`const char*`, `int?`/`optional_int`, and
+`float?`/`optional_float`. The body is raw C++; use `includes` when it needs
+additional headers. This adds no EOP-Lua binding.
+
+### `add trigger`
+
+Appends a trait or ancillary trigger block to an existing mod data file.
+`target` is `trait` (default, `export_descr_character_traits.txt`) or
+`ancillary` (`export_descr_ancillaries.txt`).
+
+```json
+{
+  "name": "MOD_Trait_Trigger",
+  "target": "trait",
+  "when_to_test": "CharacterTurnStart",
+  "conditions": [{"condition": "IsGeneral"}],
+  "effects": [
+    {"trait": "GoodCommander", "points": 1, "chance": 20}
+  ]
+}
+```
+
+Effects support `Affects` (`trait`, `points`, `chance`), `RemoveTrait`
+(`remove_trait`), one `AcquireAncillary` (`ancillary`, `chance`), and raw
+effect lines. Effects are emitted in the parser's required family order;
+chance must be 0–100 and trait points must be positive. Conditions are ANDed
+with `and` (the trigger parser has no OR row); use condition `negate: true` for
+`not`. The block is appended after all trait/ancillary definitions (required by
+the data parser), preserves CRLF, and checks duplicate trigger names in the
+target file. The selected port's event vocabulary is used to validate
+`when_to_test`; events/conditions absent from the generated catalog are errors
+unless `--allow-unknown-events` / `--allow-unknown-conditions` is passed. That
+is the normal path after adding a new event or condition to a branch without
+regenerating the vocabulary. `--dry-run` previews the block. The engine also
+loads triggers from other files such as advice/guild/faction standing files, so
+duplicate names outside the target file are not checked.
+
+## Data-file editing
+
+`edit-data` applies explicit, reviewable operations to mod files. It is a
+generic editor, not a semantic EDB/EDU compiler: use exact anchors and keep
+EDB/EDU/descr_strat structure valid.
+
+```bash
+m2tw-modding edit-data patch.json --mod-root /path/to/mod --dry-run
+```
+
+`patch.json` is an object with `operations` (or a bare operation list):
+
+```json
+{
+  "operations": [
+    {"op": "replace", "target": "edb",
+     "old": "cost 100", "new": "cost 150"},
+    {"op": "insert_before", "path": "data/export_descr_unit.txt",
+     "anchor": "ownership        egypt, turks, moors",
+     "text": "; custom note\n"},
+    {"op": "append", "path": "data/world/maps/campaign/imperial_campaign/descr_strat.txt",
+     "text": "; trailing note\n"},
+    {"op": "replace_bytes", "path": "data/ui/sharedpage_01.tga",
+     "old_base64": "...", "new_base64": "..."}
+  ]
+}
+```
+
+Target aliases: `edb` → `data/export_descr_buildings.txt`, `edu` →
+`data/export_descr_unit.txt`, `descr_strat` → the campaign's
+`data/world/maps/campaign/<campaign>/descr_strat.txt`, `campaign_script` → the
+campaign script, and `text`/`ui`/`maps` prefix `data/text/`, `data/ui/`, and
+`data/world/maps/` (with `path` as the subpath). Otherwise use `path` relative
+to the mod root. `campaign` defaults to `imperial_campaign`.
+
+Text operations: `replace` (`old`/`new`, optional `count`/`required`),
+`insert_before`/`insert_after` (exactly one matching `anchor`), `append`,
+`ensure_line`, and `create` (new file only). `\n` in inserted text is adapted
+to the file's existing CRLF/LF convention; CRLF is preserved. For binary map/UI
+images use `replace_bytes` with base64 values. Pass `--dry-run` to validate and
+report without writing.
+
+Changed files are backed up under
+`.m2tw-build-manager/backups/<UTC-timestamp>-<id>/...`; all operations are
+validated before any write. The editor refuses absolute/`..`/escaping paths,
+`.m2tw-build-manager` targets, compiled UI/command caches, `.pack`/`.pak`
+files, and `map.rwm`. Binary files require `replace_bytes`. Line endings,
+file mode, and UTF-8/surrogateescape bytes are preserved. Edited `.xml` files
+must parse as well-formed XML.
 
 ## What the non-hook modes mean
 
