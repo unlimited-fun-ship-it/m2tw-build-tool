@@ -1028,6 +1028,15 @@ drift without changing anything.
   `gui/m2tw-modding` wrapper, optional `~/.local/bin/m2tw-modding` install link,
   `docs/modding-cli.md`, `AGENTS.md`, and CLI smoke coverage. Linux GUI smoke tests:
   54 pass.
+- `v0.0030.0023` (2026-12-18; working version, not tagged or released): makes the
+  agent CLI workflow safe-by-default. JSON is now the default for `m2tw-modding`
+  commands (`--text` opts into human output); validation always runs before
+  render/insert/deploy/apply writes; adds the one-shot `apply` command that
+  validates, generates, deploys (or previews without `--mod-root`), and runs a
+  short headless `menu` smoke check automatically when headless testing is
+  enabled for that game. Adds explicit `--check menu|campaign|battle|all` and
+  `--no-check`, with check skip/error reasons reported in JSON. Linux GUI smoke
+  tests: 54 pass.
 - Keep releases/tags deliberate: do not publish a new GitHub release or tag unless the
   user asks. Pushing to `main` is separate and only when requested.
 

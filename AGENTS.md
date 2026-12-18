@@ -11,10 +11,10 @@ Modding tab and needs no PyQt or GUI session.
 
 ```bash
 ./gui/m2tw-modding --help
-./gui/m2tw-modding catalog hooks --json
-./gui/m2tw-modding catalog actions --json
-./gui/m2tw-modding catalog events --port rex --search <term> --json
-./gui/m2tw-modding catalog conditions --port rex --context faction --search <term> --json
+./gui/m2tw-modding catalog hooks
+./gui/m2tw-modding catalog actions
+./gui/m2tw-modding catalog events --port rex --search <term>
+./gui/m2tw-modding catalog conditions --port rex --context faction --search <term>
 ```
 
 Installing the tool links it as `m2tw-modding` in `~/.local/bin`. The full
@@ -25,17 +25,23 @@ much smaller than the engine source.
 Typical workflow:
 
 ```bash
-./gui/m2tw-modding validate event.json --port both --json
-./gui/m2tw-modding render event.json --format campaign --port rex
-./gui/m2tw-modding insert event.json --branch my-feature --ports both --json
-./gui/m2tw-modding deploy event.json --format campaign --mod-root /path/to/mod --json
+./gui/m2tw-modding validate event.json --port both
+./gui/m2tw-modding apply event.json --mod-root /path/to/mod --no-check
+./gui/m2tw-modding insert event.json --branch my-feature --ports both
 m2tw-latest-build --create-branch my-feature --from origin/2022   # if needed
 m2tw-latest-build --branch my-feature
 ```
 
-Always request `--json` from `catalog`, `validate`, `insert`, and `deploy`;
-errors then come back as structured `ok` / `errors` / `warnings` fields and the
-exit code is stable. `render` prints code unless `--json` is passed.
+JSON is the default for all commands; errors come back as structured
+`ok` / `errors` / `warnings` fields with stable exit codes. Pass `--text` only
+when a human needs readable prose. Validation runs automatically before
+`render`, `insert`, `deploy`, and `apply`; nothing is written if it fails.
+
+`apply` is the one-shot path: validate, generate, write into `--mod-root`, then
+run a short headless smoke check when headless testing is enabled for that game.
+Without `--mod-root` it previews only. Use `--no-check` when no game/test
+environment is available. `--check menu|campaign|battle|all` runs an explicit
+installed-game smoke case; it is not proof that a specific script branch ran.
 
 Do not start by reading engine trigger files for an ordinary new event. Choose a
 reviewed hook from `catalog hooks`, reuse a curated action from
@@ -54,9 +60,9 @@ curated set.
 - `insert` commits to a local branch but never pushes. It needs an existing
   local branch, or `--remote-only` with a branch already present in the branch
   repository.
-- Do not run `m2tw-modding deploy` against a real mod without previewing with
-  `render` and checking the backup location first. Deploy creates backups under
-  `.m2tw-build-manager/backups/`.
+- Prefer `m2tw-modding apply ... --mod-root` over separate render/deploy calls;
+  omit `--mod-root` or use `render` when you want a preview. Deploy creates
+  backups under `.m2tw-build-manager/backups/`.
 
 ## Other agent notes
 

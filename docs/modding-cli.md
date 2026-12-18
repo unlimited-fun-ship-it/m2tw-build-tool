@@ -4,7 +4,8 @@
 capabilities. It does not import PyQt and does not require the GUI to be open.
 Use it when you want to inspect the curated vocabularies, validate a small JSON
 event draft, render campaign/plugin output, insert a native event into a branch,
-or deploy generated files into a mod.
+or deploy generated files into a mod. JSON output is the default; pass `--text`
+when a human wants a terse readable form (`--json` is still accepted).
 
 ```bash
 m2tw-modding --help
@@ -29,25 +30,27 @@ modding work.
 
 ```bash
 # 1. See the vetted hooks and the action library (JSON, stable field names).
-m2tw-modding catalog hooks --json
-m2tw-modding catalog actions --json
+m2tw-modding catalog hooks
+m2tw-modding catalog actions
 
 # 2. Search only the part of the engine vocabulary you need.
-m2tw-modding catalog conditions --port rex --context faction --search local --json
-m2tw-modding catalog events --port rex --search battle --json
+m2tw-modding catalog conditions --port rex --context faction --search local
+m2tw-modding catalog events --port rex --search battle
 
 # 3. Validate the draft for both games, optionally for a specific output.
-m2tw-modding validate event.json --port both --json
-m2tw-modding validate event.json --port rex --format campaign --json
+m2tw-modding validate event.json --port both
+m2tw-modding validate event.json --port rex --format campaign
 
 # 4. Preview generated code without writing anything.
 m2tw-modding render event.json --format campaign --port rex
 
 # 5. Native-hook event: commit it into a branch (existing branch, or --remote-only).
-m2tw-modding insert event.json --branch my-feature --ports both --json
+m2tw-modding insert event.json --branch my-feature --ports both
 
-# 6. Campaign/plugin event: write it into a mod folder with backups.
-m2tw-modding deploy event.json --format campaign --mod-root /path/to/mod --json
+# 6. Campaign/plugin event: validate, generate, deploy, and headless-check.
+m2tw-modding apply event.json --mod-root /path/to/mod
+# preview only when no target is known:
+m2tw-modding apply event.json --port rex
 ```
 
 Branch creation and builds still use the existing launcher:
@@ -60,6 +63,9 @@ m2tw-latest-build --branch my-feature
 `m2tw-modding insert` commits to the local branch but never pushes. This is the
 same branch-insertion operation used by the GUI's **Insert into branch…**
 button.
+
+`render`, `insert`, `deploy`, and `apply` always validate first and refuse to
+write anything on error. A separate `validate` call is only for diagnostics.
 
 ## Minimal draft
 
@@ -112,10 +118,10 @@ event token.
 ### Catalog
 
 ```text
-m2tw-modding catalog hooks   [--search TEXT] [--json]
-m2tw-modding catalog actions [--search TEXT] [--json]
-m2tw-modding catalog events     --port rex|m2ex [--search TEXT] [--limit N] [--json]
-m2tw-modding catalog conditions --port rex|m2ex [--context CONTEXT] [--search TEXT] [--limit N] [--json]
+m2tw-modding catalog hooks   [--search TEXT] [--text]
+m2tw-modding catalog actions [--search TEXT] [--text]
+m2tw-modding catalog events     --port rex|m2ex [--search TEXT] [--limit N] [--text]
+m2tw-modding catalog conditions --port rex|m2ex [--context CONTEXT] [--search TEXT] [--limit N] [--text]
 ```
 
 Events and conditions default to 30 items to keep output small; pass
@@ -125,7 +131,7 @@ Events and conditions default to 30 items to keep output small; pass
 ### Validate
 
 ```text
-m2tw-modding validate DRAFT [--port rex|m2ex|both] [--format campaign|squirrel|lua] [--json]
+m2tw-modding validate DRAFT [--port rex|m2ex|both] [--format campaign|squirrel|lua] [--text]
 ```
 
 Without `--format`, this checks draft structure, hook/base-event existence,
@@ -139,20 +145,59 @@ need event context, or actions without an emitter for that output format.
 
 JSON output has `ok`, `ports`, `errors`, `warnings`, and the normalized `draft`.
 
+### Apply (validate + generate + deploy + check)
+
+```text
+m2tw-modding apply DRAFT [--format campaign|squirrel|lua] [--mod-root PATH]
+                        [--campaign NAME] [--port rex|m2ex]
+                        [--check auto|menu|campaign|battle|all|none] [--no-check]
+```
+
+This is the default one-step workflow for a small model or a terminal user:
+
+1. validate the draft for the selected port and output format;
+2. generate the campaign/Squirrel/Lua output;
+3. write it into `--mod-root` with the normal managed blocks and backups;
+4. run a headless post-deploy check when the environment supports it.
+
+If `--mod-root` is omitted, `apply` only previews: it returns the generated
+content and writes nothing. `--format` defaults to `campaign`.
+
+The default `--check auto` is deliberately conservative:
+
+- it runs the short **menu** smoke test only when `M2TW_HEADLESS_TESTS` is
+  enabled for the selected game in the launcher configuration;
+- it passes the deployed mod root as `--test-mod`;
+- if no installed game folder, headless helper, Steam, Proton, or Xvfb setup is
+  available, it returns `status: "skipped"` with a reason instead of making
+  generation look like a failure.
+
+Use `--check menu|campaign|battle|all` to run an explicit installed-game smoke
+test regardless of the `M2TW_HEADLESS_TESTS` switch, or `--no-check` to skip.
+The check exercises the installed engine build plus the deployed mod; it is an
+engine-load smoke test, not proof that a particular script branch executed.
+Full game validation still needs a real campaign/battle run.
+
+The JSON result has `ok`, `files`, `warnings`, and a `check` object with
+`status` (`passed`, `failed`, `skipped`, or `error`), case, game, summary, and
+details. Exit codes: `0` success/skip, `1` a headless check failed or errored,
+`2` validation/usage error, `3` write/deployment error.
+
 ### Render
 
 ```text
-m2tw-modding render DRAFT --format campaign|squirrel|lua [--port rex|m2ex] [--json]
+m2tw-modding render DRAFT --format campaign|squirrel|lua [--port rex|m2ex] [--text]
 ```
 
-Prints the generated code without writing files. `--json` wraps it as
-`{"ok": true, "format": ..., "port": ..., "content": ...}`.
+Returns the generated code without writing files. JSON is the default:
+`{"ok": true, "format": ..., "port": ..., "content": ...}`. Pass `--text` to
+print raw code for piping into another command.
 
 ### Insert a native-hook event
 
 ```text
 m2tw-modding insert DRAFT --branch NAME [--ports rex|m2ex|both]
-                          [--branch-repo PATH] [--source-url URL] [--remote-only] [--json]
+                          [--branch-repo PATH] [--source-url URL] [--remote-only] [--text]
 ```
 
 Requires `kind=native` and `trigger_source=native_hook`. The branch must already
@@ -165,7 +210,7 @@ generated event to the local branch and does not push.
 
 ```text
 m2tw-modding deploy DRAFT --format campaign|squirrel|lua --mod-root PATH
-                          [--campaign imperial_campaign] [--port rex|m2ex] [--json]
+                          [--campaign imperial_campaign] [--port rex|m2ex] [--text]
 ```
 
 `campaign` writes the include file under

@@ -79,9 +79,10 @@ python3 tools/gen_modding_vocab.py --repo /path/to/m2tw --ref origin/2022
 
 For terminals and AI agents, `gui/m2tw-modding` (`m2tw-modding` after installation)
 exposes the same hooks, actions, validation, rendering, branch insertion and mod
-deployment without requiring PyQt or a GUI session. It supports JSON output and
-curated event/condition search; see [docs/modding-cli.md](../docs/modding-cli.md) and
-[AGENTS.md](../AGENTS.md).
+deployment without requiring PyQt or a GUI session. JSON is the default output,
+validation always runs before writes, and `apply` combines generation,
+deployment, and an optional headless smoke check. See
+[docs/modding-cli.md](../docs/modding-cli.md) and [AGENTS.md](../AGENTS.md).
 
 The left side lists real engine trigger events and script conditions with a
 plain label plus the technical token, a description, the event's available

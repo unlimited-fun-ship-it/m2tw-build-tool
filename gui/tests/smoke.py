@@ -6781,9 +6781,9 @@ def test_modding_cli():
                    completed.stdout[-2000:], completed.stderr[-2000:]))
         return completed
 
-    hooks = json.loads(run_cli('catalog', 'hooks', '--json').stdout)
+    hooks = json.loads(run_cli('catalog', 'hooks').stdout)
     _expect(hooks['count'] == 24, 'hook catalog count mismatch: %r' % hooks)
-    actions = json.loads(run_cli('catalog', 'actions', '--json').stdout)
+    actions = json.loads(run_cli('catalog', 'actions').stdout)
     _expect(actions['count'] == 13, 'action catalog count mismatch: %r' % actions)
     _expect(
         any(item['key'] == 'add_money' and item['requires'] == ['faction']
@@ -6814,10 +6814,11 @@ def test_modding_cli():
         '--format', 'campaign', '--json').stdout)
     _expect(result['ok'] and not result['errors'] and not result['warnings'],
             'valid CLI draft was rejected: %r' % result)
-    rendered = run_cli(
+    rendered = json.loads(run_cli(
         'render', str(draft_path), '--format', 'campaign', '--port', 'm2ex')
+        .stdout)
     _expect('monitor_event EventCounter EventCounterType CliCampaignEvent'
-            in rendered.stdout,
+            in rendered['content'],
             'CLI campaign render lacks the carrier consumer')
 
     root = _temp_dir('modding-cli-deploy')
@@ -6837,6 +6838,26 @@ def test_modding_cli():
         in campaign_script.read_text(encoding='utf-8'),
         'CLI deploy did not merge the campaign include',
     )
+    preview = json.loads(run_cli(
+        'apply', str(draft_path), '--port', 'm2ex').stdout)
+    _expect(preview['mode'] == 'preview' and preview['ok'] and
+            not preview['files'] and
+            'monitor_event EventCounter' in preview['content'],
+            'CLI apply preview failed: %r' % preview)
+    apply_root = _temp_dir('modding-cli-apply')
+    apply_script = (
+        apply_root / 'data/world/maps/campaign/imperial_campaign/campaign_script.txt'
+    )
+    apply_script.parent.mkdir(parents=True)
+    apply_script.write_text('script\nwait_monitors\nend_script\n', encoding='utf-8')
+    applied = json.loads(run_cli(
+        'apply', str(draft_path), '--port', 'm2ex',
+        '--mod-root', str(apply_root), '--no-check').stdout)
+    _expect(applied['ok'] and applied['files'] and
+            applied['check']['status'] == 'skipped' and
+            'include_script m2tw_build_manager/cli_campaign_event.txt'
+            in apply_script.read_text(encoding='utf-8'),
+            'CLI apply deploy/check contract failed: %r' % applied)
 
 
 @_check('Modding global hook: default event construction and action context checks')

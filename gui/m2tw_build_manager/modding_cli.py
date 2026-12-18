@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -371,6 +372,156 @@ def _default_source_url() -> str:
     return ""
 
 
+def _config_value(name: str, default: str = "") -> str:
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    try:
+        cfg = paths.config_path()
+        if cfg.is_file():
+            parsed = paths.parse_pipeline_config(cfg.read_text(encoding="utf-8"))
+            return str(parsed.get(name, default)).strip()
+    except OSError:
+        pass
+    return default
+
+
+def _expand_setting(value: str) -> str:
+    return os.path.expandvars(os.path.expanduser(value.strip()))
+
+
+def _is_true(value: str) -> bool:
+    return value.strip().lower() in {"1", "yes", "true", "on"}
+
+
+def _game_folder(game: str) -> Path | None:
+    key = "M2TW_REX_GAME_DIR" if game == "rex" else "M2TW_M2EX_GAME_DIR"
+    configured = _config_value(key)
+    root = _config_value("M2TW_INSTALL_ROOT", "$HOME/.local/share/m2tw-builds/installs")
+    candidates = []
+    if configured:
+        candidates.append(Path(_expand_setting(configured)))
+    if root:
+        candidates.append(Path(_expand_setting(root)) / game)
+    exe = "REX.exe" if game == "rex" else "M2EX.exe"
+    for candidate in candidates:
+        if (candidate / exe).is_file():
+            return candidate
+    return None
+
+
+def _helper_tail(text: str, limit: int = 1600) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _headless_check(
+    port: str,
+    mod_root: Path,
+    mode: str,
+    campaign: str,
+) -> dict[str, Any]:
+    """Run a short or explicit headless smoke check after a deploy.
+
+    ``auto`` uses the existing headless-test configuration and runs the short
+    ``menu`` case only when headless tests are enabled for this game.  Missing
+    local test infrastructure is a skip, not a deployment failure.
+    """
+    if mode == "none":
+        return {"status": "skipped", "mode": "none", "reason": "disabled by --no-check"}
+    auto = mode == "auto"
+    if auto:
+        if not _is_true(_config_value("M2TW_HEADLESS_TESTS", "0")):
+            return {
+                "status": "skipped",
+                "mode": "auto",
+                "reason": "M2TW_HEADLESS_TESTS is not enabled in the launcher config",
+            }
+        configured_games = _config_value(
+            "M2TW_HEADLESS_TEST_GAMES", "rex m2ex"
+        ).replace(",", " ").lower().split()
+        if port not in configured_games:
+            return {
+                "status": "skipped",
+                "mode": "auto",
+                "reason": "the headless test game list excludes %s" % port,
+            }
+        case = "menu"
+    else:
+        case = mode
+    game_dir = _game_folder(port)
+    if game_dir is None:
+        result = {
+            "status": "skipped" if auto else "error",
+            "mode": "auto" if auto else case,
+            "game": port,
+            "reason": "no installed %s game folder was resolved" % port,
+        }
+        return result
+    helper = Path(
+        _expand_setting(
+            _config_value(
+                "M2TW_GAME_LOAD_TEST_SH",
+                str(_repo_root() / "launcher" / "m2tw-game-load-test"),
+            )
+        )
+    )
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        return {
+            "status": "skipped" if auto else "error",
+            "mode": "auto" if auto else case,
+            "game": port,
+            "reason": "headless test helper is missing or not executable: %s" % helper,
+        }
+    args = [str(helper), "--test-%s" % case, "--test-game", port,
+            "--test-mod", str(mod_root), "--test-json"]
+    if case in {"campaign", "all"} and campaign and campaign != "imperial_campaign":
+        args += ["--test-campaign-name", campaign]
+    completed = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=os.environ.copy(),
+    )
+    parsed: dict[str, Any] = {}
+    try:
+        parsed = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        parsed = {}
+    if completed.returncode == 0:
+        status = "passed"
+    elif completed.returncode == 1:
+        status = "failed"
+    elif auto:
+        # A configured headless environment that cannot start is a skip for
+        # the automatic post-deploy smoke check, not a generation error.
+        status = "skipped"
+        parsed = dict(parsed)
+        parsed["setupError"] = True
+    else:
+        status = "error"
+    result = {
+        "status": status,
+        "mode": "auto" if auto else case,
+        "case": case,
+        "game": port,
+        "gameDir": str(game_dir),
+        "reason": (
+            _helper_tail(completed.stderr)
+            if status in {"skipped", "error"}
+            else ""
+        ),
+        "returncode": completed.returncode,
+    }
+    if parsed:
+        result["summary"] = parsed.get("summary")
+        result["results"] = parsed.get("results")
+    return result
+
+
 def _catalog_items(args, items: list[dict[str, Any]], label: str) -> int:
     search = str(getattr(args, "search", "") or "").strip().lower()
     if search:
@@ -623,6 +774,80 @@ def _cmd_deploy(args) -> int:
     return 0
 
 
+def _cmd_apply(args) -> int:
+    data = _read_draft(args.draft)
+    port = _single_port(data, args.port)
+    errors, warnings, draft = _validate(data, [port], args.format)
+    if errors:
+        if args.json:
+            print(json.dumps({
+                "ok": False, "command": "apply", "errors": errors,
+                "warnings": warnings,
+            }, indent=2, ensure_ascii=False))
+        else:
+            for error in errors:
+                print("error: %s" % error, file=sys.stderr)
+        return 2
+    if not args.mod_root:
+        content = _format_content(draft, args.format, port)
+        payload = {
+            "ok": True,
+            "command": "apply",
+            "mode": "preview",
+            "port": port,
+            "format": args.format,
+            "warnings": warnings,
+            "files": [],
+            "content": content,
+            "check": {
+                "status": "skipped",
+                "mode": "none",
+                "reason": "no --mod-root given; preview only",
+            },
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(content, end="" if content.endswith("\n") else "\n")
+        return 0
+    mod_root = Path(args.mod_root).expanduser()
+    try:
+        result = deploy_event(
+            draft,
+            mod_root,
+            args.format,
+            campaign_name=args.campaign,
+            condition_requirements=_condition_requirements(port),
+            available_tokens=_available_tokens(draft, port),
+        )
+    except Exception as exc:
+        return _emit_failure(args, str(exc), 3)
+    check = _headless_check(port, mod_root, args.check, args.campaign)
+    ok = check.get("status") in {"passed", "skipped"}
+    payload = {
+        "ok": ok,
+        "command": "apply",
+        "mode": "deploy",
+        "port": port,
+        "format": args.format,
+        "warnings": warnings + list(result.warnings),
+        "files": [str(path) for path in result.files],
+        "check": check,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print("Wrote %d files:" % len(result.files))
+        for path in result.files:
+            print("  %s" % path)
+        print("headless check: %s" % check.get("status"))
+        if check.get("reason"):
+            print("  %s" % check["reason"])
+        for warning in payload["warnings"]:
+            print("warning: %s" % warning)
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     version, _source = paths.tool_version_details()
     parser = argparse.ArgumentParser(
@@ -630,7 +855,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Headless Modding-tab interface for REX/M2EX: inspect the curated "
             "event vocabulary, validate a small JSON draft, render campaign/"
-            "plugin output, insert native events into branches, and deploy mod files."
+            "plugin output, insert native events into branches, deploy mod files, "
+            "and optionally run a headless smoke check."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -640,7 +866,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  m2tw-modding validate event.json --port both --json\n"
             "  m2tw-modding render event.json --format campaign --port rex\n"
             "  m2tw-modding insert event.json --branch my-branch --ports both --json\n"
-            "  m2tw-modding deploy event.json --format campaign --mod-root /path/to/mod --json\n"
+            "  m2tw-modding apply event.json --mod-root /path/to/mod --no-check\n"
+            "  m2tw-modding apply event.json --mod-root /path/to/mod --check menu\n"
+            "JSON output is the default; pass --text for human-readable output.\n"
             "Draft JSON example:\n"
             "  {\"name\":\"MyEvent\",\"kind\":\"native\",\"port\":\"rex\","
             "\"trigger_source\":\"native_hook\",\"hook\":\"faction_turn_start\","
@@ -658,7 +886,15 @@ def build_parser() -> argparse.ArgumentParser:
     catsub = catalog.add_subparsers(dest="catalog_command", required=True)
 
     def add_common(p):
-        p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+        group = p.add_mutually_exclusive_group()
+        group.add_argument(
+            "--json", dest="json", action="store_true", default=True,
+            help="JSON output (default)",
+        )
+        group.add_argument(
+            "--text", dest="json", action="store_false",
+            help="human-readable output instead of JSON",
+        )
 
     p = catsub.add_parser("hooks", help="reviewed native-hook templates")
     add_common(p)
@@ -721,6 +957,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", default=None, help="rex or m2ex")
     add_common(p)
     p.set_defaults(func=_cmd_deploy)
+
+    p = sub.add_parser(
+        "apply",
+        help="validate, generate, deploy, and headless-check in one command",
+    )
+    p.add_argument("draft", help="JSON draft path, or - for stdin")
+    p.add_argument("--format", choices=("campaign", "squirrel", "lua"),
+                   default="campaign")
+    p.add_argument("--mod-root", default=None,
+                   help="mod folder to write into; omit to preview only")
+    p.add_argument("--campaign", default="imperial_campaign")
+    p.add_argument("--port", default=None, help="rex or m2ex")
+    check_group = p.add_mutually_exclusive_group()
+    check_group.add_argument(
+        "--check", choices=("auto", "menu", "campaign", "battle", "all", "none"),
+        default="auto",
+        help="headless check after deploy (default auto: short menu smoke if configured)",
+    )
+    check_group.add_argument(
+        "--no-check", dest="check", action="store_const", const="none",
+        help="do not run a headless check",
+    )
+    add_common(p)
+    p.set_defaults(func=_cmd_apply)
     return parser
 
 

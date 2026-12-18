@@ -1323,8 +1323,9 @@ share kits contain only the tool: no source, builds, VM images, SSH keys, logs o
   tutorials for modifying the REX/M2EX engine: native events and hooks, conditions, actions,
   campaign-script and plugin outputs, debugging, porting, testing, and packaging.
 - [docs/modding-cli.md](docs/modding-cli.md) - headless `m2tw-modding` CLI for terminals and
-  AI agents: curated hook/action catalogs, draft validation, campaign/plugin rendering,
-  native-hook branch insertion, and mod deployment.
+  AI agents: JSON-default curated hook/action catalogs, mandatory validation, one-shot
+  `apply` generation/deployment with conditional headless smokes, native-hook branch
+  insertion, and mod deployment.
 - [AGENTS.md](AGENTS.md) - compact agent workflow for routine engine modding without reading
   the engine source.
 - One-click launcher, desktop entry and icon: [launcher/](launcher/); the `.desktop` files are
